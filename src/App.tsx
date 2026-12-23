@@ -1,0 +1,805 @@
+import { useCallback, useEffect, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { ArrowRight, Check } from 'lucide-react';
+import {
+  SOFTWARE_CATALOG,
+  formatCurrencyCents,
+  type AssetCategory,
+  type BillingPlan,
+  type PlatformKey,
+  type SoftwareProduct,
+} from './shared/catalog';
+import {
+  auth,
+  getAuthErrorMessage,
+  signInWithGoogle,
+  signOutUser,
+  testFirestoreConnection,
+} from './lib/firebase';
+import { verifyStripeCheckout, verifyWhopCheckout } from './lib/api';
+import {
+  createMemberPriceAlert,
+  deleteMemberPriceAlert,
+  ensureMemberProfileAndStarterLicense,
+  loadMemberLicenses,
+  loadMemberOrders,
+  loadMemberPriceAlerts,
+  markPriceAlertTriggered,
+  persistCompletedPurchase,
+  rearmPriceAlert,
+  setPriceAlertActive,
+  syncWebhookFulfillmentsToFirestore,
+  updateMemberWatchlist,
+} from './lib/firestoreStore';
+import type {
+  AppView,
+  CartItem,
+  LicenseRecord,
+  OrderRecord,
+  PriceAlertRecord,
+  UserProfileRecord,
+} from './types';
+import { TopBar } from './components/TopBar';
+import { SoftwareVisual } from './components/SoftwareVisual';
+import { MarketOverviewSection } from './components/MarketOverviewSection';
+import { IndicatorsLibrarySection } from './components/IndicatorsLibrarySection';
+import { ProductDetailModal } from './components/ProductDetailModal';
+import { CartCheckoutDrawer } from './components/CartCheckoutDrawer';
+import { MemberDashboard } from './components/MemberDashboard';
+import { useI18n } from './lib/i18n';
+
+const HERO_IMAGE = '/src/assets/images/hero_trading_desk_1798012499070.jpg';
+
+const CATEGORY_TABS: { id: 'all' | AssetCategory; label: string }[] = [
+  { id: 'all', label: 'All Software' },
+  { id: 'stocks', label: 'Stocks' },
+  { id: 'forex', label: 'Forex' },
+  { id: 'indices', label: 'Indices' },
+  { id: 'bundle', label: 'Bundles' },
+];
+
+export default function App() {
+  const { t } = useI18n();
+  const [view, setView] = useState<AppView>('store');
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [profile, setProfile] = useState<UserProfileRecord | null>(null);
+  const [licenses, setLicenses] = useState<LicenseRecord[]>([]);
+  const [orders, setOrders] = useState<OrderRecord[]>([]);
+  const [alerts, setAlerts] = useState<PriceAlertRecord[]>([]);
+  const [loadingMember, setLoadingMember] = useState(false);
+
+  const [categoryFilter, setCategoryFilter] = useState<'all' | AssetCategory>('all');
+  const [billingPlan, setBillingPlan] = useState<BillingPlan>('lifetime');
+  const [selectedProduct, setSelectedProduct] = useState<SoftwareProduct | null>(null);
+  const [cart, setCart] = useState<CartItem[]>(() => {
+    try {
+      const saved = window.localStorage.getItem('meridian_cart_v1');
+      return saved ? (JSON.parse(saved) as CartItem[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [cartOpen, setCartOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [heroImgFailed, setHeroImgFailed] = useState(false);
+
+  const showToast = useCallback((text: string) => {
+    setToast(text);
+    window.setTimeout(() => setToast(null), 3500);
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('meridian_cart_v1', JSON.stringify(cart));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [cart]);
+
+  useEffect(() => {
+    testFirestoreConnection();
+    const unsub = onAuthStateChanged(auth, (current) => {
+      setUser(current);
+      setAuthReady(true);
+    });
+    return unsub;
+  }, []);
+
+  const refreshMemberData = useCallback(async (activeUser: User) => {
+    setLoadingMember(true);
+    try {
+      const nextProfile = await ensureMemberProfileAndStarterLicense(activeUser);
+      let [nextLicenses, nextOrders, nextAlerts] = await Promise.all([
+        loadMemberLicenses(activeUser.uid),
+        loadMemberOrders(activeUser.uid),
+        loadMemberPriceAlerts(activeUser.uid),
+      ]);
+      try {
+        const synced = await syncWebhookFulfillmentsToFirestore(activeUser.uid, nextOrders);
+        if (synced > 0) {
+          [nextLicenses, nextOrders] = await Promise.all([
+            loadMemberLicenses(activeUser.uid),
+            loadMemberOrders(activeUser.uid),
+          ]);
+        }
+      } catch {
+        // Non-fatal if webhook sync endpoint is briefly unreachable
+      }
+      setProfile(nextProfile);
+      setLicenses(nextLicenses);
+      setOrders(nextOrders);
+      setAlerts(nextAlerts);
+    } catch (err) {
+      console.error('Member sync error:', err);
+      showToast('Unable to sync member records right now.');
+    } finally {
+      setLoadingMember(false);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    if (!authReady) return;
+    if (user) {
+      refreshMemberData(user);
+    } else {
+      setProfile(null);
+      setLicenses([]);
+      setOrders([]);
+      setAlerts([]);
+    }
+  }, [authReady, user, refreshMemberData]);
+
+  // Handle Whop.com or Stripe Checkout return redirects
+  useEffect(() => {
+    if (!authReady || !user) return;
+    const params = new URLSearchParams(window.location.search);
+    const status = params.get('checkout');
+    const provider = params.get('provider');
+    const ref = params.get('ref');
+    const sessionId = params.get('session_id');
+
+    if (status === 'success' && provider === 'whop' && ref) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+      verifyWhopCheckout({ ref })
+        .then(async (result) => {
+          if (result?.order && result?.licenses) {
+            await persistCompletedPurchase({
+              uid: user.uid,
+              order: result.order,
+              licenses: result.licenses,
+            });
+            setCart([]);
+            setView('dashboard');
+            showToast('Whop.com payment confirmed and license keys generated.');
+          } else {
+            setView('dashboard');
+            showToast('Payment received. Syncing license key from Whop.com webhook...');
+          }
+          await refreshMemberData(user);
+        })
+        .catch(() => {
+          showToast('Could not verify Whop.com payment yet. Click Sync Payments in Billing.');
+        });
+      return;
+    }
+
+    if (status === 'success' && sessionId) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+      verifyStripeCheckout({ sessionId })
+        .then(async (result) => {
+          await persistCompletedPurchase({
+            uid: user.uid,
+            order: result.order,
+            licenses: result.licenses,
+          });
+          await refreshMemberData(user);
+          setCart([]);
+          setView('dashboard');
+          showToast('Payment confirmed and license keys generated.');
+        })
+        .catch(() => {
+          showToast('Could not verify payment session.');
+        });
+    }
+  }, [authReady, user, refreshMemberData, showToast]);
+
+  const handleSignIn = async (): Promise<User | null> => {
+    try {
+      const signedIn = await signInWithGoogle();
+      showToast('Signed in. Your member license key is ready in the dashboard.');
+      return signedIn;
+    } catch (err) {
+      console.error('Sign-in error:', err);
+      showToast(getAuthErrorMessage(err));
+      return null;
+    }
+  };
+
+  const handleSignOut = async () => {
+    await signOutUser();
+    setView('store');
+    showToast('Signed out.');
+  };
+
+  const handleAddToCart = (item: {
+    productId: string;
+    planType: BillingPlan;
+    platform: PlatformKey;
+  }) => {
+    setCart((prev) => {
+      const exists = prev.some(
+        (c) => c.productId === item.productId && c.planType === item.planType,
+      );
+      if (exists) return prev;
+      return [...prev, item];
+    });
+    setSelectedProduct(null);
+    setCartOpen(true);
+  };
+
+  const handleBuyNow = (item: {
+    productId: string;
+    planType: BillingPlan;
+    platform: PlatformKey;
+  }) => {
+    setCart((prev) => {
+      const exists = prev.some(
+        (c) => c.productId === item.productId && c.planType === item.planType,
+      );
+      return exists ? prev : [...prev, item];
+    });
+    setSelectedProduct(null);
+    setCartOpen(true);
+  };
+
+  const handleToggleWatchlist = async (symbol: string) => {
+    if (!user || !profile) {
+      await handleSignIn();
+      return;
+    }
+    const current = profile.watchlist || [];
+    const next = current.includes(symbol)
+      ? current.filter((s) => s !== symbol)
+      : [...current, symbol];
+    try {
+      const saved = await updateMemberWatchlist(user.uid, next);
+      setProfile((prev) => (prev ? { ...prev, watchlist: saved } : prev));
+    } catch {
+      showToast('Unable to update watchlist.');
+    }
+  };
+
+  const handleCreateAlert = async (input: {
+    symbol: string;
+    displaySymbol: string;
+    category: 'stocks' | 'forex' | 'indices';
+    condition: 'above' | 'below';
+    targetPrice: number;
+  }) => {
+    if (!user) return;
+    const created = await createMemberPriceAlert(user.uid, input);
+    setAlerts((prev) => [created, ...prev]);
+    showToast(`Price alert armed for ${input.displaySymbol} (${input.condition} ${input.targetPrice}).`);
+  };
+
+  const handleTriggerAlert = useCallback(
+    async (alert: PriceAlertRecord, price: number) => {
+      setAlerts((prev) =>
+        prev.map((a) =>
+          a.id === alert.id
+            ? { ...a, triggered: true, active: false, triggeredPrice: price, triggeredAt: new Date().toISOString() }
+            : a,
+        ),
+      );
+      showToast(`Price alert hit: ${alert.displaySymbol} reached ${price}.`);
+      try {
+        await markPriceAlertTriggered(alert.id, price);
+      } catch {
+        // Non-fatal if background update fails
+      }
+    },
+    [showToast],
+  );
+
+  const handleToggleAlertActive = async (alert: PriceAlertRecord) => {
+    const nextActive = !alert.active;
+    await setPriceAlertActive(alert.id, nextActive);
+    setAlerts((prev) => prev.map((a) => (a.id === alert.id ? { ...a, active: nextActive } : a)));
+  };
+
+  const handleRearmAlert = async (alert: PriceAlertRecord) => {
+    await rearmPriceAlert(alert.id);
+    setAlerts((prev) =>
+      prev.map((a) =>
+        a.id === alert.id ? { ...a, triggered: false, active: true } : a,
+      ),
+    );
+    showToast(`Re-armed alert for ${alert.displaySymbol}.`);
+  };
+
+  const handleDeleteAlert = async (alertId: string) => {
+    await deleteMemberPriceAlert(alertId);
+    setAlerts((prev) => prev.filter((a) => a.id !== alertId));
+  };
+
+  const filteredProducts =
+    categoryFilter === 'all'
+      ? SOFTWARE_CATALOG
+      : SOFTWARE_CATALOG.filter((p) => p.category === categoryFilter);
+
+  return (
+    <div className="min-h-screen bg-[#0B0E14] text-[#F3F5F8] flex flex-col">
+      <TopBar
+        view={view}
+        onChangeView={setView}
+        cartCount={cart.length}
+        onOpenCart={() => setCartOpen(true)}
+        user={user}
+        onSignIn={handleSignIn}
+      />
+
+      {toast && (
+        <div className="fixed bottom-6 right-6 z-50 px-4 py-3 text-sm text-[#F3F5F8] bg-[#161C28] border border-white/[0.12] rounded-md shadow-xl max-w-sm">
+          {toast}
+        </div>
+      )}
+
+      {view === 'dashboard' && user ? (
+        <MemberDashboard
+          user={user}
+          profile={profile}
+          licenses={licenses}
+          orders={orders}
+          alerts={alerts}
+          loading={loadingMember}
+          onRefreshData={() => refreshMemberData(user)}
+          onToggleWatchlist={handleToggleWatchlist}
+          onCreateAlert={handleCreateAlert}
+          onTriggerAlert={handleTriggerAlert}
+          onToggleAlertActive={handleToggleAlertActive}
+          onRearmAlert={handleRearmAlert}
+          onDeleteAlert={handleDeleteAlert}
+          onSignOut={handleSignOut}
+          onBrowseStore={() => setView('store')}
+          onAddToCart={handleAddToCart}
+          onBuyNow={handleBuyNow}
+          onRequireSignIn={handleSignIn}
+        />
+      ) : (
+        <main className="flex-1">
+          {/* Hero */}
+          <section className="relative overflow-hidden border-b border-white/[0.08]">
+            {!heroImgFailed && (
+              <img
+                src={HERO_IMAGE}
+                alt="Dark dual-monitor trading desk setup displaying stock, forex, and index charts"
+                referrerPolicy="no-referrer"
+                onError={() => setHeroImgFailed(true)}
+                className="absolute inset-0 w-full h-full object-cover object-center opacity-45"
+              />
+            )}
+            <div
+              className="absolute inset-0 bg-gradient-to-r from-[#0B0E14] via-[#0B0E14]/90 to-[#0B0E14]/45"
+              aria-hidden="true"
+            />
+            <div
+              className="absolute inset-0 bg-gradient-to-t from-[#0B0E14] via-transparent to-transparent"
+              aria-hidden="true"
+            />
+
+            <div className="relative max-w-[1200px] mx-auto px-6 py-24 md:py-32">
+              <div className="max-w-2xl">
+                <p className="text-sm text-[#14B87A] font-medium mb-4">
+                  {t.hero.kicker}
+                </p>
+                <h1 className="text-4xl md:text-[54px] font-bold tracking-tight leading-[1.08] text-[#F3F5F8] text-balance">
+                  {t.hero.title}
+                </h1>
+                <p className="text-base md:text-lg text-[#B5BECC] leading-relaxed mt-6 max-w-xl">
+                  {t.hero.subtitle}
+                </p>
+
+                <div className="flex flex-wrap items-center gap-4 mt-9">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      document.getElementById('software')?.scrollIntoView({ behavior: 'smooth' })
+                    }
+                    className="px-6 py-3 text-sm font-semibold text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                  >
+                    {t.hero.exploreCta}
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (user) {
+                        setView('dashboard');
+                      } else {
+                        const signedIn = await handleSignIn();
+                        if (signedIn) setView('dashboard');
+                      }
+                    }}
+                    className="px-6 py-3 text-sm font-medium text-[#F3F5F8] bg-[#161C28]/80 border border-white/[0.14] rounded-md hover:bg-[#1F2738] transition-colors whitespace-nowrap shrink-0"
+                  >
+                    {user ? t.hero.dashboardCta : t.hero.starterKeyCta}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Compact Value Strip below Hero */}
+          <section className="border-b border-white/[0.08] bg-[#0E121A]">
+            <div className="max-w-[1200px] mx-auto px-6 grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-white/[0.08]">
+              <div className="py-6 pr-4">
+                <p className="font-mono tabular-nums text-xl font-semibold text-[#F3F5F8]">
+                  {t.hero.stripMarketsTitle}
+                </p>
+                <p className="text-xs text-[#8E98A8] mt-1">{t.hero.stripMarketsDesc}</p>
+              </div>
+              <div className="py-6 sm:pl-4 lg:px-6">
+                <p className="font-mono tabular-nums text-xl font-semibold text-[#F3F5F8]">
+                  {t.hero.stripPlatformsTitle}
+                </p>
+                <p className="text-xs text-[#8E98A8] mt-1">{t.hero.stripPlatformsDesc}</p>
+              </div>
+              <div className="py-6 pr-4 lg:px-6">
+                <p className="font-mono tabular-nums text-xl font-semibold text-[#F3F5F8]">
+                  {t.hero.stripKeysTitle}
+                </p>
+                <p className="text-xs text-[#8E98A8] mt-1">{t.hero.stripKeysDesc}</p>
+              </div>
+              <div className="py-6 sm:pl-4 lg:pl-6">
+                <p className="font-mono tabular-nums text-xl font-semibold text-[#F3F5F8]">
+                  {t.hero.stripPricingTitle}
+                </p>
+                <p className="text-xs text-[#8E98A8] mt-1">{t.hero.stripPricingDesc}</p>
+              </div>
+            </div>
+          </section>
+
+          {/* Software Catalog */}
+          <section id="software" className="max-w-[1200px] mx-auto px-6 py-20">
+            <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 mb-10">
+              <div>
+                <h2 className="text-2xl md:text-3xl font-semibold tracking-tight text-[#F3F5F8]">
+                  {t.catalog.heading}
+                </h2>
+                <p className="text-sm text-[#8E98A8] mt-2 max-w-xl">
+                  {t.catalog.subheading}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-center gap-1 p-1 bg-[#111620] border border-white/[0.08] rounded-md">
+                  {CATEGORY_TABS.map((tab) => {
+                    const labelMap: Record<'all' | AssetCategory, string> = {
+                      all: t.catalog.tabAll,
+                      stocks: t.catalog.tabStocks,
+                      forex: t.catalog.tabForex,
+                      indices: t.catalog.tabIndices,
+                      bundle: t.catalog.tabBundle,
+                    };
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setCategoryFilter(tab.id)}
+                        className={`px-3 py-1.5 text-xs font-medium rounded-sm transition-colors whitespace-nowrap shrink-0 ${
+                          categoryFilter === tab.id
+                            ? 'bg-[#1D2535] text-[#F3F5F8]'
+                            : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+                        }`}
+                      >
+                        {labelMap[tab.id]}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-1 p-1 bg-[#111620] border border-white/[0.08] rounded-md">
+                  <button
+                    type="button"
+                    onClick={() => setBillingPlan('lifetime')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-sm transition-colors whitespace-nowrap shrink-0 ${
+                      billingPlan === 'lifetime'
+                        ? 'bg-[#14B87A] text-[#06140E]'
+                        : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+                    }`}
+                  >
+                    {t.catalog.lifetime}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBillingPlan('monthly')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-sm transition-colors whitespace-nowrap shrink-0 ${
+                      billingPlan === 'monthly'
+                        ? 'bg-[#14B87A] text-[#06140E]'
+                        : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+                    }`}
+                  >
+                    {t.catalog.monthly}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-7">
+              {filteredProducts.map((product) => {
+                const priceCents =
+                  billingPlan === 'lifetime'
+                    ? product.lifetimePriceCents
+                    : product.monthlyPriceCents;
+                const seats =
+                  billingPlan === 'lifetime'
+                    ? product.seatLimitLifetime
+                    : product.seatLimitMonthly;
+                return (
+                  <article
+                    key={product.id}
+                    className="group bg-[#111620] border border-white/[0.08] rounded-lg overflow-hidden flex flex-col transition-transform duration-200 hover:-translate-y-0.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setSelectedProduct(product)}
+                      className="text-left block w-full overflow-hidden border-b border-white/[0.06]"
+                    >
+                      <SoftwareVisual product={product} />
+                    </button>
+
+                    <div className="p-5 flex-1 flex flex-col justify-between">
+                      <div>
+                        <p className="text-xs text-[#8E98A8]">
+                          {product.categoryLabel}
+                          <span aria-hidden="true"> · </span>
+                          {product.buildLabel}
+                          <span aria-hidden="true"> · </span>
+                          <span className="font-mono tabular-nums">{product.fileSizeMb} MB</span>
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedProduct(product)}
+                          className="text-left mt-1.5"
+                        >
+                          <h3 className="text-lg font-semibold text-[#F3F5F8] group-hover:text-[#14B87A] transition-colors">
+                            {product.name}
+                          </h3>
+                        </button>
+                        <p className="text-sm text-[#A5AEBD] leading-relaxed mt-2">
+                          {product.shortDesc}
+                        </p>
+                      </div>
+
+                      <div className="pt-5 mt-5 border-t border-white/[0.08] flex items-center justify-between gap-3">
+                        <div>
+                          <div className="font-mono tabular-nums text-lg font-semibold text-[#F3F5F8]">
+                            {formatCurrencyCents(priceCents)}
+                            {billingPlan === 'monthly' && (
+                              <span className="text-xs font-normal text-[#8E98A8]">/mo</span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-[#8E98A8]">
+                            {seats} {seats > 1 ? t.catalog.seatPlural : t.catalog.seatSingular}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleAddToCart({
+                              productId: product.id,
+                              planType: billingPlan,
+                              platform: 'macos',
+                            })
+                          }
+                          className="px-4 py-2 text-xs font-medium text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] transition-colors whitespace-nowrap shrink-0"
+                        >
+                          {t.catalog.addToCart}
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Paid MT4 Indicator Store (395 Downloads) */}
+          <section id="indicators" className="border-t border-white/[0.08] py-20">
+            <div className="max-w-[1200px] mx-auto px-6">
+              <IndicatorsLibrarySection
+                user={user}
+                licenses={licenses}
+                onRequireSignIn={handleSignIn}
+                onAddToCart={handleAddToCart}
+                onBuyNow={handleBuyNow}
+                onNotify={showToast}
+              />
+            </div>
+          </section>
+
+          {/* Real-Time Market Data Preview */}
+          <section id="markets" className="border-y border-white/[0.08] bg-[#0E121A] py-20">
+            <div className="max-w-[1200px] mx-auto px-6">
+              <MarketOverviewSection
+                compact
+                watchlist={profile?.watchlist || []}
+                onToggleWatchlist={user ? handleToggleWatchlist : undefined}
+                title={t.markets.sectionTitle}
+                alerts={alerts}
+                isAuthenticated={Boolean(user)}
+                onRequireSignIn={handleSignIn}
+                onCreateAlert={handleCreateAlert}
+                onTriggerAlert={handleTriggerAlert}
+                onToggleAlertActive={handleToggleAlertActive}
+                onRearmAlert={handleRearmAlert}
+                onDeleteAlert={handleDeleteAlert}
+              />
+            </div>
+          </section>
+
+          {/* Licensing & Automated Provisioning */}
+          <section id="pricing" className="max-w-[1200px] mx-auto px-6 py-20">
+            <div className="max-w-2xl mb-10">
+              <h2 className="text-2xl md:text-3xl font-semibold tracking-tight text-[#F3F5F8]">
+                {t.pricing.heading}
+              </h2>
+              <p className="text-sm text-[#8E98A8] mt-2 leading-relaxed">
+                {t.pricing.subheading}
+              </p>
+            </div>
+
+            <div className="bg-[#111620] border border-white/[0.08] rounded-lg overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-white/[0.08] text-xs font-medium text-[#8E98A8]">
+                      <th className="py-3.5 px-5">{t.pricing.colTier}</th>
+                      <th className="py-3.5 px-5">{t.pricing.colSoftware}</th>
+                      <th className="py-3.5 px-5">{t.pricing.colSeats}</th>
+                      <th className="py-3.5 px-5">{t.pricing.colIssuance}</th>
+                      <th className="py-3.5 px-5 text-right">{t.pricing.colPrice}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.06] text-sm">
+                    <tr>
+                      <td className="py-4 px-5 font-semibold text-[#F3F5F8]">{t.pricing.tierIndicators}</td>
+                      <td className="py-4 px-5 text-[#A5AEBD]">
+                        {t.pricing.tierIndicatorsDesc}
+                      </td>
+                      <td className="py-4 px-5 font-mono tabular-nums text-[#F3F5F8]">3</td>
+                      <td className="py-4 px-5 text-[#14B87A]">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Check className="w-3.5 h-3.5" /> {t.pricing.tierIndicatorsIssue}
+                        </span>
+                      </td>
+                      <td className="py-4 px-5 text-right font-mono tabular-nums text-[#F3F5F8]">
+                        $49
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="py-4 px-5 font-semibold text-[#F3F5F8]">{t.pricing.tierSingle}</td>
+                      <td className="py-4 px-5 text-[#A5AEBD]">
+                        {t.pricing.tierSingleDesc}
+                      </td>
+                      <td className="py-4 px-5 font-mono tabular-nums text-[#F3F5F8]">1–3</td>
+                      <td className="py-4 px-5 text-[#14B87A]">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Check className="w-3.5 h-3.5" /> {t.pricing.instantCheckout}
+                        </span>
+                      </td>
+                      <td className="py-4 px-5 text-right font-mono tabular-nums text-[#F3F5F8]">
+                        {t.pricing.perMoOr}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="py-4 px-5 font-semibold text-[#F3F5F8]">{t.pricing.tierBundle}</td>
+                      <td className="py-4 px-5 text-[#A5AEBD]">
+                        {t.pricing.tierBundleDesc}
+                      </td>
+                      <td className="py-4 px-5 font-mono tabular-nums text-[#F3F5F8]">3–5</td>
+                      <td className="py-4 px-5 text-[#14B87A]">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Check className="w-3.5 h-3.5" /> {t.pricing.instantCheckout}
+                        </span>
+                      </td>
+                      <td className="py-4 px-5 text-right font-mono tabular-nums text-[#F3F5F8]">
+                        {t.pricing.perMoOr}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+        </main>
+      )}
+
+      <footer className="border-t border-white/[0.08] bg-[#0B0E14]">
+        <div className="max-w-[1200px] mx-auto px-6 py-10 flex flex-col md:flex-row md:items-center justify-between gap-6 text-xs text-[#8E98A8]">
+          <div>
+            <p className="font-display font-semibold text-[#F3F5F8] text-sm">MaximeFX.com</p>
+            <p className="mt-1 max-w-md leading-relaxed">
+              {t.footer.disclaimer}
+            </p>
+          </div>
+          <div className="flex items-center gap-6 shrink-0 flex-wrap">
+            <button
+              type="button"
+              onClick={() => {
+                setView('store');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="hover:text-[#F3F5F8] transition-colors whitespace-nowrap"
+            >
+              {t.footer.software}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setView('store');
+                setTimeout(() => {
+                  document.getElementById('indicators')?.scrollIntoView({ behavior: 'smooth' });
+                }, 60);
+              }}
+              className="hover:text-[#F3F5F8] transition-colors whitespace-nowrap"
+            >
+              {t.footer.indicators}
+            </button>
+            <button
+              type="button"
+              onClick={() => setCartOpen(true)}
+              className="hover:text-[#F3F5F8] transition-colors whitespace-nowrap"
+            >
+              {t.footer.cart} ({cart.length})
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                if (user) {
+                  setView('dashboard');
+                } else {
+                  const signedIn = await handleSignIn();
+                  if (signedIn) setView('dashboard');
+                }
+              }}
+              className="hover:text-[#F3F5F8] transition-colors whitespace-nowrap"
+            >
+              {t.footer.memberDashboard}
+            </button>
+            <span>© {new Date().getFullYear()}</span>
+          </div>
+        </div>
+      </footer>
+
+      {selectedProduct && (
+        <ProductDetailModal
+          product={selectedProduct}
+          defaultPlan={billingPlan}
+          onClose={() => setSelectedProduct(null)}
+          onAddToCart={handleAddToCart}
+          onBuyNow={handleBuyNow}
+        />
+      )}
+
+      <CartCheckoutDrawer
+        open={cartOpen}
+        onClose={() => setCartOpen(false)}
+        items={cart}
+        onRemoveItem={(idx) => setCart((prev) => prev.filter((_, i) => i !== idx))}
+        onClearCart={() => setCart([])}
+        user={user}
+        onSignIn={handleSignIn}
+        onPurchaseComplete={async () => {
+          if (user) {
+            await refreshMemberData(user);
+          }
+          setView('dashboard');
+          showToast('Order complete. Your license keys are ready to download.');
+        }}
+      />
+    </div>
+  );
+}

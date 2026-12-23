@@ -1,0 +1,6 @@
+{
+  "name": "Meridian Desk",
+  "description": "Downloadable trading software storefront for stocks, forex, and indices featuring live market data, secure checkout, automated license key generation, and a member dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

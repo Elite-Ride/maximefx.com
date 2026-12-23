@@ -1,0 +1,294 @@
+{
+  "entities": {
+    "userProfile": {
+      "title": "User Profile",
+      "description": "Private member account profile and saved market watchlist.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "memberTier": {
+          "type": "string",
+          "enum": ["starter", "licensed"]
+        },
+        "starterIssued": {
+          "type": "boolean"
+        },
+        "watchlist": {
+          "type": "array",
+          "description": "Up to 20 saved market ticker symbols."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "memberTier", "starterIssued", "watchlist", "createdAt", "updatedAt"]
+    },
+    "order": {
+      "title": "Order",
+      "description": "Immutable completed software purchase record owned by a member.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "itemsSummary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "productIds": {
+          "type": "array",
+          "description": "Purchased software product identifiers (max 10)."
+        },
+        "totalCents": {
+          "type": "number"
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["USD"]
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["whop", "stripe", "sandbox_card"]
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["paid"]
+        },
+        "receiptRef": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 120
+        },
+        "billingName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "last4": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 4,
+          "pattern": "^[0-9]{4}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "itemsSummary", "productIds", "totalCents", "currency", "paymentMethod", "paymentStatus", "receiptRef", "billingName", "last4", "createdAt"]
+    },
+    "license": {
+      "title": "License",
+      "description": "Automated software license key generated for a registered member.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "productId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9\\-]+$"
+        },
+        "productName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "planType": {
+          "type": "string",
+          "enum": ["starter_trial", "monthly", "lifetime"]
+        },
+        "licenseKey": {
+          "type": "string",
+          "minLength": 18,
+          "maxLength": 24,
+          "pattern": "^(MFX|MRDN)-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$"
+        },
+        "keySignature": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128
+        },
+        "seatLimit": {
+          "type": "number"
+        },
+        "activations": {
+          "type": "array",
+          "description": "Active workstation labels (max 5)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "revoked"]
+        },
+        "expiresAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "orderId", "productId", "productName", "planType", "licenseKey", "keySignature", "seatLimit", "activations", "status", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "adminRecord": {
+      "title": "Admin Record",
+      "description": "Server-managed administrator role assignment.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        }
+      },
+      "required": ["uid", "email"]
+    },
+    "priceAlert": {
+      "title": "Price Alert",
+      "description": "Member-defined high or low threshold price alert for stocks, forex, or indices.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16,
+          "pattern": "^[A-Z0-9]+$"
+        },
+        "displaySymbol": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "category": {
+          "type": "string",
+          "enum": ["stocks", "forex", "indices"]
+        },
+        "condition": {
+          "type": "string",
+          "enum": ["above", "below"]
+        },
+        "targetPrice": {
+          "type": "number"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "triggered": {
+          "type": "boolean"
+        },
+        "triggeredPrice": {
+          "type": "number"
+        },
+        "triggeredAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "symbol", "displaySymbol", "category", "condition", "targetPrice", "active", "triggered", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/userProfile" },
+      "description": "Private member account profile and saved market watchlist."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/order" },
+      "description": "Immutable completed software purchase records scoped to ownerId."
+    },
+    "/licenses/{licenseId}": {
+      "schema": { "$ref": "#/entities/license" },
+      "description": "Software license keys owned by ownerId with workstation activations."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/adminRecord" },
+      "description": "Trusted administrator lookup collection (read-only for clients)."
+    },
+    "/priceAlerts/{alertId}": {
+      "schema": { "$ref": "#/entities/priceAlert" },
+      "description": "Member-defined high/low market price alerts scoped strictly to ownerId."
+    }
+  }
+}

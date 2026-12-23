@@ -1,0 +1,688 @@
+import { useMemo, useState } from 'react';
+import type { User } from 'firebase/auth';
+import {
+  Activity,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  LayoutGrid,
+  List,
+  Loader2,
+  Lock,
+  Search,
+  ShoppingBag,
+  X,
+} from 'lucide-react';
+import type { BacktestSubject } from './BacktestModal';
+import { formatCurrencyCents } from '../shared/catalog';
+import {
+  INDICATOR_CATEGORIES,
+  INDICATOR_LIBRARY,
+  type IndicatorCategory,
+  type IndicatorItem,
+} from '../shared/indicators';
+import { downloadIndicatorPackage } from '../lib/api';
+import type { CartItem, LicenseRecord } from '../types';
+
+interface IndicatorsLibrarySectionProps {
+  compact?: boolean;
+  user: User | null;
+  licenses: LicenseRecord[];
+  onRequireSignIn: () => Promise<User | null>;
+  onAddToCart: (item: CartItem) => void;
+  onBuyNow: (item: CartItem) => void;
+  onNotify?: (message: string) => void;
+  onDownloadRecorded?: (entry: {
+    productId: string;
+    productName: string;
+    fileName: string;
+    planType: LicenseRecord['planType'];
+    licenseKey: string;
+  }) => void;
+  onBacktest?: (subject: BacktestSubject) => void;
+}
+
+type SortMode = 'newest' | 'az' | 'za';
+type ViewMode = 'grid' | 'list';
+
+const PAGE_SIZE = 24;
+
+function IndicatorThumb({
+  item,
+  className = '',
+}: {
+  item: IndicatorItem;
+  className?: string;
+}) {
+  const [failed, setFailed] = useState(false);
+
+  if (!item.imageUrl || failed) {
+    return (
+      <div
+        className={`w-full h-full bg-[#121824] flex flex-col items-center justify-center p-4 text-center ${className}`}
+      >
+        <p className="font-mono text-[11px] text-[#8E98A8]">{item.category}</p>
+        <p className="text-xs font-medium text-[#D6DCE6] mt-1 line-clamp-2">{item.shortTitle}</p>
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={item.imageUrl}
+      alt={`${item.shortTitle} MetaTrader 4 chart preview`}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+      className={`w-full h-full object-cover object-center bg-[#0B0E14] transition-transform duration-300 group-hover:scale-[1.02] ${className}`}
+    />
+  );
+}
+
+export function IndicatorsLibrarySection({
+  compact = false,
+  user,
+  licenses,
+  onRequireSignIn,
+  onAddToCart,
+  onBuyNow,
+  onNotify,
+  onDownloadRecorded,
+  onBacktest,
+}: IndicatorsLibrarySectionProps) {
+  const [query, setQuery] = useState('');
+  const [category, setCategory] = useState<'all' | IndicatorCategory>('all');
+  const [sort, setSort] = useState<SortMode>('newest');
+  const [viewMode, setViewMode] = useState<ViewMode>(compact ? 'list' : 'grid');
+  const [page, setPage] = useState(1);
+  const [selected, setSelected] = useState<IndicatorItem | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [downloadedIds, setDownloadedIds] = useState<Record<string, boolean>>({});
+  const [errorById, setErrorById] = useState<Record<string, string>>({});
+
+  const licensedByProductId = useMemo(() => {
+    const map = new Map<string, LicenseRecord>();
+    if (!user) return map;
+    for (const lic of licenses) {
+      if (lic.status === 'active') {
+        map.set(lic.productId, lic);
+      }
+    }
+    return map;
+  }, [user, licenses]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = INDICATOR_LIBRARY.filter((item) => {
+      if (category !== 'all' && item.category !== category) return false;
+      if (!q) return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        item.shortDesc.toLowerCase().includes(q) ||
+        item.fileName.toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q)
+      );
+    });
+
+    const sorted = [...list];
+    if (sort === 'az') {
+      sorted.sort((a, b) => a.shortTitle.localeCompare(b.shortTitle));
+    } else if (sort === 'za') {
+      sorted.sort((a, b) => b.shortTitle.localeCompare(a.shortTitle));
+    } else {
+      sorted.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+    }
+    return sorted;
+  }, [query, category, sort]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const startIdx = (safePage - 1) * PAGE_SIZE;
+  const pageItems = filtered.slice(startIdx, startIdx + PAGE_SIZE);
+
+  const handleFilterChange = (nextCategory: 'all' | IndicatorCategory) => {
+    setCategory(nextCategory);
+    setPage(1);
+  };
+
+  const handleDownload = async (item: IndicatorItem, license: LicenseRecord) => {
+    setBusyId(item.id);
+    setErrorById((prev) => {
+      if (!prev[item.id]) return prev;
+      const copy = { ...prev };
+      delete copy[item.id];
+      return copy;
+    });
+    try {
+      await downloadIndicatorPackage({
+        id: item.id,
+        fileName: item.fileName,
+        licenseKey: license.licenseKey,
+        keySignature: license.keySignature,
+        planType: license.planType,
+      });
+      setDownloadedIds((prev) => ({ ...prev, [item.id]: true }));
+      onDownloadRecorded?.({
+        productId: item.id,
+        productName: item.shortTitle,
+        fileName: item.fileName,
+        planType: license.planType,
+        licenseKey: license.licenseKey,
+      });
+      onNotify?.(`Downloaded ${item.fileName}.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Download requires login and payment.';
+      setErrorById((prev) => ({ ...prev, [item.id]: msg }));
+      onNotify?.(msg);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handlePurchaseAction = async (item: IndicatorItem, buyImmediately: boolean) => {
+    const cartEntry: CartItem = {
+      productId: item.id,
+      planType: 'lifetime',
+      platform: 'windows',
+    };
+    if (buyImmediately && !user) {
+      const signedIn = await onRequireSignIn();
+      if (!signedIn) return;
+    }
+    setSelected(null);
+    if (buyImmediately) {
+      onBuyNow(cartEntry);
+    } else {
+      onAddToCart(cartEntry);
+    }
+  };
+
+  const renderActionButton = (item: IndicatorItem, fullWidth = false) => {
+    const license = licensedByProductId.get(item.id);
+    if (license) {
+      const isBusy = busyId === item.id;
+      const isDone = Boolean(downloadedIds[item.id]);
+      return (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            handleDownload(item, license);
+          }}
+          disabled={isBusy}
+          className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
+            fullWidth ? 'w-full py-2.5 text-sm' : ''
+          } ${
+            isDone
+              ? 'bg-[#1D2535] text-[#14B87A] border border-[#14B87A]/35 hover:bg-[#242F43]'
+              : 'bg-[#14B87A] text-[#06140E] hover:bg-[#10A36C]'
+          }`}
+        >
+          {isBusy ? (
+            <>
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              Downloading...
+            </>
+          ) : isDone ? (
+            <>
+              <Check className="w-3.5 h-3.5" />
+              Downloaded
+            </>
+          ) : (
+            <>
+              <Download className="w-3.5 h-3.5" />
+              Download
+            </>
+          )}
+        </button>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          handlePurchaseAction(item, true);
+        }}
+        className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 bg-[#14B87A] text-[#06140E] hover:bg-[#10A36C] ${
+          fullWidth ? 'w-full py-2.5 text-sm' : ''
+        }`}
+      >
+        <Lock className="w-3 h-3" />
+        {user
+          ? `Buy ${formatCurrencyCents(item.priceCents)}`
+          : `Sign In · ${formatCurrencyCents(item.priceCents)}`}
+      </button>
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-5">
+        <div>
+          <h2 className={`${compact ? 'text-2xl' : 'text-2xl md:text-3xl'} font-semibold tracking-tight text-[#F3F5F8]`}>
+            MT4 Indicator Store
+          </h2>
+          <p className="text-sm text-[#8E98A8] mt-2 max-w-2xl">
+            <span className="font-mono tabular-nums text-[#F3F5F8]">
+              {INDICATOR_LIBRARY.length}
+            </span>{' '}
+            MetaTrader 4 indicators at{' '}
+            <span className="font-mono tabular-nums text-[#14B87A]">$49</span> each
+            <span aria-hidden="true"> · </span>
+            <span className="text-[#A5AEBD]">
+              Sign in and complete checkout to unlock instant .zip downloads &amp; license keys
+            </span>
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[#8E98A8] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setPage(1);
+              }}
+              placeholder="Search indicators..."
+              aria-label="Search MT4 indicators"
+              className="pl-9 pr-8 py-2 text-xs bg-[#111620] border border-white/[0.1] rounded-md text-[#F3F5F8] placeholder:text-[#6B7687] w-56 sm:w-64 focus:outline-none focus:border-[#14B87A]/60"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuery('');
+                  setPage(1);
+                }}
+                aria-label="Clear search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#8E98A8] hover:text-[#F3F5F8]"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          <select
+            aria-label="Sort indicators"
+            value={sort}
+            onChange={(e) => {
+              setSort(e.target.value as SortMode);
+              setPage(1);
+            }}
+            className="px-3 py-2 text-xs bg-[#111620] border border-white/[0.1] rounded-md text-[#F3F5F8] focus:outline-none focus:border-[#14B87A]/60"
+          >
+            <option value="newest">Newest first</option>
+            <option value="az">Name A–Z</option>
+            <option value="za">Name Z–A</option>
+          </select>
+
+          <div className="flex items-center p-1 bg-[#111620] border border-white/[0.08] rounded-md">
+            <button
+              type="button"
+              onClick={() => setViewMode('grid')}
+              aria-label="Grid view"
+              className={`p-1.5 rounded-sm transition-colors ${
+                viewMode === 'grid' ? 'bg-[#1D2535] text-[#F3F5F8]' : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+              }`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('list')}
+              aria-label="List view"
+              className={`p-1.5 rounded-sm transition-colors ${
+                viewMode === 'list' ? 'bg-[#1D2535] text-[#F3F5F8]' : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+              }`}
+            >
+              <List className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Category Filter Strip */}
+      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        {INDICATOR_CATEGORIES.map((cat) => (
+          <button
+            key={cat.id}
+            type="button"
+            onClick={() => handleFilterChange(cat.id)}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+              category === cat.id
+                ? 'bg-[#1D2535] border-[#14B87A]/40 text-[#F3F5F8]'
+                : 'bg-[#111620] border-white/[0.07] text-[#8E98A8] hover:text-[#F3F5F8]'
+            }`}
+          >
+            {cat.label}
+            <span className="ml-1.5 font-mono tabular-nums text-[11px] text-[#6B7687]">
+              {cat.count}
+            </span>
+          </button>
+        ))}
+      </div>
+
+      {/* Status Row */}
+      <div className="flex items-center justify-between gap-4 text-xs text-[#8E98A8] border-b border-white/[0.08] pb-3">
+        <p className="font-mono tabular-nums">
+          {filtered.length === 0
+            ? 'No matching indicators'
+            : `Showing ${startIdx + 1}–${Math.min(startIdx + PAGE_SIZE, filtered.length)} of ${filtered.length}`}
+        </p>
+        {totalPages > 1 && (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={safePage <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              className="px-2.5 py-1 rounded border border-white/[0.08] bg-[#111620] text-[#F3F5F8] disabled:opacity-40 hover:bg-[#1A2232] inline-flex items-center gap-1"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              Prev
+            </button>
+            <span className="font-mono tabular-nums px-1">
+              {safePage} / {totalPages}
+            </span>
+            <button
+              type="button"
+              disabled={safePage >= totalPages}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              className="px-2.5 py-1 rounded border border-white/[0.08] bg-[#111620] text-[#F3F5F8] disabled:opacity-40 hover:bg-[#1A2232] inline-flex items-center gap-1"
+            >
+              Next
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+      </div>
+
+      {pageItems.length === 0 ? (
+        <div className="p-10 bg-[#111620] border border-white/[0.08] rounded-lg text-center">
+          <p className="text-sm font-medium text-[#F3F5F8]">No indicators match your filter</p>
+          <p className="text-xs text-[#8E98A8] mt-1">
+            Try clearing your search or switching to All Indicators.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setQuery('');
+              setCategory('all');
+              setPage(1);
+            }}
+            className="mt-4 px-4 py-2 text-xs font-medium text-[#F3F5F8] bg-[#1D2535] rounded-md hover:bg-[#273146]"
+          >
+            Reset Filters
+          </button>
+        </div>
+      ) : viewMode === 'grid' ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
+          {pageItems.map((item) => {
+            const owned = licensedByProductId.has(item.id);
+            return (
+              <article
+                key={item.id}
+                onClick={() => setSelected(item)}
+                className="group bg-[#111620] border border-white/[0.08] rounded-lg overflow-hidden flex flex-col cursor-pointer hover:border-white/[0.16] transition-colors"
+              >
+                <div className="aspect-[16/9] w-full overflow-hidden border-b border-white/[0.06] bg-[#0B0E14]">
+                  <IndicatorThumb item={item} />
+                </div>
+
+                <div className="p-4 flex-1 flex flex-col justify-between gap-3">
+                  <div>
+                    <p className="text-[11px] text-[#8E98A8] truncate">
+                      {item.category}
+                      <span aria-hidden="true"> · </span>
+                      MT4
+                      <span aria-hidden="true"> · </span>
+                      {owned ? (
+                        <span className="text-[#14B87A] font-medium">Licensed</span>
+                      ) : (
+                        <span>Lifetime · 3 seats</span>
+                      )}
+                    </p>
+                    <h3 className="text-sm font-semibold text-[#F3F5F8] group-hover:text-[#14B87A] transition-colors mt-1 line-clamp-1">
+                      {item.shortTitle}
+                    </h3>
+                    <p className="text-xs text-[#9AA4B5] leading-relaxed mt-1.5 line-clamp-2">
+                      {item.shortDesc}
+                    </p>
+                    {errorById[item.id] && (
+                      <p className="text-[11px] text-[#E05260] mt-1.5">{errorById[item.id]}</p>
+                    )}
+                  </div>
+
+                  <div className="pt-3 border-t border-white/[0.06] flex items-center justify-between gap-2">
+                    <span className="font-mono tabular-nums text-sm font-semibold text-[#F3F5F8]">
+                      {owned ? 'Unlocked' : formatCurrencyCents(item.priceCents)}
+                    </span>
+                    {renderActionButton(item)}
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="bg-[#111620] border border-white/[0.08] rounded-lg overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-white/[0.08] text-xs font-medium text-[#8E98A8]">
+                  <th className="py-3 px-4">Indicator</th>
+                  <th className="py-3 px-4 hidden md:table-cell">Category</th>
+                  <th className="py-3 px-4 hidden lg:table-cell">Archive</th>
+                  <th className="py-3 px-4 hidden sm:table-cell">Price</th>
+                  <th className="py-3 px-4 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.06] text-sm">
+                {pageItems.map((item) => {
+                  const owned = licensedByProductId.has(item.id);
+                  return (
+                    <tr
+                      key={item.id}
+                      onClick={() => setSelected(item)}
+                      className="hover:bg-white/[0.025] cursor-pointer transition-colors"
+                    >
+                      <td className="py-3 px-4">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-16 h-10 rounded overflow-hidden border border-white/[0.08] bg-[#0B0E14] shrink-0 hidden sm:block">
+                            <IndicatorThumb item={item} />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="font-medium text-[#F3F5F8] truncate max-w-[280px]">
+                              {item.shortTitle}
+                            </p>
+                            <p className="text-xs text-[#8E98A8] truncate max-w-[340px]">
+                              {item.shortDesc}
+                            </p>
+                            {errorById[item.id] && (
+                              <p className="text-[11px] text-[#E05260] mt-0.5">{errorById[item.id]}</p>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-xs text-[#A5AEBD] whitespace-nowrap hidden md:table-cell">
+                        {item.category}
+                      </td>
+                      <td className="py-3 px-4 font-mono text-xs text-[#8E98A8] whitespace-nowrap hidden lg:table-cell max-w-[200px] truncate">
+                        {item.fileName}
+                      </td>
+                      <td className="py-3 px-4 font-mono tabular-nums text-xs whitespace-nowrap hidden sm:table-cell">
+                        {owned ? (
+                          <span className="text-[#14B87A] font-medium">Licensed</span>
+                        ) : (
+                          <span className="text-[#F3F5F8] font-semibold">
+                            {formatCurrencyCents(item.priceCents)}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right">{renderActionButton(item)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Pagination */}
+      {totalPages > 1 && (
+        <div className="flex items-center justify-between gap-4 pt-2 text-xs text-[#8E98A8]">
+          <p className="font-mono tabular-nums">
+            Page {safePage} of {totalPages}
+          </p>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={safePage <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              className="px-3 py-1.5 rounded-md border border-white/[0.08] bg-[#111620] text-[#F3F5F8] disabled:opacity-40 hover:bg-[#1A2232] inline-flex items-center gap-1"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              Previous
+            </button>
+            <button
+              type="button"
+              disabled={safePage >= totalPages}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              className="px-3 py-1.5 rounded-md border border-white/[0.08] bg-[#111620] text-[#F3F5F8] disabled:opacity-40 hover:bg-[#1A2232] inline-flex items-center gap-1"
+            >
+              Next
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Preview & Checkout/Download Modal */}
+      {selected && (() => {
+        const ownedLicense = licensedByProductId.get(selected.id);
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs"
+            role="dialog"
+            aria-modal="true"
+            aria-label={selected.title}
+            onClick={() => setSelected(null)}
+          >
+            <div
+              className="relative w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-[#111620] border border-white/[0.1] rounded-lg"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                onClick={() => setSelected(null)}
+                aria-label="Close indicator preview"
+                className="absolute top-4 right-4 z-10 p-2 rounded-md text-[#8E98A8] hover:text-[#F3F5F8] bg-[#0B0E14]/85 border border-white/[0.08] transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+
+              <div className="aspect-[16/9] w-full overflow-hidden border-b border-white/[0.08] bg-[#0B0E14]">
+                <IndicatorThumb item={selected} />
+              </div>
+
+              <div className="p-6 space-y-5">
+                <div>
+                  <p className="text-xs text-[#8E98A8]">
+                    {selected.category}
+                    <span aria-hidden="true"> · </span>
+                    MetaTrader 4
+                    <span aria-hidden="true"> · </span>
+                    <span className="font-mono tabular-nums">{selected.date || 'Archived'}</span>
+                    <span aria-hidden="true"> · </span>
+                    {ownedLicense ? (
+                      <span className="text-[#14B87A]">Licensed</span>
+                    ) : (
+                      <span className="font-mono tabular-nums text-[#F3F5F8]">
+                        {formatCurrencyCents(selected.priceCents)} Lifetime
+                      </span>
+                    )}
+                  </p>
+                  <h3 className="text-xl font-semibold text-[#F3F5F8] mt-1.5">{selected.title}</h3>
+                  <p className="text-sm text-[#B5BECC] leading-relaxed mt-2.5">
+                    {selected.shortDesc}
+                  </p>
+                </div>
+
+                <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs border-y border-white/[0.08] py-4">
+                  <div>
+                    <dt className="text-[#8E98A8]">Archive File</dt>
+                    <dd className="font-mono text-[#F3F5F8] mt-0.5 break-all">{selected.fileName}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[#8E98A8]">License Access</dt>
+                    <dd className="text-[#F3F5F8] mt-0.5">
+                      {ownedLicense
+                        ? 'Active — ready to download'
+                        : 'Login & payment required before download'}
+                    </dd>
+                  </div>
+                </dl>
+
+                <div className="text-xs text-[#9AA4B5] space-y-1.5">
+                  <p className="font-medium text-[#F3F5F8]">How to Install in MetaTrader 4</p>
+                  <ol className="list-decimal list-inside space-y-1">
+                    <li>Sign in and complete checkout to receive your signed license key and unlock the archive.</li>
+                    <li>Extract <code className="font-mono text-[#D6DCE6]">{selected.fileName}</code> and open <span className="text-[#D6DCE6]">MT4 → File → Open Data Folder → MQL4 → Indicators</span>.</li>
+                    <li>Copy the extracted indicator file in, restart MT4, and drag it onto any chart.</li>
+                  </ol>
+                </div>
+
+                {errorById[selected.id] && (
+                  <p className="text-xs text-[#E05260]">{errorById[selected.id]}</p>
+                )}
+
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 pt-1">
+                  {onBacktest && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const subj: BacktestSubject = {
+                          id: selected.id,
+                          name: selected.shortTitle,
+                          categoryLabel: `MT4 · ${selected.category}`,
+                          itemType: 'indicator',
+                          categoryHint: `${selected.category} ${selected.shortTitle}`,
+                        };
+                        setSelected(null);
+                        onBacktest(subj);
+                      }}
+                      className="px-4 py-2.5 text-sm font-medium text-[#F3F5F8] bg-[#161C28] border border-white/[0.1] rounded-md hover:bg-[#1F2738] inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+                    >
+                      <Activity className="w-4 h-4 text-[#14B87A]" />
+                      Backtest
+                    </button>
+                  )}
+                  {ownedLicense ? (
+                    <div className="flex-1">{renderActionButton(selected, true)}</div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handlePurchaseAction(selected, false)}
+                        className="px-4 py-2.5 text-sm font-medium text-[#F3F5F8] bg-[#1B2230] border border-white/[0.1] rounded-md hover:bg-[#232C3D] inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+                      >
+                        <ShoppingBag className="w-4 h-4" />
+                        Add to Cart
+                      </button>
+                      <div className="flex-1">{renderActionButton(selected, true)}</div>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+    </div>
+  );
+}

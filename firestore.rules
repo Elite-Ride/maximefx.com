@@ -1,0 +1,293 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'maxblanc4577@gmail.com'
+      );
+    }
+
+    function isOwner(ownerId) {
+      return isSignedIn() && request.auth.uid == ownerId;
+    }
+
+    function isValidWatchlist(list) {
+      return list is list &&
+        list.size() <= 20 &&
+        (list.size() == 0 || (list[0] is string && list[0].size() >= 1 && list[0].size() <= 16));
+    }
+
+    function isValidActivations(list) {
+      return list is list &&
+        list.size() <= 5 &&
+        (list.size() == 0 || (list[0] is string && list[0].size() >= 1 && list[0].size() <= 80));
+    }
+
+    function isValidProductIds(list) {
+      return list is list &&
+        list.size() >= 1 &&
+        list.size() <= 10 &&
+        list[0] is string &&
+        list[0].size() >= 1 &&
+        list[0].size() <= 64;
+    }
+
+    function isValidUserProfile(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.uid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.uid == request.auth.uid &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500)) &&
+        data.memberTier in ['starter', 'licensed'] &&
+        data.starterIssued is bool &&
+        isValidWatchlist(data.watchlist) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return data.id is string && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.itemsSummary is string && data.itemsSummary.size() >= 1 && data.itemsSummary.size() <= 500 &&
+        isValidProductIds(data.productIds) &&
+        data.totalCents is number && data.totalCents > 0 && data.totalCents <= 10000000 &&
+        data.currency == 'USD' &&
+        data.paymentMethod in ['whop', 'stripe', 'sandbox_card'] &&
+        data.paymentStatus == 'paid' &&
+        data.receiptRef is string && data.receiptRef.size() >= 6 && data.receiptRef.size() <= 120 &&
+        data.billingName is string && data.billingName.size() >= 1 && data.billingName.size() <= 120 &&
+        data.last4 is string && data.last4.size() == 4 && data.last4.matches('^[0-9]{4}$') &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidLicense(data) {
+      return data.id is string && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.orderId is string && isValidId(data.orderId) &&
+        data.productId is string && data.productId.size() >= 1 && data.productId.size() <= 64 &&
+        data.productId.matches('^[a-z0-9\\-]+$') &&
+        data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 120 &&
+        data.planType in ['starter_trial', 'monthly', 'lifetime'] &&
+        data.licenseKey is string && data.licenseKey.size() >= 18 && data.licenseKey.size() <= 24 &&
+        data.licenseKey.matches('^(MFX|MRDN)-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$') &&
+        data.keySignature is string && data.keySignature.size() >= 16 && data.keySignature.size() <= 128 &&
+        data.seatLimit is number && data.seatLimit >= 1 && data.seatLimit <= 5 &&
+        isValidActivations(data.activations) &&
+        data.activations.size() <= data.seatLimit &&
+        data.status in ['active', 'revoked'] &&
+        data.expiresAt is string && data.expiresAt.size() >= 4 && data.expiresAt.size() <= 40 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPriceAlert(data) {
+      return data.id is string && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 16 &&
+        data.symbol.matches('^[A-Z0-9]+$') &&
+        data.displaySymbol is string && data.displaySymbol.size() >= 1 && data.displaySymbol.size() <= 32 &&
+        data.category in ['stocks', 'forex', 'indices'] &&
+        data.condition in ['above', 'below'] &&
+        data.targetPrice is number && data.targetPrice > 0 && data.targetPrice <= 10000000 &&
+        data.active is bool &&
+        data.triggered is bool &&
+        (!('triggeredPrice' in data) || (data.triggeredPrice is number && data.triggeredPrice > 0 && data.triggeredPrice <= 10000000)) &&
+        (!('triggeredAt' in data) || (data.triggeredAt is string && data.triggeredAt.size() <= 40)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        userId == request.auth.uid &&
+        incoming().keys().hasAll(['uid', 'email', 'displayName', 'memberTier', 'starterIssued', 'watchlist', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'memberTier', 'starterIssued', 'watchlist', 'createdAt', 'updatedAt']) &&
+        isValidUserProfile(incoming()) &&
+        incoming().memberTier == 'starter' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'watchlist', 'updatedAt'])
+          ) ||
+          (
+            isOwner(userId) &&
+            existing().starterIssued == false &&
+            incoming().starterIssued == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['starterIssued', 'updatedAt'])
+          ) ||
+          (
+            isOwner(userId) &&
+            incoming().memberTier == 'licensed' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberTier', 'updatedAt'])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(orderId) &&
+        incoming().id == orderId &&
+        incoming().keys().hasAll(['id', 'ownerId', 'itemsSummary', 'productIds', 'totalCents', 'currency', 'paymentMethod', 'paymentStatus', 'receiptRef', 'billingName', 'last4', 'createdAt']) &&
+        incoming().keys().hasOnly(['id', 'ownerId', 'itemsSummary', 'productIds', 'totalCents', 'currency', 'paymentMethod', 'paymentStatus', 'receiptRef', 'billingName', 'last4', 'createdAt']) &&
+        isValidOrder(incoming()) &&
+        incoming().createdAt == request.time;
+
+      allow update, delete: if false;
+    }
+
+    match /licenses/{licenseId} {
+      allow get: if isValidId(licenseId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(licenseId) &&
+        incoming().id == licenseId &&
+        incoming().keys().hasAll(['id', 'ownerId', 'orderId', 'productId', 'productName', 'planType', 'licenseKey', 'keySignature', 'seatLimit', 'activations', 'status', 'expiresAt', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'ownerId', 'orderId', 'productId', 'productName', 'planType', 'licenseKey', 'keySignature', 'seatLimit', 'activations', 'status', 'expiresAt', 'createdAt', 'updatedAt']) &&
+        isValidLicense(incoming()) &&
+        incoming().status == 'active' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (incoming().planType == 'starter_trial' && incoming().orderId == 'starter_onboarding') ||
+          getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.ownerId == request.auth.uid
+        );
+
+      allow update: if isVerified() &&
+        isValidId(licenseId) &&
+        isValidLicense(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().orderId == existing().orderId &&
+        incoming().productId == existing().productId &&
+        incoming().productName == existing().productName &&
+        incoming().planType == existing().planType &&
+        incoming().seatLimit == existing().seatLimit &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(existing().ownerId) &&
+            existing().status == 'active' &&
+            incoming().status == 'active' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['activations', 'updatedAt'])
+          ) ||
+          (
+            isOwner(existing().ownerId) &&
+            existing().status == 'active' &&
+            incoming().status == 'revoked' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) ||
+          (
+            isOwner(existing().ownerId) &&
+            existing().status == 'active' &&
+            incoming().status == 'active' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['licenseKey', 'keySignature', 'activations', 'updatedAt'])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /priceAlerts/{alertId} {
+      allow get: if isValidId(alertId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(alertId) &&
+        incoming().id == alertId &&
+        incoming().keys().hasAll(['id', 'ownerId', 'symbol', 'displaySymbol', 'category', 'condition', 'targetPrice', 'active', 'triggered', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'ownerId', 'symbol', 'displaySymbol', 'category', 'condition', 'targetPrice', 'active', 'triggered', 'triggeredPrice', 'triggeredAt', 'createdAt', 'updatedAt']) &&
+        isValidPriceAlert(incoming()) &&
+        incoming().triggered == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(alertId) &&
+        isValidPriceAlert(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().symbol == existing().symbol &&
+        incoming().displaySymbol == existing().displaySymbol &&
+        incoming().category == existing().category &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(existing().ownerId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['active', 'updatedAt'])
+          ) ||
+          (
+            isOwner(existing().ownerId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['targetPrice', 'condition', 'triggered', 'active', 'updatedAt'])
+          ) ||
+          (
+            isOwner(existing().ownerId) &&
+            incoming().triggered == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['triggered', 'triggeredPrice', 'triggeredAt', 'active', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isVerified() && isValidId(alertId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+  }
+}
