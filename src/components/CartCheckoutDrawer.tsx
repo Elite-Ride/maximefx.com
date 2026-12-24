@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { Check, Copy, Lock, ShieldCheck, Trash2, X } from 'lucide-react';
 import {
@@ -12,6 +12,7 @@ import {
   fetchCheckoutConfig,
 } from '../lib/api';
 import { persistCompletedPurchase } from '../lib/firestoreStore';
+import { copyTextSafe } from '../lib/safeUtils';
 import type { CartItem, IssuedLicensePayload } from '../types';
 
 interface CartCheckoutDrawerProps {
@@ -41,34 +42,70 @@ export function CartCheckoutDrawer({
   onSignIn,
   onPurchaseComplete,
 }: CartCheckoutDrawerProps) {
-  const [step, setStep] = useState<'cart' | 'payment' | 'confirmed'>('cart');
+  const [step, setStep] = useState<'cart' | 'payment' | '3ds' | 'confirmed'>('cart');
   const [gatewayMode, setGatewayMode] = useState<'whop' | 'stripe' | 'sandbox'>('sandbox');
+  const [whopEnvironment, setWhopEnvironment] = useState<'sandbox' | 'production'>('sandbox');
   const [checkoutToken, setCheckoutToken] = useState<string>('');
   const [billingName, setBillingName] = useState('');
   const [cardNumber, setCardNumber] = useState('');
   const [expiry, setExpiry] = useState('');
   const [cvc, setCvc] = useState('');
   const [postal, setPostal] = useState('');
+  const [threeDsPassword, setThreeDsPassword] = useState('');
+  const [pendingLast4, setPendingLast4] = useState('4242');
+  const [futureDeclineWarning, setFutureDeclineWarning] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [confirmedReceipt, setConfirmedReceipt] = useState<{
     receiptRef: string;
     totalCents: number;
     licenses: IssuedLicensePayload[];
+    futureDeclineSimulated?: boolean;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (open) {
-      fetchCheckoutConfig()
-        .then((cfg) => setGatewayMode(cfg.mode))
-        .catch(() => setGatewayMode('sandbox'));
-      if (user?.displayName && !billingName) {
-        setBillingName(user.displayName);
-      }
-      setErrorMsg(null);
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    fetchCheckoutConfig()
+      .then((cfg) => {
+        if (cancelled) return;
+        setGatewayMode(cfg.mode);
+        if (cfg.whopEnvironment) {
+          setWhopEnvironment(cfg.whopEnvironment);
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setGatewayMode('sandbox');
+        setWhopEnvironment('sandbox');
+      });
+    if (user?.displayName) {
+      setBillingName((prev) => prev || user.displayName || '');
     }
-  }, [open, user, billingName]);
+    setErrorMsg(null);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, user]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   if (!open) return null;
 
@@ -89,6 +126,8 @@ export function CartCheckoutDrawer({
     setErrorMsg(null);
     setCardNumber('');
     setCvc('');
+    setThreeDsPassword('');
+    setFutureDeclineWarning(false);
     onClose();
   };
 
@@ -130,6 +169,48 @@ export function CartCheckoutDrawer({
     }
   };
 
+  const applyTestCard = (digits: string) => {
+    const groups = digits.match(/.{1,4}/g) || [];
+    setCardNumber(groups.join(' '));
+    setExpiry('12/34');
+    setCvc('424');
+    setErrorMsg(null);
+  };
+
+  const executeSandboxConfirmation = async (last4: string, markFutureDecline: boolean) => {
+    if (!user) return;
+    setSubmitting(true);
+    try {
+      const confirmed = await confirmSandboxCheckout({
+        checkoutToken,
+        billingName: billingName.trim(),
+        last4,
+      });
+      await persistCompletedPurchase({
+        uid: user.uid,
+        order: confirmed.order,
+        licenses: confirmed.licenses,
+      });
+      setConfirmedReceipt({
+        receiptRef: confirmed.order.receiptRef,
+        totalCents: confirmed.order.totalCents,
+        licenses: confirmed.licenses,
+        futureDeclineSimulated: markFutureDecline,
+      });
+      setCardNumber('');
+      setCvc('');
+      setThreeDsPassword('');
+      setFutureDeclineWarning(false);
+      onClearCart();
+      setStep('confirmed');
+      onPurchaseComplete(confirmed.licenses);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to complete payment.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleConfirmPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
@@ -139,7 +220,9 @@ export function CartCheckoutDrawer({
     }
     const cleanDigits = cardNumber.replace(/\D/g, '');
     if (cleanDigits.length < 12) {
-      setErrorMsg('Please enter a valid 16-digit card number (sandbox accepts any test digits, e.g. 4242 4242 4242 4242).');
+      setErrorMsg(
+        'Please enter a valid 16-digit card number (sandbox accepts Whop test cards such as 4242 4242 4242 4242).',
+      );
       return;
     }
     if (!/^\d{2}\/\d{2}$/.test(expiry)) {
@@ -155,65 +238,85 @@ export function CartCheckoutDrawer({
       return;
     }
 
-    setSubmitting(true);
-    try {
-      const last4 = cleanDigits.slice(-4);
-      const confirmed = await confirmSandboxCheckout({
-        checkoutToken,
-        billingName: billingName.trim(),
-        last4,
-      });
-      await persistCompletedPurchase({
-        uid: user.uid,
-        order: confirmed.order,
-        licenses: confirmed.licenses,
-      });
-      setConfirmedReceipt({
-        receiptRef: confirmed.order.receiptRef,
-        totalCents: confirmed.order.totalCents,
-        licenses: confirmed.licenses,
-      });
-      setCardNumber('');
-      setCvc('');
-      onClearCart();
-      setStep('confirmed');
-      onPurchaseComplete(confirmed.licenses);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to complete payment.');
-    } finally {
-      setSubmitting(false);
+    if (cleanDigits === '4000000000000002') {
+      setErrorMsg(
+        'Card declined (insufficient_funds): Whop sandbox card •••• 0002 simulates a generic processor decline.',
+      );
+      return;
     }
+
+    const last4 = cleanDigits.slice(-4);
+    const isFutureDeclineCard = cleanDigits === '4000000000000341';
+
+    if (cleanDigits === '5385308360135181') {
+      setPendingLast4(last4);
+      setFutureDeclineWarning(false);
+      setThreeDsPassword('');
+      setStep('3ds');
+      return;
+    }
+
+    setFutureDeclineWarning(isFutureDeclineCard);
+    await executeSandboxConfirmation(last4, isFutureDeclineCard);
   };
 
-  const handleCopy = (key: string) => {
-    navigator.clipboard.writeText(key).catch(() => {});
+  const handleConfirmThreeDs = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    if (threeDsPassword !== 'Checkout1!') {
+      setErrorMsg('3D Secure verification failed. Enter test password Checkout1! to authorize.');
+      return;
+    }
+    await executeSandboxConfirmation(pendingLast4, futureDeclineWarning);
+  };
+
+  const handleCopy = async (key: string) => {
+    const ok = await copyTextSafe(key);
+    if (!ok) {
+      setErrorMsg('Clipboard access is blocked here. Select and copy your license key manually.');
+      return;
+    }
     setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey(null), 1800);
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1800);
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-xs">
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-xs"
+      onClick={handleClose}
+    >
       <div
         className="w-full max-w-md h-full bg-[#111620] border-l border-white/[0.1] flex flex-col"
         role="dialog"
         aria-modal="true"
         aria-label="Shopping cart and checkout"
+        onClick={(e) => e.stopPropagation()}
       >
         <div className="px-6 py-5 border-b border-white/[0.08] flex items-center justify-between">
           <div>
             <h2 className="text-lg font-semibold text-[#F3F5F8]">
               {step === 'cart' && `Your Cart (${detailed.length})`}
               {step === 'payment' && 'Secure Checkout'}
+              {step === '3ds' && '3D Secure Verification'}
               {step === 'confirmed' && 'Order Confirmed'}
             </h2>
             <p className="text-xs text-[#8E98A8] mt-0.5">
-              {step === 'cart' && 'Instant license generation after purchase'}
+              {step === 'cart' && (
+                <>
+                  Instant license generation
+                  <span aria-hidden="true"> · </span>
+                  Whop env:{' '}
+                  <span className="capitalize text-[#D6DCE6]">{whopEnvironment}</span>
+                </>
+              )}
               {step === 'payment' &&
                 (gatewayMode === 'whop'
-                  ? 'Encrypted Whop.com payment gateway'
+                  ? `Encrypted Whop.com (${whopEnvironment}) gateway`
                   : gatewayMode === 'stripe'
                     ? 'Encrypted Stripe payment gateway'
-                    : 'Test card gateway — configure WHOP_API_KEY for live Whop.com checkout')}
+                    : `Whop sandbox card simulator (${whopEnvironment} config)`)}
+              {step === '3ds' && 'Issuing bank authentication required for card •••• 5181'}
               {step === 'confirmed' && 'Your license keys are saved to your dashboard'}
             </p>
           </div>
@@ -287,15 +390,15 @@ export function CartCheckoutDrawer({
               <div className="p-3.5 rounded-md border border-white/[0.08] bg-[#0B0E14] text-xs text-[#A5AEBD] flex items-start gap-2.5 leading-relaxed">
                 <ShieldCheck className="w-4 h-4 text-[#14B87A] shrink-0 mt-0.5" />
                 <span>
-                  Sandbox gateway active. Use test card{' '}
-                  <span className="font-mono text-[#F3F5F8]">4242 4242 4242 4242</span> with any
-                  future date. Only the card&apos;s last 4 digits are saved with your receipt.
+                  Sandbox test mode active ({whopEnvironment} environment). Pick any official Whop
+                  test card below to simulate success, decline, future renewal failure, or 3DS.
                 </span>
               </div>
 
               <div>
-                <label className="block text-xs text-[#A5AEBD] mb-1.5">Billing Name</label>
+                <label htmlFor="checkout-billing-name" className="block text-xs text-[#A5AEBD] mb-1.5">Billing Name</label>
                 <input
+                  id="checkout-billing-name"
                   type="text"
                   required
                   value={billingName}
@@ -306,8 +409,9 @@ export function CartCheckoutDrawer({
               </div>
 
               <div>
-                <label className="block text-xs text-[#A5AEBD] mb-1.5">Card Number</label>
+                <label htmlFor="checkout-card-number" className="block text-xs text-[#A5AEBD] mb-1.5">Card Number</label>
                 <input
+                  id="checkout-card-number"
                   type="text"
                   required
                   inputMode="numeric"
@@ -316,60 +420,64 @@ export function CartCheckoutDrawer({
                   placeholder="4242 4242 4242 4242"
                   className="w-full px-3 py-2.5 font-mono text-sm bg-[#0B0E14] border border-white/[0.1] rounded-md text-[#F3F5F8] placeholder:text-[#5A6475]"
                 />
-                <div className="flex items-center flex-wrap gap-2 mt-2 text-[11px] text-[#8E98A8]">
-                  <span>Test cards:</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCardNumber('4242 4242 4242 4242');
-                      if (!expiry) setExpiry('12/34');
-                      if (!cvc) setCvc('123');
-                    }}
-                    className="font-mono text-[#14B87A] hover:underline"
-                  >
-                    4242 Success
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCardNumber('4000 0000 0000 0002');
-                      if (!expiry) setExpiry('12/34');
-                      if (!cvc) setCvc('123');
-                    }}
-                    className="font-mono text-[#E05260] hover:underline"
-                  >
-                    0002 Decline
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCardNumber('5385 3083 6013 5181');
-                      if (!expiry) setExpiry('12/34');
-                      if (!cvc) setCvc('123');
-                    }}
-                    className="font-mono text-[#D99B26] hover:underline"
-                  >
-                    5181 3DS
-                  </button>
+
+                <div className="mt-2.5 p-2.5 rounded border border-white/[0.08] bg-[#0B0E14] space-y-2">
+                  <p className="text-[11px] text-[#8E98A8]">Whop Sandbox Test Cards</p>
+                  <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => applyTestCard('4242424242424242')}
+                      className="px-2 py-1.5 text-left rounded border border-white/[0.08] bg-[#111620] hover:border-[#14B87A]/40 transition-colors"
+                    >
+                      <span className="font-mono text-[#14B87A] block">•••• 4242</span>
+                      <span className="text-[#8E98A8] text-[10px]">Payment succeeds</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyTestCard('4000000000000002')}
+                      className="px-2 py-1.5 text-left rounded border border-white/[0.08] bg-[#111620] hover:border-[#E05260]/40 transition-colors"
+                    >
+                      <span className="font-mono text-[#E05260] block">•••• 0002</span>
+                      <span className="text-[#8E98A8] text-[10px]">Declined charge</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyTestCard('4000000000000341')}
+                      className="px-2 py-1.5 text-left rounded border border-white/[0.08] bg-[#111620] hover:border-[#D99B26]/40 transition-colors"
+                    >
+                      <span className="font-mono text-[#D99B26] block">•••• 0341</span>
+                      <span className="text-[#8E98A8] text-[10px]">OK now, future decline</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyTestCard('5385308360135181')}
+                      className="px-2 py-1.5 text-left rounded border border-white/[0.08] bg-[#111620] hover:border-[#D99B26]/40 transition-colors"
+                    >
+                      <span className="font-mono text-[#D99B26] block">•••• 5181</span>
+                      <span className="text-[#8E98A8] text-[10px]">3DS (Checkout1!)</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
               <div className="grid grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs text-[#A5AEBD] mb-1.5">Expiry</label>
+                  <label htmlFor="checkout-expiry" className="block text-xs text-[#A5AEBD] mb-1.5">Expiry</label>
                   <input
+                    id="checkout-expiry"
                     type="text"
                     required
                     inputMode="numeric"
                     value={expiry}
                     onChange={(e) => handleFormatExpiry(e.target.value)}
-                    placeholder="12/29"
+                    placeholder="12/34"
                     className="w-full px-3 py-2.5 font-mono text-sm bg-[#0B0E14] border border-white/[0.1] rounded-md text-[#F3F5F8] placeholder:text-[#5A6475]"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-[#A5AEBD] mb-1.5">CVC</label>
+                  <label htmlFor="checkout-cvc" className="block text-xs text-[#A5AEBD] mb-1.5">CVC</label>
                   <input
+                    id="checkout-cvc"
                     type="text"
                     required
                     inputMode="numeric"
@@ -381,8 +489,9 @@ export function CartCheckoutDrawer({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-[#A5AEBD] mb-1.5">Postal</label>
+                  <label htmlFor="checkout-postal" className="block text-xs text-[#A5AEBD] mb-1.5">Postal</label>
                   <input
+                    id="checkout-postal"
                     type="text"
                     value={postal}
                     onChange={(e) => setPostal(e.target.value.slice(0, 12))}
@@ -407,6 +516,45 @@ export function CartCheckoutDrawer({
             </form>
           )}
 
+          {step === '3ds' && (
+            <form id="sandbox-3ds-form" onSubmit={handleConfirmThreeDs} className="space-y-4">
+              <div className="p-4 rounded-md border border-[#D99B26]/30 bg-[#D99B26]/10 text-xs text-[#E8CFA0] space-y-1.5 leading-relaxed">
+                <p className="font-semibold text-[#D99B26]">3D Secure Challenge Simulation</p>
+                <p>
+                  Enter the Whop sandbox authentication password{' '}
+                  <code className="font-mono text-[#F3F5F8]">Checkout1!</code> to authorize{' '}
+                  <span className="font-mono tabular-nums">
+                    {formatCurrencyCents(subtotalCents)}
+                  </span>{' '}
+                  on card •••• {pendingLast4}.
+                </p>
+              </div>
+
+              <div>
+                <label htmlFor="checkout-3ds-password" className="block text-xs text-[#A5AEBD] mb-1.5">
+                  Authentication Password
+                </label>
+                <input
+                  id="checkout-3ds-password"
+                  type="text"
+                  required
+                  autoFocus
+                  value={threeDsPassword}
+                  onChange={(e) => setThreeDsPassword(e.target.value)}
+                  placeholder="Checkout1!"
+                  className="w-full px-3 py-2.5 font-mono text-sm bg-[#0B0E14] border border-white/[0.1] rounded-md text-[#F3F5F8] placeholder:text-[#5A6475]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setThreeDsPassword('Checkout1!')}
+                  className="mt-2 text-[11px] font-mono text-[#14B87A] hover:underline"
+                >
+                  Auto-fill Checkout1!
+                </button>
+              </div>
+            </form>
+          )}
+
           {step === 'confirmed' && confirmedReceipt && (
             <div className="space-y-5">
               <div className="p-4 rounded-md border border-[#14B87A]/30 bg-[#14B87A]/10">
@@ -422,6 +570,13 @@ export function CartCheckoutDrawer({
                   </span>
                 </p>
               </div>
+
+              {confirmedReceipt.futureDeclineSimulated && (
+                <div className="p-3.5 rounded-md border border-[#D99B26]/30 bg-[#D99B26]/10 text-xs text-[#E8CFA0] leading-relaxed">
+                  Card •••• 0341 succeeded for this initial setup, but future recurring renewal
+                  attempts are simulated as declined by the processor.
+                </div>
+              )}
 
               <div>
                 <h3 className="text-sm font-semibold text-[#F3F5F8] mb-3">
@@ -494,6 +649,28 @@ export function CartCheckoutDrawer({
                       : 'Proceed to Secure Checkout'
                     : 'Sign In to Checkout'}
               </button>
+            ) : step === '3ds' ? (
+              <div className="space-y-2">
+                <button
+                  type="submit"
+                  form="sandbox-3ds-form"
+                  disabled={submitting}
+                  className="w-full py-2.5 px-4 text-sm font-medium text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] disabled:opacity-60 transition-colors inline-flex items-center justify-center gap-2"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  {submitting ? 'Authorizing...' : 'Authorize 3D Secure Payment'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setStep('payment');
+                  }}
+                  className="w-full py-2 text-xs text-[#8E98A8] hover:text-[#F3F5F8]"
+                >
+                  Change Card
+                </button>
+              </div>
             ) : (
               <div className="space-y-2">
                 <button

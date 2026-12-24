@@ -1,4 +1,5 @@
 import React from 'react';
+import { recordDiagnosticError } from '../lib/diagnostics';
 
 interface State {
   hasError: boolean;
@@ -18,6 +19,18 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
     };
   }
 
+  componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    recordDiagnosticError(
+      'react.boundary',
+      error.message || 'React render error',
+      info.componentStack || error.stack,
+    );
+  }
+
+  private handleReset = () => {
+    this.setState({ hasError: false, message: '' });
+  };
+
   render() {
     if (this.state.hasError) {
       return (
@@ -27,13 +40,22 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
             <p className="text-sm text-[#8E98A8] mb-6 leading-relaxed">
               {this.state.message}
             </p>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="px-4 py-2 text-sm font-medium bg-[#14B87A] text-[#06140E] rounded-md hover:bg-[#10A36C] transition-colors"
-            >
-              Reload application
-            </button>
+            <div className="flex items-center gap-3 flex-wrap">
+              <button
+                type="button"
+                onClick={this.handleReset}
+                className="px-4 py-2 text-sm font-medium bg-[#1B2230] border border-white/10 text-[#F3F5F8] rounded-md hover:bg-[#232C3D] transition-colors"
+              >
+                Try again
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="px-4 py-2 text-sm font-medium bg-[#14B87A] text-[#06140E] rounded-md hover:bg-[#10A36C] transition-colors"
+              >
+                Reload application
+              </button>
+            </div>
           </div>
         </div>
       );

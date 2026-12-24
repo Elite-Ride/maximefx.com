@@ -36,7 +36,7 @@ export interface CandlePoint {
   volume?: number;
 }
 
-export type ChartTimeframe = '1H' | '1D' | '1W' | '1M' | '3M';
+export type ChartTimeframe = '1H' | '1D' | '1W' | '1M' | '3M' | '1Y';
 
 export interface MarketChartResponse {
   symbol: string;

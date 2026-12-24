@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   Activity,
@@ -14,6 +14,8 @@ import {
   Plus,
   Receipt,
   RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
@@ -25,7 +27,9 @@ import { findAnyProductById, getIndicatorById } from '../shared/indicators';
 import {
   downloadIndicatorPackage,
   downloadSoftwarePackage,
+  requestBindHardware,
   requestRotateLicense,
+  requestVerifyHardware,
 } from '../lib/api';
 import {
   applyRotatedLicenseKey,
@@ -43,6 +47,7 @@ import {
   loadDownloadHistory,
   maskLicenseKey,
 } from '../lib/csvExport';
+import { copyTextSafe } from '../lib/safeUtils';
 import type {
   CartItem,
   DashboardTab,
@@ -56,6 +61,7 @@ import { MarketOverviewSection } from './MarketOverviewSection';
 import { IndicatorsLibrarySection } from './IndicatorsLibrarySection';
 import { BacktestModal, type BacktestSubject } from './BacktestModal';
 import { WhopAccountConnector } from './WhopAccountConnector';
+import { WebhookInspectorPanel } from './WebhookInspectorPanel';
 
 interface MemberDashboardProps {
   user: User;
@@ -125,6 +131,11 @@ export function MemberDashboard({
   const [platformChoice, setPlatformChoice] = useState<Record<string, PlatformKey>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [newDeviceLabel, setNewDeviceLabel] = useState<Record<string, string>>({});
+  const [newHardwareId, setNewHardwareId] = useState<Record<string, string>>({});
+  const [verifyHwidInput, setVerifyHwidInput] = useState<Record<string, string>>({});
+  const [verifyHwidStatus, setVerifyHwidStatus] = useState<
+    Record<string, { valid: boolean; hwidTag: string; reason: string; bindingSignature: string | null } | null>
+  >({});
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [downloadHistory, setDownloadHistory] = useState<DownloadHistoryRecord[]>(() =>
     loadDownloadHistory(user.uid),
@@ -150,15 +161,31 @@ export function MemberDashboard({
     });
   };
 
+  const noticeTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
   const showNotice = (kind: 'ok' | 'err', text: string) => {
     setNotice({ kind, text });
-    window.setTimeout(() => setNotice(null), 4000);
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => setNotice(null), 4000);
   };
 
-  const handleCopyKey = (lic: LicenseRecord) => {
-    navigator.clipboard.writeText(lic.licenseKey).catch(() => {});
+  const handleCopyKey = async (lic: LicenseRecord) => {
+    const ok = await copyTextSafe(lic.licenseKey);
+    if (!ok) {
+      showNotice('err', 'Clipboard access is blocked here. Reveal and copy the key manually.');
+      return;
+    }
     setCopiedId(lic.id);
-    window.setTimeout(() => setCopiedId(null), 1800);
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1800);
   };
 
   const handleDownload = async (lic: LicenseRecord) => {
@@ -238,21 +265,92 @@ export function MemberDashboard({
     }
   };
 
+  const generateRandomHwid = () => {
+    const bytes = new Uint8Array(6);
+    crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0'))
+      .join('')
+      .toUpperCase();
+    return `HWID-${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}`;
+  };
+
   const handleAddDevice = async (lic: LicenseRecord) => {
     const label = (newDeviceLabel[lic.id] || '').trim();
-    if (!label) return;
+    const rawHwid = (newHardwareId[lic.id] || '').trim();
+    if (!label) {
+      showNotice('err', 'Enter a workstation label before binding.');
+      return;
+    }
+    if (rawHwid.length < 6) {
+      showNotice('err', 'Enter a Hardware ID (6+ chars) or click Gen to generate one.');
+      return;
+    }
     if (lic.activations.length >= lic.seatLimit) {
       showNotice('err', `All ${lic.seatLimit} workstation seats are already in use.`);
       return;
     }
     setBusyId(`dev-${lic.id}`);
     try {
-      await updateLicenseActivations(lic, [...lic.activations, label]);
+      const bound = await requestBindHardware({
+        licenseId: lic.id,
+        productId: lic.productId,
+        licenseKey: lic.licenseKey,
+        keySignature: lic.keySignature,
+        planType: lic.planType,
+        deviceLabel: label,
+        hardwareId: rawHwid,
+      });
+      await updateLicenseActivations(lic, [...lic.activations, bound.bindingEntry]);
       setNewDeviceLabel((prev) => ({ ...prev, [lic.id]: '' }));
+      setNewHardwareId((prev) => ({ ...prev, [lic.id]: '' }));
+      setVerifyHwidInput((prev) => ({ ...prev, [lic.id]: rawHwid }));
+      setVerifyHwidStatus((prev) => ({
+        ...prev,
+        [lic.id]: {
+          valid: true,
+          hwidTag: bound.hwidTag,
+          reason: `Bound & HMAC-signed as "${bound.bindingEntry}".`,
+          bindingSignature: bound.bindingSignature,
+        },
+      }));
       await onRefreshData();
-      showNotice('ok', `Bound workstation "${label}" to ${lic.productName}.`);
-    } catch {
-      showNotice('err', 'Unable to bind workstation.');
+      showNotice('ok', `Bound HWID ${bound.hwidTag} to ${lic.productName}.`);
+    } catch (err) {
+      showNotice('err', err instanceof Error ? err.message : 'Unable to bind workstation.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleVerifyHwid = async (lic: LicenseRecord) => {
+    const rawHwid = (verifyHwidInput[lic.id] || '').trim();
+    if (rawHwid.length < 6) {
+      showNotice('err', 'Enter a Hardware ID to verify.');
+      return;
+    }
+    setBusyId(`vhw-${lic.id}`);
+    try {
+      const res = await requestVerifyHardware({
+        licenseId: lic.id,
+        productId: lic.productId,
+        licenseKey: lic.licenseKey,
+        keySignature: lic.keySignature,
+        planType: lic.planType,
+        hardwareId: rawHwid,
+        activations: lic.activations,
+      });
+      setVerifyHwidStatus((prev) => ({
+        ...prev,
+        [lic.id]: {
+          valid: res.valid,
+          hwidTag: res.hwidTag,
+          reason: res.reason,
+          bindingSignature: res.bindingSignature,
+        },
+      }));
+      showNotice(res.valid ? 'ok' : 'err', res.reason);
+    } catch (err) {
+      showNotice('err', err instanceof Error ? err.message : 'Unable to verify hardware ID.');
     } finally {
       setBusyId(null);
     }
@@ -294,6 +392,14 @@ export function MemberDashboard({
     showNotice('ok', `Exported ${licenses.length} license key${licenses.length === 1 ? '' : 's'} to CSV.`);
   };
 
+  const handleExportActiveLicenses = () => {
+    exportLicensesCsv(licenses, true);
+    showNotice(
+      'ok',
+      `Exported ${activeLicenses.length} active license key${activeLicenses.length === 1 ? '' : 's'} to CSV.`,
+    );
+  };
+
   const handleExportDownloads = () => {
     exportDownloadHistoryCsv(downloadHistory);
     showNotice('ok', `Exported ${downloadHistory.length} download record${downloadHistory.length === 1 ? '' : 's'} to CSV.`);
@@ -309,6 +415,11 @@ export function MemberDashboard({
       <aside className="lg:col-span-3 xl:col-span-2 flex flex-col justify-between lg:border-r lg:border-white/[0.08] lg:pr-6">
         <div>
           <div className="pb-5 mb-5 border-b border-white/[0.08]">
+            <img
+              src="/assets/aistudio/Main_1x_3b8ee56e.png"
+              alt="MaximeFX logo"
+              className="h-12 w-auto rounded-md border border-[#E6DE8A]/25 object-contain mb-3 bg-[#292407]"
+            />
             <p className="text-sm font-semibold text-[#F3F5F8] truncate">
               {profile?.displayName || user.displayName || 'Member'}
             </p>
@@ -508,14 +619,14 @@ export function MemberDashboard({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <button
                   type="button"
-                  onClick={handleExportLicenses}
-                  disabled={licenses.length === 0}
+                  onClick={handleExportActiveLicenses}
+                  disabled={activeLicenses.length === 0}
                   className="p-3.5 text-left bg-[#0B0E14] border border-white/[0.08] rounded-md hover:border-[#14B87A]/40 transition-colors disabled:opacity-50 flex items-center justify-between gap-3"
                 >
                   <div>
-                    <p className="text-xs font-semibold text-[#F3F5F8]">License Keys</p>
+                    <p className="text-xs font-semibold text-[#F3F5F8]">Active License Keys</p>
                     <p className="font-mono tabular-nums text-[11px] text-[#8E98A8] mt-0.5">
-                      {licenses.length} record{licenses.length === 1 ? '' : 's'}
+                      {activeLicenses.length} active
                     </p>
                   </div>
                   <Download className="w-4 h-4 text-[#14B87A] shrink-0" />
@@ -781,14 +892,25 @@ export function MemberDashboard({
                 </p>
               </div>
               {licenses.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleExportLicenses}
-                  className="px-4 py-2 text-xs font-medium text-[#F3F5F8] bg-[#161C28] border border-white/[0.1] rounded-md hover:bg-[#1F2738] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                >
-                  <Download className="w-3.5 h-3.5 text-[#14B87A]" />
-                  Export Keys CSV
-                </button>
+                <div className="flex items-center gap-2 flex-wrap shrink-0">
+                  <button
+                    type="button"
+                    disabled={activeLicenses.length === 0}
+                    onClick={handleExportActiveLicenses}
+                    className="px-4 py-2 text-xs font-medium text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export Active Keys CSV ({activeLicenses.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportLicenses}
+                    className="px-4 py-2 text-xs font-medium text-[#F3F5F8] bg-[#161C28] border border-white/[0.1] rounded-md hover:bg-[#1F2738] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5 text-[#14B87A]" />
+                    Export All CSV
+                  </button>
+                </div>
               )}
             </div>
 
@@ -866,72 +988,151 @@ export function MemberDashboard({
                     </div>
 
                     {isActive && (
-                      <div className="pt-4 border-t border-white/[0.06] flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                        <div className="flex-1 min-w-0">
-                          <p className="text-xs text-[#8E98A8] mb-2">Bound Workstations</p>
-                          <div className="flex flex-wrap items-center gap-2">
-                            {lic.activations.map((device, idx) => (
-                              <span
-                                key={`${device}-${idx}`}
-                                className="inline-flex items-center gap-1.5 text-xs text-[#D6DCE6] bg-[#0B0E14] border border-white/[0.08] px-2.5 py-1 rounded"
-                              >
-                                {device}
-                                <button
-                                  type="button"
-                                  onClick={() => handleRemoveDevice(lic, idx)}
-                                  aria-label={`Remove workstation ${device}`}
-                                  className="text-[#8E98A8] hover:text-[#E05260]"
+                      <div className="pt-4 border-t border-white/[0.06] space-y-4">
+                        <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+                          <div className="flex-1 min-w-0 space-y-2.5">
+                            <p className="text-xs text-[#8E98A8]">
+                              Hardware ID (HWID) Bound Workstations
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {lic.activations.map((device, idx) => (
+                                <span
+                                  key={`${device}-${idx}`}
+                                  className="inline-flex items-center gap-1.5 text-xs text-[#D6DCE6] bg-[#0B0E14] border border-white/[0.08] px-2.5 py-1 rounded font-mono"
                                 >
-                                  <Trash2 className="w-3 h-3" />
-                                </button>
-                              </span>
-                            ))}
+                                  {device}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveDevice(lic, idx)}
+                                    aria-label={`Remove workstation ${device}`}
+                                    className="text-[#8E98A8] hover:text-[#E05260]"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                </span>
+                              ))}
+                              {lic.activations.length === 0 && (
+                                <span className="text-xs text-[#5A6475]">
+                                  No hardware IDs bound yet.
+                                </span>
+                              )}
+                            </div>
+
                             {lic.activations.length < lic.seatLimit && (
-                              <div className="inline-flex items-center gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5 pt-1">
                                 <input
                                   type="text"
                                   value={newDeviceLabel[lic.id] || ''}
                                   onChange={(e) =>
                                     setNewDeviceLabel((prev) => ({
                                       ...prev,
-                                      [lic.id]: e.target.value.slice(0, 60),
+                                      [lic.id]: e.target.value.slice(0, 50),
                                     }))
                                   }
-                                  placeholder="MacBook Pro · Desk"
-                                  className="px-2.5 py-1 text-xs bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8] placeholder:text-[#5A6475] w-40"
+                                  placeholder="MacBook Pro"
+                                  className="px-2.5 py-1 text-xs bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8] placeholder:text-[#5A6475] w-32"
                                 />
+                                <input
+                                  type="text"
+                                  value={newHardwareId[lic.id] || ''}
+                                  onChange={(e) =>
+                                    setNewHardwareId((prev) => ({
+                                      ...prev,
+                                      [lic.id]: e.target.value.slice(0, 40),
+                                    }))
+                                  }
+                                  placeholder="HWID-XXXX-XXXX-XXXX"
+                                  className="px-2.5 py-1 font-mono text-xs bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8] placeholder:text-[#5A6475] w-44"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setNewHardwareId((prev) => ({
+                                      ...prev,
+                                      [lic.id]: generateRandomHwid(),
+                                    }))
+                                  }
+                                  className="px-2 py-1 text-[11px] font-medium text-[#A5AEBD] bg-[#0B0E14] border border-white/[0.1] rounded hover:text-[#F3F5F8]"
+                                >
+                                  Gen ID
+                                </button>
                                 <button
                                   type="button"
                                   disabled={busyId === `dev-${lic.id}`}
                                   onClick={() => handleAddDevice(lic)}
-                                  className="px-2.5 py-1 text-xs font-medium text-[#F3F5F8] bg-[#1D2535] rounded hover:bg-[#273146] inline-flex items-center gap-1"
+                                  className="px-2.5 py-1 text-xs font-medium text-[#06140E] bg-[#14B87A] rounded hover:bg-[#10A36C] inline-flex items-center gap-1 disabled:opacity-60"
                                 >
                                   <Plus className="w-3 h-3" />
-                                  Bind
+                                  Bind HWID
                                 </button>
                               </div>
                             )}
                           </div>
+
+                          <div className="flex items-center gap-3 shrink-0">
+                            <button
+                              type="button"
+                              disabled={busyId === `rot-${lic.id}`}
+                              onClick={() => handleRotate(lic)}
+                              className="px-3 py-1.5 text-xs font-medium text-[#F3F5F8] bg-[#161C28] border border-white/[0.1] rounded hover:bg-[#1F2738] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              Rotate Key
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId === `rev-${lic.id}`}
+                              onClick={() => handleRevoke(lic)}
+                              className="px-3 py-1.5 text-xs font-medium text-[#E05260] border border-[#E05260]/30 rounded hover:bg-[#E05260]/10 whitespace-nowrap shrink-0"
+                            >
+                              Revoke
+                            </button>
+                          </div>
                         </div>
 
-                        <div className="flex items-center gap-3 shrink-0">
-                          <button
-                            type="button"
-                            disabled={busyId === `rot-${lic.id}`}
-                            onClick={() => handleRotate(lic)}
-                            className="px-3 py-1.5 text-xs font-medium text-[#F3F5F8] bg-[#161C28] border border-white/[0.1] rounded hover:bg-[#1F2738] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                          >
-                            <RefreshCw className="w-3 h-3" />
-                            Rotate Key
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busyId === `rev-${lic.id}`}
-                            onClick={() => handleRevoke(lic)}
-                            className="px-3 py-1.5 text-xs font-medium text-[#E05260] border border-[#E05260]/30 rounded hover:bg-[#E05260]/10 whitespace-nowrap shrink-0"
-                          >
-                            Revoke
-                          </button>
+                        {/* Inline HWID Verification Bar */}
+                        <div className="pt-3 border-t border-white/[0.04] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[#8E98A8]">Verify Hardware ID:</span>
+                            <input
+                              type="text"
+                              value={verifyHwidInput[lic.id] || ''}
+                              onChange={(e) =>
+                                setVerifyHwidInput((prev) => ({
+                                  ...prev,
+                                  [lic.id]: e.target.value.slice(0, 40),
+                                }))
+                              }
+                              placeholder="Enter HWID to verify"
+                              className="px-2.5 py-1 font-mono text-xs bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8] placeholder:text-[#5A6475] w-44"
+                            />
+                            <button
+                              type="button"
+                              disabled={busyId === `vhw-${lic.id}`}
+                              onClick={() => void handleVerifyHwid(lic)}
+                              className="px-2.5 py-1 text-xs font-medium text-[#F3F5F8] bg-[#1D2535] rounded hover:bg-[#273146] inline-flex items-center gap-1 disabled:opacity-60"
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5 text-[#14B87A]" />
+                              {busyId === `vhw-${lic.id}` ? 'Checking...' : 'Verify'}
+                            </button>
+                          </div>
+
+                          {verifyHwidStatus[lic.id] && (
+                            <div
+                              className={`inline-flex items-center gap-1.5 text-[11px] ${
+                                verifyHwidStatus[lic.id]?.valid
+                                  ? 'text-[#14B87A]'
+                                  : 'text-[#E05260]'
+                              }`}
+                            >
+                              {verifyHwidStatus[lic.id]?.valid ? (
+                                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                              ) : (
+                                <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              <span>{verifyHwidStatus[lic.id]?.reason}</span>
+                            </div>
+                          )}
                         </div>
                       </div>
                     )}
@@ -975,7 +1176,7 @@ export function MemberDashboard({
                     setBusyId('sync-payments');
                     try {
                       await onRefreshData();
-                      showNotice('ok', 'Checked for completed Stripe webhook payments and synced any new licenses.');
+                      showNotice('ok', 'Checked Whop, Stripe, and sandbox fulfillments/refunds and synced your records.');
                     } catch {
                       showNotice('err', 'Unable to sync payments right now.');
                     } finally {
@@ -1003,19 +1204,27 @@ export function MemberDashboard({
               <div>
                 <p className="font-medium text-[#F3F5F8]">Automated Whop.com Webhook Fulfillment</p>
                 <p className="text-[#8E98A8] mt-1">
-                  Endpoint <code className="font-mono text-[#D6DCE6]">POST /api/webhooks/whop</code>
+                  Endpoints <code className="font-mono text-[#D6DCE6]">POST /api/webhooks/whop</code>
                   <span aria-hidden="true"> · </span>
-                  Listens for <code className="font-mono text-[#D6DCE6]">payment.succeeded</code>,{' '}
-                  <code className="font-mono text-[#D6DCE6]">membership.activated</code>, and{' '}
-                  <code className="font-mono text-[#D6DCE6]">refund.created</code>
+                  <code className="font-mono text-[#D6DCE6]">POST /api/webhooks/whop/verify</code>
+                  <span aria-hidden="true"> · </span>
+                  Handles <code className="font-mono text-[#D6DCE6]">payment.succeeded</code>,{' '}
+                  <code className="font-mono text-[#D6DCE6]">subscription.renewed</code>,{' '}
+                  <code className="font-mono text-[#D6DCE6]">invoice.paid</code>,{' '}
+                  <code className="font-mono text-[#D6DCE6]">refund.created</code>, and{' '}
+                  <code className="font-mono text-[#D6DCE6]">dispute.created</code>
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   const fullUrl = `${window.location.origin}/api/webhooks/whop`;
-                  navigator.clipboard.writeText(fullUrl).catch(() => {});
-                  showNotice('ok', 'Copied Whop webhook endpoint URL to clipboard.');
+                  const ok = await copyTextSafe(fullUrl);
+                  if (ok) {
+                    showNotice('ok', 'Copied Whop webhook endpoint URL to clipboard.');
+                  } else {
+                    showNotice('err', `Clipboard blocked. Copy manually: ${fullUrl}`);
+                  }
                 }}
                 className="px-3 py-1.5 text-xs font-medium text-[#F3F5F8] bg-[#0B0E14] border border-white/[0.1] rounded hover:bg-[#1B2230] whitespace-nowrap shrink-0"
               >
@@ -1024,6 +1233,11 @@ export function MemberDashboard({
             </div>
 
             <WhopAccountConnector />
+
+            <WebhookInspectorPanel
+              onRefreshData={onRefreshData}
+              onNotify={(kind, text) => showNotice(kind, text)}
+            />
 
             {orders.length === 0 ? (
               <div className="p-8 bg-[#111620] border border-white/[0.08] rounded-lg text-center">

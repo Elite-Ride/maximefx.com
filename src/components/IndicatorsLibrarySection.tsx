@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   Activity,
@@ -100,6 +100,15 @@ export function IndicatorsLibrarySection({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [downloadedIds, setDownloadedIds] = useState<Record<string, boolean>>({});
   const [errorById, setErrorById] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!selected) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelected(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selected]);
 
   const licensedByProductId = useMemo(() => {
     const map = new Map<string, LicenseRecord>();

@@ -46,10 +46,27 @@ export function getExpectedOrigin(): string {
   return new URL(getAppUrl()).origin;
 }
 
-export function isAllowedRequestOrigin(originHeader: string | undefined): boolean {
+export function isAllowedRequestOrigin(
+  originHeader: string | undefined,
+  forwardedHost?: string | string[],
+  hostHeader?: string | string[],
+): boolean {
   if (!originHeader) return false;
   try {
-    return originHeader === getExpectedOrigin();
+    const parsedOrigin = new URL(originHeader);
+    if (parsedOrigin.origin === getExpectedOrigin()) {
+      return true;
+    }
+    const rawHost =
+      (Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost) ||
+      (Array.isArray(hostHeader) ? hostHeader[0] : hostHeader) ||
+      '';
+    const host = rawHost.split(',')[0].trim();
+    if (!host) return false;
+    return (
+      parsedOrigin.host === host &&
+      (parsedOrigin.protocol === 'https:' || parsedOrigin.protocol === 'http:')
+    );
   } catch {
     return false;
   }

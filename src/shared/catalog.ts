@@ -37,7 +37,7 @@ export const STARTER_PRODUCT: SoftwareProduct = {
   categoryLabel: 'Member Utility',
   shortDesc: 'Lightweight desktop quote watcher and license manager included free for all registered members.',
   description:
-    'Issued automatically to every registered MaximeFX.com member. Monitor watchlist prices across stocks, forex, and major indices, verify workstation activations, and receive signed build alerts.',
+    'Issued automatically to every registered MaximeFX member. Monitor watchlist prices across stocks, forex, and major indices, verify workstation activations, and receive signed build alerts.',
   lifetimePriceCents: 4900,
   monthlyPriceCents: 4900,
   seatLimitLifetime: 1,

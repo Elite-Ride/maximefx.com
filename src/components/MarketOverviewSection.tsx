@@ -187,12 +187,18 @@ export function MarketOverviewSection({
 
         if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
           try {
-            new Notification('MaximeFX.com Price Alert', { body: msg });
+            new Notification('MaximeFX Price Alert', { body: msg });
           } catch {
             // Browser may block notifications in iframe contexts
           }
         }
-        onTriggerAlert(alert, quote.price).catch(() => {});
+        onTriggerAlert(alert, quote.price).catch((err) => {
+          setAlertError(
+            err instanceof Error
+              ? `Alert triggered locally, but failed to save: ${err.message}`
+              : 'Alert triggered locally, but failed to update cloud record.',
+          );
+        });
       }
     }
   }, [quotes, alerts, onTriggerAlert]);
@@ -562,7 +568,9 @@ export function MarketOverviewSection({
                 candles={chartCandles}
                 loading={loadingChart}
                 timeframe={range}
-                onTimeframeChange={setRange}
+                onTimeframeChange={(tf) => {
+                  if (tf === '1H' || tf === '1D' || tf === '1W') setRange(tf);
+                }}
                 alertLines={activeSymbolAlertLines}
               />
             ) : (
@@ -723,7 +731,7 @@ export function MarketOverviewSection({
             className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end pb-5 border-b border-white/[0.08]"
           >
             <div className="sm:col-span-3">
-              <label className="block text-[11px] text-[#8E98A8] mb-1.5">Instrument</label>
+              <span className="block text-[11px] text-[#8E98A8] mb-1.5">Instrument</span>
               <div className="px-3 py-2 text-xs font-mono text-[#F3F5F8] bg-[#0B0E14] border border-white/[0.08] rounded-md">
                 {activeQuote?.displaySymbol || '—'}
                 {activeQuote && (
@@ -735,8 +743,9 @@ export function MarketOverviewSection({
             </div>
 
             <div className="sm:col-span-3">
-              <label className="block text-[11px] text-[#8E98A8] mb-1.5">Condition</label>
+              <label htmlFor="market-alert-condition" className="block text-[11px] text-[#8E98A8] mb-1.5">Condition</label>
               <select
+                id="market-alert-condition"
                 value={alertCondition}
                 onChange={(e) => setAlertCondition(e.target.value as 'above' | 'below')}
                 className="w-full px-3 py-2 text-xs bg-[#0B0E14] border border-white/[0.1] rounded-md text-[#F3F5F8]"
@@ -748,7 +757,7 @@ export function MarketOverviewSection({
 
             <div className="sm:col-span-4">
               <div className="flex items-center justify-between mb-1.5">
-                <label className="text-[11px] text-[#8E98A8]">Target Price</label>
+                <label htmlFor="market-alert-target" className="text-[11px] text-[#8E98A8]">Target Price</label>
                 <div className="flex items-center gap-2 text-[11px] font-mono">
                   <button
                     type="button"
@@ -767,6 +776,7 @@ export function MarketOverviewSection({
                 </div>
               </div>
               <input
+                id="market-alert-target"
                 type="number"
                 step="any"
                 required

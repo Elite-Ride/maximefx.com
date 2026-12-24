@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { Check, ChevronDown, Globe } from 'lucide-react';
+import { Check, ChevronDown, Globe, Menu, X } from 'lucide-react';
 import { LOCALE_OPTIONS, useI18n } from '../lib/i18n';
 import type { AppView } from '../types';
 
@@ -23,20 +23,24 @@ export function TopBar({
 }: TopBarProps) {
   const { locale, setLocale, t } = useI18n();
   const [langOpen, setLangOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const langRef = useRef<HTMLDivElement | null>(null);
 
   const activeOption =
     LOCALE_OPTIONS.find((opt) => opt.code === locale) || LOCALE_OPTIONS[0];
 
   useEffect(() => {
-    if (!langOpen) return;
+    if (!langOpen && !mobileMenuOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
-      if (langRef.current && !langRef.current.contains(e.target as Node)) {
+      if (langOpen && langRef.current && !langRef.current.contains(e.target as Node)) {
         setLangOpen(false);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLangOpen(false);
+      if (e.key === 'Escape') {
+        setLangOpen(false);
+        setMobileMenuOpen(false);
+      }
     };
     document.addEventListener('mousedown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
@@ -44,9 +48,10 @@ export function TopBar({
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [langOpen]);
+  }, [langOpen, mobileMenuOpen]);
 
   const scrollToSection = (id: string) => {
+    setMobileMenuOpen(false);
     if (view !== 'store') {
       onChangeView('store');
       setTimeout(() => {
@@ -59,19 +64,31 @@ export function TopBar({
 
   return (
     <header className="sticky top-0 z-40 h-16 bg-[#0B0E14]/92 backdrop-blur-md border-b border-white/[0.08]">
-      <div className="max-w-[1200px] mx-auto h-full px-6 flex items-center justify-between gap-8">
+      <div className="max-w-[1200px] mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-4 sm:gap-8">
         <button
           type="button"
           onClick={() => {
+            setMobileMenuOpen(false);
             onChangeView('store');
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
-          className="font-display text-lg font-bold tracking-tight text-[#F3F5F8] whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-2.5 whitespace-nowrap shrink-0 group"
+          aria-label="MaximeFX Home"
         >
-          MaximeFX.com
+          <img
+            src="/assets/aistudio/Main_1x_3b8ee56e.png"
+            alt="MaximeFX logo"
+            className="h-9 sm:h-10 w-auto rounded-md border border-[#E6DE8A]/25 object-contain shrink-0 bg-[#292407]"
+          />
+          <span className="font-display text-base sm:text-lg font-bold tracking-tight text-[#F3F5F8] group-hover:text-white transition-colors">
+            MaximeFX
+          </span>
         </button>
 
-        <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#8E98A8]">
+        <nav
+          aria-label="Primary navigation"
+          className="hidden md:flex items-center gap-7 text-sm font-medium text-[#8E98A8]"
+        >
           <button
             type="button"
             onClick={() => scrollToSection('software')}
@@ -109,7 +126,7 @@ export function TopBar({
           </button>
         </nav>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           <div ref={langRef} className="relative">
             <button
               type="button"
@@ -169,8 +186,11 @@ export function TopBar({
           {user ? (
             <button
               type="button"
-              onClick={() => onChangeView(view === 'dashboard' ? 'store' : 'dashboard')}
-              className="px-4 py-2 text-sm font-medium text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] transition-colors whitespace-nowrap shrink-0"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                onChangeView(view === 'dashboard' ? 'store' : 'dashboard');
+              }}
+              className="px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] transition-colors whitespace-nowrap shrink-0"
             >
               {view === 'dashboard' ? t.nav.storefront : t.nav.dashboard}
             </button>
@@ -178,13 +198,74 @@ export function TopBar({
             <button
               type="button"
               onClick={onSignIn}
-              className="px-4 py-2 text-sm font-medium text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] transition-colors whitespace-nowrap shrink-0"
+              className="px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] transition-colors whitespace-nowrap shrink-0"
             >
               {t.nav.signIn}
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((prev) => !prev)}
+            aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+            aria-expanded={mobileMenuOpen}
+            aria-controls="mobile-primary-nav"
+            className="md:hidden p-2 text-[#D6DCE6] bg-[#111620] border border-white/[0.1] rounded-md hover:bg-[#192130] transition-colors shrink-0"
+          >
+            {mobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+          </button>
         </div>
       </div>
+
+      {mobileMenuOpen && (
+        <nav
+          id="mobile-primary-nav"
+          aria-label="Mobile navigation"
+          className="md:hidden bg-[#0E131C] border-b border-white/[0.1] px-4 py-3 shadow-2xl"
+        >
+          <div className="flex flex-col gap-1 text-sm font-medium text-[#D6DCE6]">
+            <button
+              type="button"
+              onClick={() => scrollToSection('software')}
+              className="w-full text-left px-3 py-2.5 rounded-md hover:bg-white/[0.06]"
+            >
+              {t.nav.software}
+            </button>
+            <button
+              type="button"
+              onClick={() => scrollToSection('indicators')}
+              className="w-full text-left px-3 py-2.5 rounded-md hover:bg-white/[0.06]"
+            >
+              {t.nav.indicators}
+            </button>
+            <button
+              type="button"
+              onClick={() => scrollToSection('markets')}
+              className="w-full text-left px-3 py-2.5 rounded-md hover:bg-white/[0.06]"
+            >
+              {t.nav.markets}
+            </button>
+            <button
+              type="button"
+              onClick={() => scrollToSection('pricing')}
+              className="w-full text-left px-3 py-2.5 rounded-md hover:bg-white/[0.06]"
+            >
+              {t.nav.licensing}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                onOpenCart();
+              }}
+              className="w-full text-left px-3 py-2.5 rounded-md hover:bg-white/[0.06] tabular-nums flex items-center justify-between"
+            >
+              <span>{t.nav.cart}</span>
+              <span className="font-mono text-xs text-[#14B87A]">({cartCount})</span>
+            </button>
+          </div>
+        </nav>
+      )}
     </header>
   );
 }

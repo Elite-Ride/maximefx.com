@@ -40,9 +40,10 @@ export function maskLicenseKey(key: string): string {
   return `${parts[0]}-••••-••••-${parts[3]}`;
 }
 
-export function exportLicensesCsv(licenses: LicenseRecord[]): void {
+export function exportLicensesCsv(licenses: LicenseRecord[], activeOnly = false): void {
+  const source = activeOnly ? licenses.filter((lic) => lic.status === 'active') : licenses;
   downloadCsv(
-    'maximefx-license-keys.csv',
+    activeOnly ? 'maximefx-active-license-keys.csv' : 'maximefx-license-keys.csv',
     [
       'Product Name',
       'Product ID',
@@ -55,7 +56,7 @@ export function exportLicensesCsv(licenses: LicenseRecord[]): void {
       'Issued Date',
       'Expiration',
     ],
-    licenses.map((lic) => [
+    source.map((lic) => [
       lic.productName,
       lic.productId,
       lic.planType,

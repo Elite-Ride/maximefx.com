@@ -13,16 +13,17 @@ interface MiniCandlestickChartProps {
   displaySymbol?: string;
   decimals?: number;
   height?: number;
-  initialTimeframe?: '1H' | '1D' | '1W';
+  initialTimeframe?: ChartTimeframe;
   showHeader?: boolean;
   candles?: CandlePoint[];
   loading?: boolean;
-  timeframe?: '1H' | '1D' | '1W';
-  onTimeframeChange?: (tf: '1H' | '1D' | '1W') => void;
+  timeframe?: ChartTimeframe;
+  timeframes?: ChartTimeframe[];
+  onTimeframeChange?: (tf: ChartTimeframe) => void;
   alertLines?: AlertThresholdLine[];
 }
 
-const TIMEFRAMES: ('1H' | '1D' | '1W')[] = ['1H', '1D', '1W'];
+const DEFAULT_TIMEFRAMES: ChartTimeframe[] = ['1H', '1D', '1W'];
 
 export function MiniCandlestickChart({
   symbol,
@@ -34,10 +35,11 @@ export function MiniCandlestickChart({
   candles: externalCandles,
   loading: externalLoading,
   timeframe: externalTimeframe,
+  timeframes = DEFAULT_TIMEFRAMES,
   onTimeframeChange,
   alertLines = [],
 }: MiniCandlestickChartProps) {
-  const [internalTf, setInternalTf] = useState<'1H' | '1D' | '1W'>(initialTimeframe);
+  const [internalTf, setInternalTf] = useState<ChartTimeframe>(initialTimeframe);
   const [internalCandles, setInternalCandles] = useState<CandlePoint[]>([]);
   const [internalLoading, setInternalLoading] = useState(false);
   const [source, setSource] = useState<'live' | 'reference'>('reference');
@@ -72,7 +74,7 @@ export function MiniCandlestickChart({
   const candles = isControlled ? externalCandles : internalCandles;
   const loading = isControlled ? Boolean(externalLoading) : internalLoading;
 
-  const handleSetTf = (tf: '1H' | '1D' | '1W') => {
+  const handleSetTf = (tf: ChartTimeframe) => {
     if (onTimeframeChange) {
       onTimeframeChange(tf);
     } else {
@@ -138,7 +140,7 @@ export function MiniCandlestickChart({
   }, [chartStats]);
 
   const candleWidth = candles.length > 0 ? plotW / candles.length : plotW;
-  const bodyWidth = Math.max(3, Math.min(10, candleWidth * 0.62));
+  const bodyWidth = Math.max(2.5, Math.min(10, candleWidth * 0.64));
 
   return (
     <div className="w-full select-none">
@@ -168,7 +170,7 @@ export function MiniCandlestickChart({
           </div>
 
           <div className="flex items-center gap-0.5 p-0.5 bg-[#0B0E14] border border-white/[0.08] rounded">
-            {TIMEFRAMES.map((tf) => (
+            {timeframes.map((tf) => (
               <button
                 key={tf}
                 type="button"

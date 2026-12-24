@@ -293,6 +293,7 @@ export function formatFirestoreDate(value: unknown): string {
 export async function syncWebhookFulfillmentsToFirestore(
   uid: string,
   existingOrders: OrderRecord[],
+  existingLicenses: LicenseRecord[] = [],
 ): Promise<number> {
   const existingIds = new Set(existingOrders.map((o) => o.id));
   const res = await fetchPaymentFulfillments();
@@ -307,6 +308,46 @@ export async function syncWebhookFulfillmentsToFirestore(
       });
       existingIds.add(record.order.id);
       syncedCount += 1;
+    }
+  }
+
+  if (res.refundedRefs.length > 0 && existingLicenses.length > 0) {
+    const refundedOrderIds = new Set<string>();
+    const refundedReceipts = new Set<string>();
+
+    for (const ref of res.refundedRefs) {
+      const normalizedRef = ref.trim();
+      if (!normalizedRef) continue;
+      refundedReceipts.add(`WHOP-${normalizedRef.slice(-8).toUpperCase()}`);
+      refundedReceipts.add(normalizedRef.toUpperCase());
+
+      for (const record of res.fulfillments) {
+        if (record.externalRef === normalizedRef || record.order.receiptRef === normalizedRef) {
+          refundedOrderIds.add(record.order.id);
+        }
+      }
+      for (const order of existingOrders) {
+        if (
+          order.id === normalizedRef ||
+          order.receiptRef.toUpperCase() === normalizedRef.toUpperCase() ||
+          order.receiptRef.toUpperCase() === `WHOP-${normalizedRef.slice(-8).toUpperCase()}`
+        ) {
+          refundedOrderIds.add(order.id);
+        }
+      }
+    }
+
+    for (const ord of existingOrders) {
+      if (refundedReceipts.has(ord.receiptRef.toUpperCase())) {
+        refundedOrderIds.add(ord.id);
+      }
+    }
+
+    for (const lic of existingLicenses) {
+      if (lic.status === 'active' && refundedOrderIds.has(lic.orderId)) {
+        await revokeLicenseRecord(lic.id);
+        syncedCount += 1;
+      }
     }
   }
 

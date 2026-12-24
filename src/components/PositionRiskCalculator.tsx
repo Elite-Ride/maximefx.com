@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { Bell, Check, Copy, RefreshCw, RotateCcw } from 'lucide-react';
 import { MARKET_SYMBOLS } from '../shared/catalog';
 import { useI18n } from '../lib/i18n';
@@ -114,6 +114,7 @@ export function PositionRiskCalculator({
   onRequireSignIn,
 }: PositionRiskCalculatorProps) {
   const { t } = useI18n();
+  const fieldId = useId();
   const initialSelectedDef =
     MARKET_SYMBOLS.find((m) => m.symbol === selectedSymbol) || STOCK_SYMBOLS[0];
   const initialMode: CalcMode =
@@ -403,7 +404,7 @@ export function PositionRiskCalculator({
   const handleCopyTicket = async () => {
     if (!calc.valid) return;
     const lines = [
-      `MaximeFX.com Trade Sizing Plan`,
+      `MaximeFX Trade Sizing Plan`,
       `Instrument: ${activeDef.displaySymbol} (${mode.toUpperCase()}) · ${direction.toUpperCase()}`,
       `Account: ${formatMoney(calc.balance)} · Risk: ${calc.riskPct}% (${formatMoney(calc.actualRisk)})`,
       `Entry: ${calc.entry.toFixed(decimals)} | Stop Loss: ${calc.stop.toFixed(decimals)} | Take Profit: ${calc.target.toFixed(decimals)}`,
@@ -562,8 +563,9 @@ export function PositionRiskCalculator({
         <div className="lg:col-span-6 space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-[11px] text-[#8E98A8] mb-1.5">Instrument</label>
+              <label htmlFor={`${fieldId}-symbol`} className="block text-[11px] text-[#8E98A8] mb-1.5">Instrument</label>
               <select
+                id={`${fieldId}-symbol`}
                 value={symbol}
                 onChange={(e) => handleSymbolChange(e.target.value)}
                 className="w-full px-3 py-2 text-xs font-mono bg-[#0B0E14] border border-white/[0.1] rounded-md text-[#F3F5F8]"
@@ -582,7 +584,7 @@ export function PositionRiskCalculator({
 
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="text-[11px] text-[#8E98A8]">Account Balance (USD)</label>
+                <label htmlFor={`${fieldId}-balance`} className="text-[11px] text-[#8E98A8]">Account Balance (USD)</label>
                 <div className="flex items-center gap-2 text-[11px] font-mono">
                   {[5000, 25000, 100000].map((preset) => (
                     <button
@@ -597,6 +599,7 @@ export function PositionRiskCalculator({
                 </div>
               </div>
               <input
+                id={`${fieldId}-balance`}
                 type="number"
                 min="1"
                 step="any"
@@ -609,7 +612,7 @@ export function PositionRiskCalculator({
 
           <div>
             <div className="flex items-center justify-between mb-1.5">
-              <label className="text-[11px] text-[#8E98A8]">
+              <label htmlFor={`${fieldId}-risk`} className="text-[11px] text-[#8E98A8]">
                 Risk per Trade (%)
               </label>
               <div className="flex items-center gap-2 text-[11px] font-mono">
@@ -632,6 +635,7 @@ export function PositionRiskCalculator({
             <div className="flex items-center gap-3">
               <input
                 type="range"
+                aria-label="Risk per trade percentage slider"
                 min="0.25"
                 max="5"
                 step="0.25"
@@ -640,6 +644,7 @@ export function PositionRiskCalculator({
                 className="flex-1 accent-[#14B87A]"
               />
               <input
+                id={`${fieldId}-risk`}
                 type="number"
                 min="0.01"
                 max="100"
@@ -654,7 +659,7 @@ export function PositionRiskCalculator({
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="text-[11px] text-[#8E98A8]">Entry Price</label>
+                <label htmlFor={`${fieldId}-entry`} className="text-[11px] text-[#8E98A8]">Entry Price</label>
                 <button
                   type="button"
                   onClick={handleSyncLiveEntry}
@@ -664,6 +669,7 @@ export function PositionRiskCalculator({
                 </button>
               </div>
               <input
+                id={`${fieldId}-entry`}
                 type="number"
                 step="any"
                 value={entryInput}
@@ -673,8 +679,9 @@ export function PositionRiskCalculator({
             </div>
 
             <div>
-              <label className="block text-[11px] text-[#8E98A8] mb-1.5">Stop Loss</label>
+              <label htmlFor={`${fieldId}-stop`} className="block text-[11px] text-[#8E98A8] mb-1.5">Stop Loss</label>
               <input
+                id={`${fieldId}-stop`}
                 type="number"
                 step="any"
                 value={stopInput}
@@ -685,7 +692,7 @@ export function PositionRiskCalculator({
 
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="text-[11px] text-[#8E98A8]">Take Profit</label>
+                <label htmlFor={`${fieldId}-target`} className="text-[11px] text-[#8E98A8]">Take Profit</label>
                 <div className="flex items-center gap-1.5 text-[10px] font-mono text-[#8E98A8]">
                   {[1.5, 2, 3].map((r) => (
                     <button
@@ -700,6 +707,7 @@ export function PositionRiskCalculator({
                 </div>
               </div>
               <input
+                id={`${fieldId}-target`}
                 type="number"
                 step="any"
                 value={targetInput}
@@ -712,10 +720,11 @@ export function PositionRiskCalculator({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
             {mode === 'forex' ? (
               <div>
-                <label className="block text-[11px] text-[#8E98A8] mb-1.5">
+                <label htmlFor={`${fieldId}-leverage`} className="block text-[11px] text-[#8E98A8] mb-1.5">
                   Account Leverage
                 </label>
                 <select
+                  id={`${fieldId}-leverage`}
                   value={leverage}
                   onChange={(e) => setLeverage(Number(e.target.value))}
                   className="w-full px-3 py-2 text-xs font-mono bg-[#0B0E14] border border-white/[0.1] rounded-md text-[#F3F5F8]"
@@ -729,10 +738,11 @@ export function PositionRiskCalculator({
               </div>
             ) : (
               <div>
-                <label className="block text-[11px] text-[#8E98A8] mb-1.5">
+                <label htmlFor={`${fieldId}-commission`} className="block text-[11px] text-[#8E98A8] mb-1.5">
                   Commission / Side (USD)
                 </label>
                 <input
+                  id={`${fieldId}-commission`}
                   type="number"
                   min="0"
                   step="0.5"

@@ -28,20 +28,20 @@ interface BacktestModalProps {
   onClose: () => void;
 }
 
-type StrategyId =
+export type StrategyId =
   | 'ema-crossover'
   | 'rsi-reversion'
   | 'breakout-channel'
   | 'bollinger-squeeze'
   | 'trend-pullback';
 
-interface StrategyDef {
+export interface StrategyDef {
   id: StrategyId;
   label: string;
   summary: string;
 }
 
-const STRATEGIES: StrategyDef[] = [
+export const STRATEGIES: StrategyDef[] = [
   {
     id: 'ema-crossover',
     label: 'EMA Trend Crossover',
@@ -69,7 +69,7 @@ const STRATEGIES: StrategyDef[] = [
   },
 ];
 
-interface SimulatedTrade {
+export interface SimulatedTrade {
   id: number;
   side: 'LONG' | 'SHORT';
   entryTime: string;
@@ -82,7 +82,7 @@ interface SimulatedTrade {
   equityAfter: number;
 }
 
-interface BacktestResult {
+export interface BacktestResult {
   trades: SimulatedTrade[];
   equityCurve: { time: string; equity: number }[];
   winRate: number;
@@ -95,7 +95,7 @@ interface BacktestResult {
   maxDrawdownPct: number;
 }
 
-function defaultStrategyFor(subject: BacktestSubject): StrategyId {
+export function defaultStrategyFor(subject: BacktestSubject): StrategyId {
   const text = `${subject.name} ${subject.categoryLabel} ${subject.categoryHint || ''}`.toLowerCase();
   if (/rsi|oscillat|stoch|cci|trix|macd|diverg/.test(text)) return 'rsi-reversion';
   if (/breakout|box|darvas|range/.test(text)) return 'breakout-channel';
@@ -106,7 +106,7 @@ function defaultStrategyFor(subject: BacktestSubject): StrategyId {
   return 'ema-crossover';
 }
 
-function defaultSymbolFor(subject: BacktestSubject): string {
+export function defaultSymbolFor(subject: BacktestSubject): string {
   const text = `${subject.name} ${subject.categoryLabel} ${subject.categoryHint || ''}`.toLowerCase();
   if (subject.itemType === 'indicator' || /forex|\bfx\b|currency|pip|mt4/.test(text)) {
     return 'EURUSD';
@@ -150,7 +150,7 @@ function computeRsi(closes: number[], period: number): number[] {
   return rsi;
 }
 
-function runBacktest(params: {
+export function runBacktest(params: {
   candles: CandlePoint[];
   strategy: StrategyId;
   initialCapital: number;
@@ -382,6 +382,14 @@ export function BacktestModal({ subject, onClose }: BacktestModalProps) {
   );
 
   useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setErrorMsg(null);
@@ -489,8 +497,9 @@ export function BacktestModal({ subject, onClose }: BacktestModalProps) {
           {/* Controls */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 bg-[#0B0E14] border border-white/[0.08] rounded-lg p-4">
             <div className="lg:col-span-1">
-              <label className="block text-[11px] text-[#8E98A8] mb-1.5">Instrument</label>
+              <label htmlFor="bt-symbol" className="block text-[11px] text-[#8E98A8] mb-1.5">Instrument</label>
               <select
+                id="bt-symbol"
                 value={symbol}
                 onChange={(e) => setSymbol(e.target.value)}
                 className="w-full px-2.5 py-2 text-xs bg-[#111620] border border-white/[0.1] rounded text-[#F3F5F8]"
@@ -520,8 +529,9 @@ export function BacktestModal({ subject, onClose }: BacktestModalProps) {
             </div>
 
             <div className="lg:col-span-2">
-              <label className="block text-[11px] text-[#8E98A8] mb-1.5">Signal Model</label>
+              <label htmlFor="bt-strategy" className="block text-[11px] text-[#8E98A8] mb-1.5">Signal Model</label>
               <select
+                id="bt-strategy"
                 value={strategy}
                 onChange={(e) => setStrategy(e.target.value as StrategyId)}
                 className="w-full px-2.5 py-2 text-xs bg-[#111620] border border-white/[0.1] rounded text-[#F3F5F8]"
@@ -535,12 +545,13 @@ export function BacktestModal({ subject, onClose }: BacktestModalProps) {
             </div>
 
             <div>
-              <label className="block text-[11px] text-[#8E98A8] mb-1.5">Window</label>
-              <div className="grid grid-cols-3 gap-1">
+              <span className="block text-[11px] text-[#8E98A8] mb-1.5">Window</span>
+              <div className="grid grid-cols-3 gap-1" role="group" aria-label="Backtest window">
                 {(['1W', '1M', '3M'] as ChartTimeframe[]).map((tf) => (
                   <button
                     key={tf}
                     type="button"
+                    aria-pressed={timeframe === tf}
                     onClick={() => setTimeframe(tf)}
                     className={`py-2 text-xs font-mono rounded border transition-colors ${
                       timeframe === tf
@@ -555,8 +566,9 @@ export function BacktestModal({ subject, onClose }: BacktestModalProps) {
             </div>
 
             <div>
-              <label className="block text-[11px] text-[#8E98A8] mb-1.5">Capital ($)</label>
+              <label htmlFor="bt-capital" className="block text-[11px] text-[#8E98A8] mb-1.5">Capital ($)</label>
               <input
+                id="bt-capital"
                 type="number"
                 min={500}
                 max={1000000}

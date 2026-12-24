@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { ArrowRight, Check } from 'lucide-react';
 import {
@@ -43,10 +43,18 @@ import { TopBar } from './components/TopBar';
 import { SoftwareVisual } from './components/SoftwareVisual';
 import { MarketOverviewSection } from './components/MarketOverviewSection';
 import { IndicatorsLibrarySection } from './components/IndicatorsLibrarySection';
-import { ProductDetailModal } from './components/ProductDetailModal';
 import { CartCheckoutDrawer } from './components/CartCheckoutDrawer';
-import { MemberDashboard } from './components/MemberDashboard';
 import { useI18n } from './lib/i18n';
+
+const ProductDetailModal = lazy(() =>
+  import('./components/ProductDetailModal').then((m) => ({ default: m.ProductDetailModal })),
+);
+const MemberDashboard = lazy(() =>
+  import('./components/MemberDashboard').then((m) => ({ default: m.MemberDashboard })),
+);
+const DiagnosticsPanel = lazy(() =>
+  import('./components/DiagnosticsPanel').then((m) => ({ default: m.DiagnosticsPanel })),
+);
 
 const HERO_IMAGE = '/src/assets/images/hero_trading_desk_1798012499070.jpg';
 
@@ -83,10 +91,30 @@ export default function App() {
   const [cartOpen, setCartOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        setDiagnosticsOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const showToast = useCallback((text: string) => {
     setToast(text);
-    window.setTimeout(() => setToast(null), 3500);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3500);
   }, []);
 
   useEffect(() => {
@@ -116,7 +144,11 @@ export default function App() {
         loadMemberPriceAlerts(activeUser.uid),
       ]);
       try {
-        const synced = await syncWebhookFulfillmentsToFirestore(activeUser.uid, nextOrders);
+        const synced = await syncWebhookFulfillmentsToFirestore(
+          activeUser.uid,
+          nextOrders,
+          nextLicenses,
+        );
         if (synced > 0) {
           [nextLicenses, nextOrders] = await Promise.all([
             loadMemberLicenses(activeUser.uid),
@@ -346,26 +378,34 @@ export default function App() {
       )}
 
       {view === 'dashboard' && user ? (
-        <MemberDashboard
-          user={user}
-          profile={profile}
-          licenses={licenses}
-          orders={orders}
-          alerts={alerts}
-          loading={loadingMember}
-          onRefreshData={() => refreshMemberData(user)}
-          onToggleWatchlist={handleToggleWatchlist}
-          onCreateAlert={handleCreateAlert}
-          onTriggerAlert={handleTriggerAlert}
-          onToggleAlertActive={handleToggleAlertActive}
-          onRearmAlert={handleRearmAlert}
-          onDeleteAlert={handleDeleteAlert}
-          onSignOut={handleSignOut}
-          onBrowseStore={() => setView('store')}
-          onAddToCart={handleAddToCart}
-          onBuyNow={handleBuyNow}
-          onRequireSignIn={handleSignIn}
-        />
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center py-24 text-sm text-[#8E98A8]">
+              Loading member dashboard...
+            </div>
+          }
+        >
+          <MemberDashboard
+            user={user}
+            profile={profile}
+            licenses={licenses}
+            orders={orders}
+            alerts={alerts}
+            loading={loadingMember}
+            onRefreshData={() => refreshMemberData(user)}
+            onToggleWatchlist={handleToggleWatchlist}
+            onCreateAlert={handleCreateAlert}
+            onTriggerAlert={handleTriggerAlert}
+            onToggleAlertActive={handleToggleAlertActive}
+            onRearmAlert={handleRearmAlert}
+            onDeleteAlert={handleDeleteAlert}
+            onSignOut={handleSignOut}
+            onBrowseStore={() => setView('store')}
+            onAddToCart={handleAddToCart}
+            onBuyNow={handleBuyNow}
+            onRequireSignIn={handleSignIn}
+          />
+        </Suspense>
       ) : (
         <main className="flex-1">
           {/* Hero */}
@@ -374,6 +414,8 @@ export default function App() {
               <img
                 src={HERO_IMAGE}
                 alt="Dark dual-monitor trading desk setup displaying stock, forex, and index charts"
+                fetchPriority="high"
+                decoding="async"
                 referrerPolicy="no-referrer"
                 onError={() => setHeroImgFailed(true)}
                 className="absolute inset-0 w-full h-full object-cover object-center opacity-45"
@@ -719,11 +761,18 @@ export default function App() {
 
       <footer className="border-t border-white/[0.08] bg-[#0B0E14]">
         <div className="max-w-[1200px] mx-auto px-6 py-10 flex flex-col md:flex-row md:items-center justify-between gap-6 text-xs text-[#8E98A8]">
-          <div>
-            <p className="font-display font-semibold text-[#F3F5F8] text-sm">MaximeFX.com</p>
-            <p className="mt-1 max-w-md leading-relaxed">
-              {t.footer.disclaimer}
-            </p>
+          <div className="flex items-start gap-4">
+            <img
+              src="/assets/aistudio/Main_1x_3b8ee56e.png"
+              alt="MaximeFX logo"
+              className="h-14 w-auto rounded-md border border-[#E6DE8A]/25 object-contain shrink-0 bg-[#292407]"
+            />
+            <div>
+              <p className="font-display font-semibold text-[#F3F5F8] text-sm">MaximeFX</p>
+              <p className="mt-1 max-w-md leading-relaxed">
+                {t.footer.disclaimer}
+              </p>
+            </div>
           </div>
           <div className="flex items-center gap-6 shrink-0 flex-wrap">
             <button
@@ -769,19 +818,47 @@ export default function App() {
             >
               {t.footer.memberDashboard}
             </button>
+            <button
+              type="button"
+              onClick={() => setDiagnosticsOpen(true)}
+              className="text-[#6E788A] hover:text-[#F3F5F8] transition-colors whitespace-nowrap"
+              title="Open system diagnostics (Ctrl+Shift+D)"
+            >
+              Diagnostics
+            </button>
             <span>© {new Date().getFullYear()}</span>
           </div>
         </div>
       </footer>
 
       {selectedProduct && (
-        <ProductDetailModal
-          product={selectedProduct}
-          defaultPlan={billingPlan}
-          onClose={() => setSelectedProduct(null)}
-          onAddToCart={handleAddToCart}
-          onBuyNow={handleBuyNow}
-        />
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 text-xs text-[#D6DCE6]">
+              Loading software details...
+            </div>
+          }
+        >
+          <ProductDetailModal
+            product={selectedProduct}
+            defaultPlan={billingPlan}
+            onClose={() => setSelectedProduct(null)}
+            onAddToCart={handleAddToCart}
+            onBuyNow={handleBuyNow}
+          />
+        </Suspense>
+      )}
+
+      {diagnosticsOpen && (
+        <Suspense fallback={null}>
+          <DiagnosticsPanel
+            open={diagnosticsOpen}
+            onClose={() => setDiagnosticsOpen(false)}
+            currentView={view}
+            isSignedIn={Boolean(user)}
+            cartCount={cart.length}
+          />
+        </Suspense>
       )}
 
       <CartCheckoutDrawer

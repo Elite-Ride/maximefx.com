@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { copyTextSafe, parseJsonSafe } from '../lib/safeUtils';
 
 interface WhopStatus {
   configured: boolean;
@@ -19,6 +20,7 @@ export function WhopAccountConnector() {
   const [checkingKey, setCheckingKey] = useState(false);
   const [keyHealth, setKeyHealth] = useState<{ ok: boolean; detail: string } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [blockedAuthUrl, setBlockedAuthUrl] = useState<string | null>(null);
   const popupRef = useRef<Window | null>(null);
   const pollRef = useRef<number | null>(null);
 
@@ -27,10 +29,16 @@ export function WhopAccountConnector() {
     setKeyHealth(null);
     try {
       const res = await fetch('/api/checkout/whop-health');
-      const data = (await res.json()) as { ok: boolean; detail: string };
+      const data = await parseJsonSafe<{ ok?: boolean; detail?: string }>(
+        res,
+        'Unable to check Whop API key right now.',
+      );
       setKeyHealth({ ok: Boolean(data.ok), detail: data.detail || 'Checked Whop API.' });
-    } catch {
-      setKeyHealth({ ok: false, detail: 'Unable to check Whop API key right now.' });
+    } catch (err) {
+      setKeyHealth({
+        ok: false,
+        detail: err instanceof Error ? err.message : 'Unable to check Whop API key right now.',
+      });
     } finally {
       setCheckingKey(false);
     }
@@ -40,7 +48,7 @@ export function WhopAccountConnector() {
     try {
       const res = await fetch('/api/auth/whop/status', { credentials: 'include' });
       if (!res.ok) return;
-      const data = (await res.json()) as WhopStatus;
+      const data = await parseJsonSafe<WhopStatus>(res, 'Unable to read Whop OAuth status.');
       setStatus(data);
     } catch {
       // Non-fatal
@@ -61,6 +69,7 @@ export function WhopAccountConnector() {
       if (data.type === 'WHOP_OAUTH_SUCCESS') {
         if (pollRef.current) window.clearInterval(pollRef.current);
         setBusy(false);
+        setBlockedAuthUrl(null);
         setMessage('Whop account linked.');
         fetchStatus();
       } else if (data.type === 'WHOP_OAUTH_ERROR') {
@@ -79,9 +88,13 @@ export function WhopAccountConnector() {
   const handleConnect = async () => {
     setBusy(true);
     setMessage(null);
+    setBlockedAuthUrl(null);
     try {
       const res = await fetch('/api/auth/whop/url', { credentials: 'include' });
-      const data = (await res.json()) as { url?: string; error?: string };
+      const data = await parseJsonSafe<{ url?: string; error?: string }>(
+        res,
+        'Unable to initialize Whop OAuth.',
+      );
       if (!res.ok || !data.url) {
         setMessage(data.error || 'Whop OAuth is not configured yet.');
         setBusy(false);
@@ -89,7 +102,8 @@ export function WhopAccountConnector() {
       }
       const win = window.open(data.url, 'whop_oauth_popup', 'width=600,height=720');
       if (!win) {
-        setMessage('Popup blocked. Allow popups for this site and try again.');
+        setBlockedAuthUrl(data.url);
+        setMessage('Popup blocked by browser/iframe. Copy the authorization link below to open it in a new tab.');
         setBusy(false);
         return;
       }
@@ -102,24 +116,37 @@ export function WhopAccountConnector() {
           fetchStatus();
         }
       }, 600);
-    } catch {
-      setMessage('Unable to start Whop OAuth connection.');
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : 'Unable to start Whop OAuth connection.');
       setBusy(false);
     }
+  };
+
+  const handleCopyBlockedUrl = async () => {
+    if (!blockedAuthUrl) return;
+    const ok = await copyTextSafe(blockedAuthUrl);
+    setMessage(
+      ok
+        ? 'Authorization link copied. Paste it into a new browser tab to link Whop.'
+        : 'Clipboard access blocked. Please allow popups for this site and click Connect Whop again.',
+    );
   };
 
   const handleDisconnect = async () => {
     setBusy(true);
     setMessage(null);
     try {
-      await fetch('/api/auth/whop/logout', {
+      const res = await fetch('/api/auth/whop/logout', {
         method: 'POST',
         credentials: 'include',
       });
+      if (!res.ok) {
+        throw new Error('Could not disconnect Whop account.');
+      }
       await fetchStatus();
       setMessage('Whop account disconnected.');
-    } catch {
-      setMessage('Unable to disconnect Whop account.');
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : 'Unable to disconnect Whop account.');
     } finally {
       setBusy(false);
     }
@@ -146,7 +173,20 @@ export function WhopAccountConnector() {
         <p className="text-[#8E98A8] mt-1 break-all">
           Callback URL <code className="font-mono text-[#D6DCE6]">{callbackDisplay}</code>
         </p>
-        {message && <p className="text-[#D99B26] mt-1">{message}</p>}
+        {message && (
+          <p className="text-[#D99B26] mt-1 flex items-center gap-2 flex-wrap">
+            <span>{message}</span>
+            {blockedAuthUrl && (
+              <button
+                type="button"
+                onClick={() => void handleCopyBlockedUrl()}
+                className="underline text-[#F3F5F8] hover:text-[#14B87A]"
+              >
+                Copy link
+              </button>
+            )}
+          </p>
+        )}
         {keyHealth && (
           <p className={`mt-1 ${keyHealth.ok ? 'text-[#14B87A]' : 'text-[#E05260]'}`}>
             {keyHealth.detail}
