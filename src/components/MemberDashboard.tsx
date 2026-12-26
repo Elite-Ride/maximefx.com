@@ -28,7 +28,6 @@ import { findAnyProductById, getIndicatorById } from '../shared/indicators';
 import {
   downloadIndicatorPackage,
   downloadSoftwarePackage,
-  fetchHwidResets,
   fetchMarketQuotes,
   fetchMemberAuditLogs,
   requestRotateLicense,
@@ -36,7 +35,11 @@ import {
 } from '../lib/api';
 import {
   applyRotatedLicenseKey,
+  clearMemberDownloadLogs,
   formatFirestoreDate,
+  loadFirestoreHwidResets,
+  loadMemberDownloadLogs,
+  recordMemberDownloadLog,
   revokeLicenseRecord,
 } from '../lib/firestoreStore';
 import {
@@ -184,7 +187,7 @@ export function MemberDashboard({
     setHwidResetsLoading(true);
     setHwidResetsError(null);
     try {
-      const snapshot = await fetchHwidResets();
+      const snapshot = await loadFirestoreHwidResets(user);
       setHwidResets(snapshot);
     } catch (err) {
       setHwidResetsError(
@@ -195,7 +198,23 @@ export function MemberDashboard({
     } finally {
       setHwidResetsLoading(false);
     }
-  }, []);
+  }, [user]);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadMemberDownloadLogs(user.uid)
+      .then((logs) => {
+        if (!cancelled && logs.length > 0) {
+          setDownloadHistory(logs);
+        }
+      })
+      .catch(() => {
+        // Keep local cache if offline
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user.uid]);
 
   useEffect(() => {
     if (tab === 'calculator' && !calcFetchedRef.current) {
@@ -270,16 +289,20 @@ export function MemberDashboard({
           keySignature: lic.keySignature,
           planType: lic.planType,
         });
-        setDownloadHistory(
-          appendDownloadHistory(user.uid, {
-            productId: indicator.id,
-            productName: indicator.shortTitle,
-            itemType: 'indicator',
-            target: indicator.fileName,
-            planType: lic.planType,
-            licenseKeyMasked: maskLicenseKey(lic.licenseKey),
-          }),
-        );
+        const dlEntry = {
+          productId: indicator.id,
+          productName: indicator.shortTitle,
+          itemType: 'indicator' as const,
+          target: indicator.fileName,
+          planType: lic.planType,
+          licenseKeyMasked: maskLicenseKey(lic.licenseKey),
+        };
+        setDownloadHistory(appendDownloadHistory(user.uid, dlEntry));
+        void recordMemberDownloadLog(user.uid, dlEntry)
+          .then((saved) =>
+            setDownloadHistory((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)].slice(0, 100)),
+          )
+          .catch(() => undefined);
         showNotice('ok', `Downloaded ${indicator.fileName}.`);
       } else {
         await downloadSoftwarePackage({
@@ -291,16 +314,20 @@ export function MemberDashboard({
           planType: lic.planType,
           expiresAt: lic.expiresAt,
         });
-        setDownloadHistory(
-          appendDownloadHistory(user.uid, {
-            productId: lic.productId,
-            productName: lic.productName,
-            itemType: 'software',
-            target: `${platform} (.zip)`,
-            planType: lic.planType,
-            licenseKeyMasked: maskLicenseKey(lic.licenseKey),
-          }),
-        );
+        const dlEntry = {
+          productId: lic.productId,
+          productName: lic.productName,
+          itemType: 'software' as const,
+          target: `${platform} (.zip)`,
+          planType: lic.planType,
+          licenseKeyMasked: maskLicenseKey(lic.licenseKey),
+        };
+        setDownloadHistory(appendDownloadHistory(user.uid, dlEntry));
+        void recordMemberDownloadLog(user.uid, dlEntry)
+          .then((saved) =>
+            setDownloadHistory((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)].slice(0, 100)),
+          )
+          .catch(() => undefined);
         showNotice('ok', `Downloaded ${lic.productName} package for ${platform}.`);
       }
     } catch (err) {
@@ -838,8 +865,9 @@ export function MemberDashboard({
                       type="button"
                       onClick={() => {
                         clearDownloadHistory(user.uid);
+                        void clearMemberDownloadLogs(user.uid).catch(() => undefined);
                         setDownloadHistory([]);
-                        showNotice('ok', 'Cleared local download history.');
+                        showNotice('ok', 'Cleared download history.');
                       }}
                       className="px-3 py-2 text-xs text-[#8E98A8] hover:text-[#E05260] transition-colors whitespace-nowrap shrink-0"
                     >
@@ -911,16 +939,20 @@ export function MemberDashboard({
               onBuyNow={onBuyNow}
               onBacktest={setBacktestSubject}
               onDownloadRecorded={(entry) => {
-                setDownloadHistory(
-                  appendDownloadHistory(user.uid, {
-                    productId: entry.productId,
-                    productName: entry.productName,
-                    itemType: 'indicator',
-                    target: entry.fileName,
-                    planType: entry.planType,
-                    licenseKeyMasked: maskLicenseKey(entry.licenseKey),
-                  }),
-                );
+                const dlEntry = {
+                  productId: entry.productId,
+                  productName: entry.productName,
+                  itemType: 'indicator' as const,
+                  target: entry.fileName,
+                  planType: entry.planType,
+                  licenseKeyMasked: maskLicenseKey(entry.licenseKey),
+                };
+                setDownloadHistory(appendDownloadHistory(user.uid, dlEntry));
+                void recordMemberDownloadLog(user.uid, dlEntry)
+                  .then((saved) =>
+                    setDownloadHistory((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)].slice(0, 100)),
+                  )
+                  .catch(() => undefined);
               }}
               onNotify={(msg) => showNotice(msg.startsWith('Downloaded') ? 'ok' : 'err', msg)}
             />
@@ -1025,6 +1057,7 @@ export function MemberDashboard({
 
             {hwidResets?.isAdmin && (
               <AdminResetApprovalQueue
+                user={user}
                 requests={hwidResets.adminRequests}
                 loading={hwidResetsLoading}
                 onRefresh={loadHwidResets}
@@ -1107,6 +1140,7 @@ export function MemberDashboard({
 
                     {isActive && (
                       <LicenseHardwareBinding
+                        user={user}
                         license={lic}
                         busyId={busyId}
                         resetState={hwidResets?.statesByLicense[lic.id]}

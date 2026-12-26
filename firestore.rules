@@ -128,6 +128,48 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidHwidResetCooldown(data) {
+      return data.id is string && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 120 &&
+        data.lastResetAt is timestamp &&
+        data.nextResetAt is timestamp &&
+        data.resetCount is number && data.resetCount >= 1 && data.resetCount <= 10000 &&
+        (!('approvalRequestId' in data) || (data.approvalRequestId is string && isValidId(data.approvalRequestId))) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidHwidResetRequest(data) {
+      return data.id is string && isValidId(data.id) &&
+        data.licenseId is string && isValidId(data.licenseId) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 120 &&
+        data.reason is string && data.reason.size() >= 8 && data.reason.size() <= 300 &&
+        data.status in ['pending', 'approved', 'denied', 'applied'] &&
+        (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() >= 3 && data.reviewedBy.size() <= 254)) &&
+        (!('reviewNote' in data) || (data.reviewNote is string && data.reviewNote.size() <= 240)) &&
+        (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 40)) &&
+        (!('appliedAt' in data) || (data.appliedAt is string && data.appliedAt.size() <= 40)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDownloadLog(data) {
+      return data.id is string && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.productId is string && data.productId.size() >= 1 && data.productId.size() <= 64 &&
+        data.productId.matches('^[a-z0-9\\-]+$') &&
+        data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 120 &&
+        data.itemType in ['software', 'indicator'] &&
+        data.target is string && data.target.size() >= 1 && data.target.size() <= 160 &&
+        data.planType in ['starter_trial', 'monthly', 'lifetime'] &&
+        data.licenseKeyMasked is string && data.licenseKeyMasked.size() >= 1 && data.licenseKeyMasked.size() <= 40 &&
+        data.downloadedAt is string && data.downloadedAt.size() >= 1 && data.downloadedAt.size() <= 40 &&
+        data.createdAt is timestamp;
+    }
+
     match /admins/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list, create, update, delete: if false;
@@ -288,6 +330,117 @@ service cloud.firestore {
         );
 
       allow delete: if isVerified() && isValidId(alertId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    match /hwidResetCooldowns/{licenseId} {
+      allow get: if isValidId(licenseId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(licenseId) &&
+        incoming().id == licenseId &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().keys().hasAll(['id', 'ownerId', 'productName', 'lastResetAt', 'nextResetAt', 'resetCount', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'ownerId', 'productName', 'lastResetAt', 'nextResetAt', 'resetCount', 'approvalRequestId', 'updatedAt']) &&
+        isValidHwidResetCooldown(incoming()) &&
+        incoming().resetCount == 1 &&
+        incoming().lastResetAt == request.time &&
+        incoming().nextResetAt >= request.time + duration.value(23, 'h') &&
+        incoming().nextResetAt <= request.time + duration.value(25, 'h') &&
+        incoming().updatedAt == request.time &&
+        get(/databases/$(database)/documents/licenses/$(licenseId)).data.ownerId == request.auth.uid;
+
+      allow update: if isVerified() &&
+        isValidId(licenseId) &&
+        isValidHwidResetCooldown(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().productName == existing().productName &&
+        incoming().lastResetAt == request.time &&
+        incoming().nextResetAt >= request.time + duration.value(23, 'h') &&
+        incoming().nextResetAt <= request.time + duration.value(25, 'h') &&
+        incoming().updatedAt == request.time &&
+        incoming().resetCount == existing().resetCount + 1 &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['lastResetAt', 'nextResetAt', 'resetCount', 'approvalRequestId', 'updatedAt']) &&
+        (
+          isAdmin() ||
+          (
+            isOwner(existing().ownerId) &&
+            (
+              request.time >= existing().nextResetAt ||
+              (
+                'approvalRequestId' in incoming() &&
+                get(/databases/$(database)/documents/hwidResetRequests/$(incoming().approvalRequestId)).data.status == 'approved' &&
+                get(/databases/$(database)/documents/hwidResetRequests/$(incoming().approvalRequestId)).data.ownerId == request.auth.uid &&
+                get(/databases/$(database)/documents/hwidResetRequests/$(incoming().approvalRequestId)).data.licenseId == licenseId &&
+                getAfter(/databases/$(database)/documents/hwidResetRequests/$(incoming().approvalRequestId)).data.status == 'applied'
+              )
+            )
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /hwidResetRequests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(requestId) &&
+        incoming().id == requestId &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().keys().hasAll(['id', 'licenseId', 'ownerId', 'email', 'productName', 'reason', 'status', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'licenseId', 'ownerId', 'email', 'productName', 'reason', 'status', 'createdAt', 'updatedAt']) &&
+        isValidHwidResetRequest(incoming()) &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        get(/databases/$(database)/documents/licenses/$(incoming().licenseId)).data.ownerId == request.auth.uid;
+
+      allow update: if isVerified() &&
+        isValidId(requestId) &&
+        isValidHwidResetRequest(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().licenseId == existing().licenseId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().email == existing().email &&
+        incoming().productName == existing().productName &&
+        incoming().reason == existing().reason &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            existing().status == 'pending' &&
+            incoming().status in ['approved', 'denied'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'reviewNote', 'reviewedAt', 'updatedAt'])
+          ) ||
+          (
+            isOwner(existing().ownerId) &&
+            existing().status == 'approved' &&
+            incoming().status == 'applied' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'appliedAt', 'updatedAt'])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /downloadLogs/{logId} {
+      allow get: if isValidId(logId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(logId) &&
+        incoming().id == logId &&
+        incoming().keys().hasAll(['id', 'ownerId', 'productId', 'productName', 'itemType', 'target', 'planType', 'licenseKeyMasked', 'downloadedAt', 'createdAt']) &&
+        incoming().keys().hasOnly(['id', 'ownerId', 'productId', 'productName', 'itemType', 'target', 'planType', 'licenseKeyMasked', 'downloadedAt', 'createdAt']) &&
+        isValidDownloadLog(incoming()) &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(logId) && (isOwner(existing().ownerId) || isAdmin());
     }
   }
 }

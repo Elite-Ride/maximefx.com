@@ -1,8 +1,11 @@
 import { useState } from 'react';
+import type { User } from 'firebase/auth';
 import { Check, Clock, Loader2, RefreshCw, ShieldCheck, X } from 'lucide-react';
-import { decideHwidResetRequest, type HwidResetRequestRecord } from '../lib/api';
+import type { HwidResetRequestRecord } from '../lib/api';
+import { decideFirestoreHwidResetRequest } from '../lib/firestoreStore';
 
 interface AdminResetApprovalQueueProps {
+  user: User;
   requests: HwidResetRequestRecord[];
   loading: boolean;
   onRefresh: () => Promise<void>;
@@ -10,6 +13,7 @@ interface AdminResetApprovalQueueProps {
 }
 
 export function AdminResetApprovalQueue({
+  user,
   requests,
   loading,
   onRefresh,
@@ -23,7 +27,12 @@ export function AdminResetApprovalQueue({
   const handleDecision = async (req: HwidResetRequestRecord, decision: 'approved' | 'denied') => {
     setBusyReqId(req.id);
     try {
-      await decideHwidResetRequest(req.id, decision, notes[req.id]);
+      await decideFirestoreHwidResetRequest({
+        requestId: req.id,
+        reviewerEmail: user.email || 'admin@maximefx.com',
+        decision,
+        reviewNote: notes[req.id],
+      });
       setNotes((prev) => {
         const next = { ...prev };
         delete next[req.id];

@@ -1,4 +1,5 @@
 import {
+  Timestamp,
   collection,
   deleteDoc,
   doc,
@@ -14,8 +15,15 @@ import {
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
 import { db, handleFirestoreError, OperationType } from './firebase';
-import { fetchPaymentFulfillments, requestStarterLicense } from './api';
+import {
+  fetchPaymentFulfillments,
+  requestStarterLicense,
+  type HwidResetLicenseState,
+  type HwidResetRequestRecord,
+  type HwidResetsSnapshot,
+} from './api';
 import type {
+  DownloadHistoryRecord,
   IssuedLicensePayload,
   LicenseRecord,
   OrderRecord,
@@ -455,3 +463,383 @@ export async function deleteMemberPriceAlert(alertId: string): Promise<void> {
     handleFirestoreError(error, OperationType.DELETE, `priceAlerts/${alertId}`);
   }
 }
+
+/* -------------------------------------------------------------------------- */
+/* Member Download History Logs (cross-device Firestore persistence)          */
+/* -------------------------------------------------------------------------- */
+
+function toIsoString(val: unknown): string {
+  if (!val) return new Date().toISOString();
+  if (typeof val === 'string') return val;
+  if (
+    typeof val === 'object' &&
+    val !== null &&
+    'toDate' in val &&
+    typeof (val as { toDate: () => Date }).toDate === 'function'
+  ) {
+    return (val as { toDate: () => Date }).toDate().toISOString();
+  }
+  return new Date().toISOString();
+}
+
+export async function loadMemberDownloadLogs(uid: string): Promise<DownloadHistoryRecord[]> {
+  try {
+    const q = query(collection(db, 'downloadLogs'), where('ownerId', '==', uid), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as DownloadHistoryRecord & { createdAt?: unknown };
+        return {
+          id: data.id || d.id,
+          productId: data.productId,
+          productName: data.productName,
+          itemType: data.itemType,
+          target: data.target,
+          planType: data.planType,
+          licenseKeyMasked: data.licenseKeyMasked,
+          downloadedAt: data.downloadedAt || toIsoString(data.createdAt),
+        };
+      })
+      .sort((a, b) => Date.parse(b.downloadedAt) - Date.parse(a.downloadedAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'downloadLogs');
+  }
+}
+
+export async function recordMemberDownloadLog(
+  uid: string,
+  entry: Omit<DownloadHistoryRecord, 'id' | 'downloadedAt'>,
+): Promise<DownloadHistoryRecord> {
+  const id = `dl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const downloadedAt = new Date().toISOString();
+  const safeProductId = entry.productId.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 64) || 'software';
+  const payload = {
+    id,
+    ownerId: uid,
+    productId: safeProductId,
+    productName: entry.productName.trim().slice(0, 120) || 'MaximeFX Package',
+    itemType: entry.itemType,
+    target: entry.target.trim().slice(0, 160) || 'package.zip',
+    planType: entry.planType,
+    licenseKeyMasked: entry.licenseKeyMasked.trim().slice(0, 40) || 'MFX-••••-••••-••••',
+    downloadedAt,
+    createdAt: serverTimestamp(),
+  };
+  try {
+    await setDoc(doc(db, 'downloadLogs', id), payload);
+    return {
+      id,
+      productId: payload.productId,
+      productName: payload.productName,
+      itemType: payload.itemType,
+      target: payload.target,
+      planType: payload.planType,
+      licenseKeyMasked: payload.licenseKeyMasked,
+      downloadedAt,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `downloadLogs/${id}`);
+  }
+}
+
+export async function clearMemberDownloadLogs(uid: string): Promise<void> {
+  try {
+    const q = query(collection(db, 'downloadLogs'), where('ownerId', '==', uid), limit(100));
+    const snap = await getDocs(q);
+    if (snap.empty) return;
+    const batch = writeBatch(db);
+    for (const d of snap.docs) {
+      batch.delete(d.ref);
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, 'downloadLogs');
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* HWID Reset Cooldowns & Approval Queue (Firestore persistence)              */
+/* -------------------------------------------------------------------------- */
+
+const HWID_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const BOOTSTRAP_ADMIN_EMAILS = new Set(['maxblanc4577@gmail.com']);
+
+interface FirestoreCooldownDoc {
+  id: string;
+  ownerId: string;
+  productName: string;
+  lastResetAt: unknown;
+  nextResetAt: unknown;
+  resetCount: number;
+  approvalRequestId?: string;
+}
+
+interface FirestoreResetRequestDoc {
+  id: string;
+  licenseId: string;
+  ownerId: string;
+  email: string;
+  productName: string;
+  reason: string;
+  status: 'pending' | 'approved' | 'denied' | 'applied';
+  reviewedBy?: string;
+  reviewNote?: string;
+  reviewedAt?: string;
+  appliedAt?: string;
+  createdAt: unknown;
+}
+
+function mapResetRequestDoc(id: string, data: FirestoreResetRequestDoc): HwidResetRequestRecord {
+  return {
+    id: data.id || id,
+    licenseId: data.licenseId,
+    productId: data.licenseId,
+    uid: data.ownerId,
+    email: data.email,
+    productName: data.productName,
+    reason: data.reason,
+    status: data.status,
+    createdAt: toIsoString(data.createdAt),
+    ...(data.reviewedBy ? { reviewerEmail: data.reviewedBy } : {}),
+    ...(data.reviewNote ? { reviewNote: data.reviewNote } : {}),
+    ...(data.reviewedAt ? { reviewedAt: data.reviewedAt } : {}),
+    ...(data.appliedAt ? { appliedAt: data.appliedAt } : {}),
+  };
+}
+
+export async function isFirestoreAdmin(user: User): Promise<boolean> {
+  if (!user.emailVerified) return false;
+  if (user.email && BOOTSTRAP_ADMIN_EMAILS.has(user.email.toLowerCase())) {
+    return true;
+  }
+  try {
+    const snap = await getDoc(doc(db, 'admins', user.uid));
+    return snap.exists();
+  } catch {
+    return false;
+  }
+}
+
+export async function loadFirestoreHwidResets(user: User): Promise<HwidResetsSnapshot> {
+  const isAdmin = await isFirestoreAdmin(user);
+  const now = Date.now();
+
+  let cooldownDocs: FirestoreCooldownDoc[] = [];
+  let myReqDocs: HwidResetRequestRecord[] = [];
+  let adminReqDocs: HwidResetRequestRecord[] = [];
+
+  try {
+    const cdQuery = query(
+      collection(db, 'hwidResetCooldowns'),
+      where('ownerId', '==', user.uid),
+      limit(50),
+    );
+    const cdSnap = await getDocs(cdQuery);
+    cooldownDocs = cdSnap.docs.map((d) => ({
+      ...(d.data() as FirestoreCooldownDoc),
+      id: (d.data() as FirestoreCooldownDoc).id || d.id,
+    }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'hwidResetCooldowns');
+  }
+
+  try {
+    const reqQuery = query(
+      collection(db, 'hwidResetRequests'),
+      where('ownerId', '==', user.uid),
+      limit(50),
+    );
+    const reqSnap = await getDocs(reqQuery);
+    myReqDocs = reqSnap.docs
+      .map((d) => mapResetRequestDoc(d.id, d.data() as FirestoreResetRequestDoc))
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'hwidResetRequests');
+  }
+
+  if (isAdmin) {
+    try {
+      const allQuery = query(collection(db, 'hwidResetRequests'), limit(100));
+      const allSnap = await getDocs(allQuery);
+      adminReqDocs = allSnap.docs
+        .map((d) => mapResetRequestDoc(d.id, d.data() as FirestoreResetRequestDoc))
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, 'hwidResetRequests');
+    }
+  }
+
+  const statesByLicense: Record<string, HwidResetLicenseState> = {};
+
+  for (const cd of cooldownDocs) {
+    const nextIso = toIsoString(cd.nextResetAt);
+    const nextMs = Date.parse(nextIso);
+    const remainingMs = Number.isFinite(nextMs) ? Math.max(0, nextMs - now) : 0;
+    statesByLicense[cd.id] = {
+      lastResetAt: toIsoString(cd.lastResetAt),
+      nextResetAvailableAt: remainingMs > 0 ? nextIso : null,
+      cooldownActive: remainingMs > 0,
+      remainingMs,
+      resetCount: cd.resetCount || 0,
+      latestRequest: null,
+    };
+  }
+
+  for (const req of myReqDocs) {
+    const existing = statesByLicense[req.licenseId] || {
+      lastResetAt: null,
+      nextResetAvailableAt: null,
+      cooldownActive: false,
+      remainingMs: 0,
+      resetCount: 0,
+      latestRequest: null,
+    };
+    if (!existing.latestRequest) {
+      existing.latestRequest = req;
+    }
+    statesByLicense[req.licenseId] = existing;
+  }
+
+  return {
+    cooldownMs: HWID_COOLDOWN_MS,
+    serverTime: new Date(now).toISOString(),
+    isAdmin,
+    statesByLicense,
+    myRequests: myReqDocs,
+    adminRequests: adminReqDocs,
+  };
+}
+
+export async function executeFirestoreHwidReset(params: {
+  uid: string;
+  license: LicenseRecord;
+  approvedRequestId?: string | null;
+}): Promise<{ usedApproval: boolean; nextResetAvailableAt: string; resetCount: number }> {
+  const cdRef = doc(db, 'hwidResetCooldowns', params.license.id);
+  const licRef = doc(db, 'licenses', params.license.id);
+
+  let existingCd: FirestoreCooldownDoc | null = null;
+  try {
+    const snap = await getDoc(cdRef);
+    if (snap.exists()) {
+      existingCd = snap.data() as FirestoreCooldownDoc;
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, `hwidResetCooldowns/${params.license.id}`);
+  }
+
+  const nextResetDate = new Date(Date.now() + HWID_COOLDOWN_MS);
+  const nextResetTs = Timestamp.fromDate(nextResetDate);
+  const nextCount = (existingCd?.resetCount || 0) + 1;
+  const usedApproval = Boolean(params.approvedRequestId);
+
+  const batch = writeBatch(db);
+  if (params.approvedRequestId) {
+    const reqRef = doc(db, 'hwidResetRequests', params.approvedRequestId);
+    batch.update(reqRef, {
+      status: 'applied',
+      appliedAt: new Date().toISOString(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  const cdPayload: Record<string, unknown> = {
+    lastResetAt: serverTimestamp(),
+    nextResetAt: nextResetTs,
+    resetCount: nextCount,
+    updatedAt: serverTimestamp(),
+  };
+  if (params.approvedRequestId) {
+    cdPayload.approvalRequestId = params.approvedRequestId;
+  }
+
+  if (existingCd) {
+    batch.update(cdRef, cdPayload);
+  } else {
+    batch.set(cdRef, {
+      id: params.license.id,
+      ownerId: params.uid,
+      productName: params.license.productName.slice(0, 120),
+      ...cdPayload,
+    });
+  }
+
+  batch.update(licRef, {
+    activations: [],
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+    return {
+      usedApproval,
+      nextResetAvailableAt: nextResetDate.toISOString(),
+      resetCount: nextCount,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `hwidResetCooldowns/${params.license.id}`);
+  }
+}
+
+export async function submitFirestoreHwidResetRequest(params: {
+  uid: string;
+  email: string;
+  licenseId: string;
+  productName: string;
+  reason: string;
+}): Promise<HwidResetRequestRecord> {
+  const id = `rst_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const cleanReason = params.reason.trim().slice(0, 300);
+  const payload = {
+    id,
+    licenseId: params.licenseId,
+    ownerId: params.uid,
+    email: params.email.trim().slice(0, 254),
+    productName: params.productName.trim().slice(0, 120),
+    reason: cleanReason,
+    status: 'pending' as const,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    await setDoc(doc(db, 'hwidResetRequests', id), payload);
+    return {
+      id,
+      licenseId: payload.licenseId,
+      productId: payload.licenseId,
+      uid: payload.ownerId,
+      email: payload.email,
+      productName: payload.productName,
+      reason: payload.reason,
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `hwidResetRequests/${id}`);
+  }
+}
+
+export async function decideFirestoreHwidResetRequest(params: {
+  requestId: string;
+  reviewerEmail: string;
+  decision: 'approved' | 'denied';
+  reviewNote?: string;
+}): Promise<void> {
+  const ref = doc(db, 'hwidResetRequests', params.requestId);
+  const note = (params.reviewNote || '').trim().slice(0, 240);
+  const payload: Record<string, unknown> = {
+    status: params.decision,
+    reviewedBy: params.reviewerEmail.trim().slice(0, 254),
+    reviewedAt: new Date().toISOString(),
+    updatedAt: serverTimestamp(),
+  };
+  if (note) {
+    payload.reviewNote = note;
+  }
+  try {
+    await updateDoc(ref, payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `hwidResetRequests/${params.requestId}`);
+  }
+}
+

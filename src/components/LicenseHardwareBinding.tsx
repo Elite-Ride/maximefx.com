@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from 'react';
+import type { User } from 'firebase/auth';
 import {
   Check,
   ChevronDown,
@@ -24,7 +25,11 @@ import {
   submitHwidResetRequest,
   type HwidResetLicenseState,
 } from '../lib/api';
-import { updateLicenseActivations } from '../lib/firestoreStore';
+import {
+  executeFirestoreHwidReset,
+  submitFirestoreHwidResetRequest,
+  updateLicenseActivations,
+} from '../lib/firestoreStore';
 import {
   OS_MACHINE_ID_COMMANDS,
   computeBrowserMachineId,
@@ -43,6 +48,7 @@ interface BindingVerificationState {
 }
 
 interface LicenseHardwareBindingProps {
+  user: User;
   license: LicenseRecord;
   busyId: string | null;
   resetState?: HwidResetLicenseState;
@@ -63,6 +69,7 @@ function formatCountdown(ms: number): string {
 }
 
 export function LicenseHardwareBinding({
+  user,
   license,
   busyId,
   resetState,
@@ -106,14 +113,20 @@ export function LicenseHardwareBinding({
   const handleSelfServiceReset = async () => {
     onSetBusy(`rst-${license.id}`);
     try {
-      const res = await executeHwidReset({
+      const approvedRequestId = hasApprovedBypass && latestRequest ? latestRequest.id : null;
+      const res = await executeFirestoreHwidReset({
+        uid: user.uid,
+        license,
+        approvedRequestId,
+      });
+      // Record telemetry event on Express audit log (non-blocking)
+      void executeHwidReset({
         licenseId: license.id,
         productId: license.productId,
         licenseKey: license.licenseKey,
         keySignature: license.keySignature,
         planType: license.planType,
-      });
-      await updateLicenseActivations(license, []);
+      }).catch(() => undefined);
       setShowResetForm(false);
       setResetReason('');
       setNowMs(Date.now());
@@ -139,7 +152,15 @@ export function LicenseHardwareBinding({
     }
     onSetBusy(`req-${license.id}`);
     try {
-      await submitHwidResetRequest({
+      await submitFirestoreHwidResetRequest({
+        uid: user.uid,
+        email: user.email || 'member@maximefx.com',
+        licenseId: license.id,
+        productName: license.productName,
+        reason: trimmed,
+      });
+      // Record telemetry event on Express audit log (non-blocking)
+      void submitHwidResetRequest({
         licenseId: license.id,
         productId: license.productId,
         productName: license.productName,
@@ -147,7 +168,7 @@ export function LicenseHardwareBinding({
         keySignature: license.keySignature,
         planType: license.planType,
         reason: trimmed,
-      });
+      }).catch(() => undefined);
       setShowResetForm(false);
       setResetReason('');
       if (onRefreshResets) await onRefreshResets();

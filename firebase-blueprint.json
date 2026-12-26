@@ -267,6 +267,180 @@
         }
       },
       "required": ["id", "ownerId", "symbol", "displaySymbol", "category", "condition", "targetPrice", "active", "triggered", "createdAt", "updatedAt"]
+    },
+    "hwidResetCooldown": {
+      "title": "HWID Reset Cooldown",
+      "description": "Server-timestamped 24-hour self-service hardware ID reset cooldown state per license.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "productName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "lastResetAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "nextResetAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "resetCount": {
+          "type": "number"
+        },
+        "approvalRequestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "productName", "lastResetAt", "nextResetAt", "resetCount", "updatedAt"]
+    },
+    "hwidResetRequest": {
+      "title": "HWID Reset Request",
+      "description": "Member request to bypass the 24-hour HWID reset cooldown, reviewed by an admin.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "licenseId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "productName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 300
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "denied", "applied"]
+        },
+        "reviewedBy": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "reviewNote": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "reviewedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "appliedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "licenseId", "ownerId", "email", "productName", "reason", "status", "createdAt", "updatedAt"]
+    },
+    "downloadLog": {
+      "title": "Download Log",
+      "description": "Cross-device member download history event for desktop installers and MT4 indicators.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "productId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9\\-]+$"
+        },
+        "productName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "itemType": {
+          "type": "string",
+          "enum": ["software", "indicator"]
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "planType": {
+          "type": "string",
+          "enum": ["starter_trial", "monthly", "lifetime"]
+        },
+        "licenseKeyMasked": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "downloadedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "productId", "productName", "itemType", "target", "planType", "licenseKeyMasked", "downloadedAt", "createdAt"]
     }
   },
   "firestore": {
@@ -289,6 +463,18 @@
     "/priceAlerts/{alertId}": {
       "schema": { "$ref": "#/entities/priceAlert" },
       "description": "Member-defined high/low market price alerts scoped strictly to ownerId."
+    },
+    "/hwidResetCooldowns/{licenseId}": {
+      "schema": { "$ref": "#/entities/hwidResetCooldown" },
+      "description": "Persistent 24-hour hardware ID reset cooldown state per license."
+    },
+    "/hwidResetRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/hwidResetRequest" },
+      "description": "Member early HWID reset approval requests managed by admins."
+    },
+    "/downloadLogs/{logId}": {
+      "schema": { "$ref": "#/entities/downloadLog" },
+      "description": "Persistent member download history logs scoped to ownerId."
     }
   }
 }
