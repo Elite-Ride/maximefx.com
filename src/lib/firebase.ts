@@ -22,6 +22,7 @@ const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 let activeSignInPromise: Promise<User> | null = null;
+let activeSignInStartedAt = 0;
 
 export function isRunningInIframe(): boolean {
   if (typeof window === 'undefined') return false;
@@ -32,14 +33,25 @@ export function isRunningInIframe(): boolean {
   }
 }
 
-export async function signInWithGoogle() {
+export async function signInWithGoogle(options?: { forceFresh?: boolean }): Promise<User> {
+  // Automatically clear any hung popup attempt older than 30 seconds or when explicitly retrying
+  const isStale = activeSignInPromise && Date.now() - activeSignInStartedAt > 30_000;
+  if (options?.forceFresh || isStale) {
+    activeSignInPromise = null;
+    activeSignInStartedAt = 0;
+  }
   if (activeSignInPromise) {
     return activeSignInPromise;
   }
+  const startedAt = Date.now();
+  activeSignInStartedAt = startedAt;
   const run = signInWithPopup(auth, googleProvider)
     .then((result) => result.user)
     .finally(() => {
-      activeSignInPromise = null;
+      if (activeSignInStartedAt === startedAt) {
+        activeSignInPromise = null;
+        activeSignInStartedAt = 0;
+      }
     });
   activeSignInPromise = run;
   return run;
@@ -47,6 +59,11 @@ export async function signInWithGoogle() {
 
 export function resetSignInAttempt(): void {
   activeSignInPromise = null;
+  activeSignInStartedAt = 0;
+}
+
+export function getCurrentHostname(): string {
+  return typeof window !== 'undefined' ? window.location.hostname : '';
 }
 
 export function getAuthErrorCode(error: unknown): string {

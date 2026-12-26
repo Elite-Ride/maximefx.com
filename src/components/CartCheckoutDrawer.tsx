@@ -11,12 +11,14 @@ import {
   createCheckoutSession,
   fetchCheckoutConfig,
 } from '../lib/api';
+import { auth, isRunningInIframe } from '../lib/firebase';
 import { persistCompletedPurchase } from '../lib/firestoreStore';
 import { copyTextSafe } from '../lib/safeUtils';
 import type { CartItem, IssuedLicensePayload } from '../types';
 
 interface CartCheckoutDrawerProps {
   open: boolean;
+  authModalOpen?: boolean;
   onClose: () => void;
   items: CartItem[];
   onRemoveItem: (index: number) => void;
@@ -34,6 +36,7 @@ const PLATFORM_LABELS: Record<PlatformKey, string> = {
 
 export function CartCheckoutDrawer({
   open,
+  authModalOpen = false,
   onClose,
   items,
   onRemoveItem,
@@ -46,6 +49,7 @@ export function CartCheckoutDrawer({
   const [gatewayMode, setGatewayMode] = useState<'whop' | 'stripe' | 'sandbox'>('sandbox');
   const [whopEnvironment, setWhopEnvironment] = useState<'sandbox' | 'production'>('sandbox');
   const [checkoutToken, setCheckoutToken] = useState<string>('');
+  const [hostedCheckoutUrl, setHostedCheckoutUrl] = useState<string | null>(null);
   const [billingName, setBillingName] = useState('');
   const [cardNumber, setCardNumber] = useState('');
   const [expiry, setExpiry] = useState('');
@@ -97,7 +101,7 @@ export function CartCheckoutDrawer({
   }, [open, user]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || authModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         handleClose();
@@ -124,6 +128,7 @@ export function CartCheckoutDrawer({
   const handleClose = () => {
     setStep('cart');
     setErrorMsg(null);
+    setHostedCheckoutUrl(null);
     setCardNumber('');
     setCvc('');
     setThreeDsPassword('');
@@ -133,7 +138,8 @@ export function CartCheckoutDrawer({
 
   const handleProceed = async () => {
     setErrorMsg(null);
-    let activeUser = user;
+    setHostedCheckoutUrl(null);
+    let activeUser = user || auth.currentUser;
     if (!activeUser) {
       activeUser = await onSignIn();
       if (!activeUser) return;
@@ -142,6 +148,10 @@ export function CartCheckoutDrawer({
     try {
       const session = await createCheckoutSession({ items });
       if (session.mode !== 'sandbox') {
+        if (isRunningInIframe()) {
+          setHostedCheckoutUrl(session.url);
+          return;
+        }
         window.location.href = session.url;
         return;
       }
@@ -178,7 +188,11 @@ export function CartCheckoutDrawer({
   };
 
   const executeSandboxConfirmation = async (last4: string, markFutureDecline: boolean) => {
-    if (!user) return;
+    const activeUser = user || auth.currentUser;
+    if (!activeUser) {
+      setErrorMsg('Please sign in before confirming payment.');
+      return;
+    }
     setSubmitting(true);
     try {
       const confirmed = await confirmSandboxCheckout({
@@ -187,7 +201,7 @@ export function CartCheckoutDrawer({
         last4,
       });
       await persistCompletedPurchase({
-        uid: user.uid,
+        uid: activeUser.uid,
         order: confirmed.order,
         licenses: confirmed.licenses,
       });
@@ -334,6 +348,23 @@ export function CartCheckoutDrawer({
           {errorMsg && (
             <div className="mb-4 px-3.5 py-2.5 text-xs text-[#E05260] border border-[#E05260]/30 bg-[#E05260]/10 rounded-md leading-relaxed">
               {errorMsg}
+            </div>
+          )}
+
+          {hostedCheckoutUrl && (
+            <div className="mb-4 p-4 rounded-md border border-[#14B87A]/35 bg-[#14B87A]/10 space-y-2.5 text-xs text-[#D6DCE6]">
+              <p className="font-semibold text-[#14B87A]">Hosted checkout session ready</p>
+              <p className="leading-relaxed text-[#B5BECC]">
+                Because this preview runs in an embedded frame, open the encrypted payment page in a new browser tab to complete your order safely.
+              </p>
+              <a
+                href={hostedCheckoutUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center w-full py-2 px-3 text-xs font-semibold text-[#06140E] bg-[#14B87A] hover:bg-[#10A36C] rounded transition-colors"
+              >
+                Continue to Hosted Checkout
+              </a>
             </div>
           )}
 

@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { User } from 'firebase/auth';
 import {
   AlertCircle,
@@ -10,11 +11,13 @@ import {
   Loader2,
   RefreshCw,
   ShieldCheck,
+  ShoppingCart,
   X,
 } from 'lucide-react';
 import {
   getAuthErrorCode,
   getAuthErrorMessage,
+  getCurrentHostname,
   isRunningInIframe,
   resetSignInAttempt,
   signInWithGoogle,
@@ -22,10 +25,12 @@ import {
 import { copyTextSafe } from '../lib/safeUtils';
 
 export type AuthModalMode = 'login' | 'register';
+export type AuthModalReason = 'account' | 'checkout';
 
 interface AuthModalProps {
   open: boolean;
   mode: AuthModalMode;
+  reason?: AuthModalReason;
   onChangeMode: (mode: AuthModalMode) => void;
   onClose: () => void;
   onAuthenticated: (user: User) => void;
@@ -57,64 +62,104 @@ function GoogleMark() {
 export function AuthModal({
   open,
   mode,
+  reason = 'account',
   onChangeMode,
   onClose,
   onAuthenticated,
 }: AuthModalProps) {
   const [busy, setBusy] = useState(false);
+  const [popupSlow, setPopupSlow] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedHost, setCopiedHost] = useState(false);
   const [inIframe, setInIframe] = useState(false);
+  const slowTimerRef = useRef<number | null>(null);
+  const primaryBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const clearSlowTimer = () => {
+    if (slowTimerRef.current) {
+      window.clearTimeout(slowTimerRef.current);
+      slowTimerRef.current = null;
+    }
+  };
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      clearSlowTimer();
+      return;
+    }
     setErrorMsg(null);
     setErrorCode(null);
     setBusy(false);
+    setPopupSlow(false);
     setCopiedLink(false);
+    setCopiedHost(false);
     setInIframe(isRunningInIframe());
+    const focusTimer = window.setTimeout(() => {
+      primaryBtnRef.current?.focus();
+    }, 50);
+    return () => {
+      window.clearTimeout(focusTimer);
+      clearSlowTimer();
+    };
   }, [open]);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.stopPropagation();
         resetSignInAttempt();
         onClose();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [open, onClose]);
 
-  if (!open) return null;
+  if (!open || typeof document === 'undefined') return null;
 
   const isRegister = mode === 'register';
+  const isCheckout = reason === 'checkout';
   const authPath = isRegister ? '/register' : '/login';
   const fullTabUrl =
-    typeof window !== 'undefined' ? `${window.location.origin}${authPath}` : authPath;
+    typeof window !== 'undefined'
+      ? `${window.location.origin}${authPath}${isCheckout ? '?next=checkout' : ''}`
+      : authPath;
+  const currentHost = getCurrentHostname();
 
-  const handleGoogleAuth = async () => {
-    if (busy) return;
+  const handleGoogleAuth = async (forceFresh = false) => {
+    if (busy && !forceFresh) return;
+    clearSlowTimer();
     setBusy(true);
+    setPopupSlow(false);
     setErrorMsg(null);
     setErrorCode(null);
+    slowTimerRef.current = window.setTimeout(() => {
+      setPopupSlow(true);
+    }, 6500);
     try {
-      const signedInUser = await signInWithGoogle();
+      const signedInUser = await signInWithGoogle({ forceFresh });
+      clearSlowTimer();
       onAuthenticated(signedInUser);
     } catch (err) {
+      clearSlowTimer();
       const code = getAuthErrorCode(err);
       setErrorCode(code || null);
       setErrorMsg(getAuthErrorMessage(err));
     } finally {
+      clearSlowTimer();
       setBusy(false);
+      setPopupSlow(false);
     }
   };
 
   const handleResetAttempt = () => {
+    clearSlowTimer();
     resetSignInAttempt();
     setBusy(false);
+    setPopupSlow(false);
     setErrorMsg(null);
     setErrorCode(null);
   };
@@ -127,16 +172,28 @@ export function AuthModal({
     }
   };
 
+  const handleCopyHost = async () => {
+    if (!currentHost) return;
+    const ok = await copyTextSafe(currentHost);
+    if (ok) {
+      setCopiedHost(true);
+      window.setTimeout(() => setCopiedHost(false), 1800);
+    }
+  };
+
+  const isUnauthorizedDomain = errorCode === 'auth/unauthorized-domain';
   const showFullTabHelp =
     inIframe ||
+    popupSlow ||
     errorCode === 'auth/popup-blocked' ||
     errorCode === 'auth/web-storage-unsupported' ||
     errorCode === 'auth/internal-error' ||
-    errorCode === 'auth/popup-closed-by-user';
+    errorCode === 'auth/popup-closed-by-user' ||
+    errorCode === 'auth/cancelled-popup-request';
 
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-[#05070B]/82 backdrop-blur-sm overflow-y-auto"
+      className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-[#05070B]/85 backdrop-blur-sm overflow-y-auto"
       role="dialog"
       aria-modal="true"
       aria-labelledby="auth-modal-title"
@@ -147,7 +204,7 @@ export function AuthModal({
         }
       }}
     >
-      <div className="relative w-full max-w-md max-h-[calc(100vh-2rem)] overflow-y-auto bg-[#111620] border border-white/[0.12] rounded-lg shadow-2xl">
+      <div className="relative w-full max-w-md max-h-[calc(100vh-2rem)] overflow-y-auto bg-[#111620] border border-white/[0.14] rounded-lg shadow-2xl">
         {/* Top bar */}
         <div className="px-6 pt-5 pb-4 border-b border-white/[0.08] flex items-center justify-between gap-4">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -161,7 +218,7 @@ export function AuthModal({
                 MaximeFX Member Access
               </p>
               <p className="text-[11px] text-[#8E98A8] leading-tight mt-0.5">
-                Secure account login &amp; registration
+                {isCheckout ? 'Sign in to complete checkout' : 'Secure account login & registration'}
               </p>
             </div>
           </div>
@@ -226,16 +283,29 @@ export function AuthModal({
         <div className="p-6 space-y-5">
           <div>
             <h1 id="auth-modal-title" className="text-xl font-semibold text-[#F3F5F8] tracking-tight">
-              {isRegister ? 'Create your MaximeFX account' : 'Sign in to MaximeFX'}
+              {isCheckout
+                ? 'Sign in to continue payment'
+                : isRegister
+                  ? 'Create your MaximeFX account'
+                  : 'Sign in to MaximeFX'}
             </h1>
             <p className="text-xs text-[#8E98A8] mt-1.5 leading-relaxed">
-              {isRegister
-                ? 'Register in one click with your Google account to receive your free Starter Utility license key and access the member workspace.'
-                : 'Continue with your Google account to access your software downloads, license keys, watchlists, and billing receipts.'}
+              {isCheckout
+                ? 'Your cart items stay saved. Sign in with Google to verify ownership and issue your signed license keys immediately after checkout.'
+                : isRegister
+                  ? 'Register in one click with your Google account to receive your free Starter Utility license key and access the member workspace.'
+                  : 'Continue with your Google account to access your software downloads, license keys, watchlists, and billing receipts.'}
             </p>
           </div>
 
-          {isRegister && (
+          {isCheckout && (
+            <div className="p-3 bg-[#14B87A]/10 border border-[#14B87A]/25 rounded-md text-xs text-[#D6DCE6] flex items-center gap-2.5">
+              <ShoppingCart className="w-4 h-4 text-[#14B87A] shrink-0" />
+              <span>Checkout resumes automatically once your Google sign-in completes.</span>
+            </div>
+          )}
+
+          {isRegister && !isCheckout && (
             <ul className="space-y-2.5 p-3.5 bg-[#0B0E14] border border-white/[0.08] rounded-md text-xs text-[#D6DCE6]">
               <li className="flex items-start gap-2.5">
                 <KeyRound className="w-3.5 h-3.5 text-[#14B87A] shrink-0 mt-0.5" />
@@ -255,7 +325,7 @@ export function AuthModal({
           {errorMsg && (
             <div
               role="alert"
-              className="p-3.5 bg-[#E05260]/10 border border-[#E05260]/35 rounded-md text-xs text-[#F4B6BD] space-y-1.5"
+              className="p-3.5 bg-[#E05260]/10 border border-[#E05260]/35 rounded-md text-xs text-[#F4B6BD] space-y-2"
             >
               <div className="flex items-start gap-2">
                 <AlertCircle className="w-4 h-4 text-[#E05260] shrink-0 mt-0.5" />
@@ -266,20 +336,40 @@ export function AuthModal({
                   )}
                 </div>
               </div>
+              {isUnauthorizedDomain && currentHost && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyHost()}
+                  className="px-2.5 py-1 text-[11px] font-medium text-[#F3F5F8] bg-[#161C28] border border-white/[0.12] rounded hover:bg-[#1F2738] inline-flex items-center gap-1.5"
+                >
+                  {copiedHost ? (
+                    <>
+                      <Check className="w-3 h-3 text-[#14B87A]" />
+                      Copied {currentHost}
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      Copy domain: {currentHost}
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           )}
 
           <div className="space-y-2.5">
             <button
+              ref={primaryBtnRef}
               type="button"
-              onClick={() => void handleGoogleAuth()}
+              onClick={() => void handleGoogleAuth(false)}
               disabled={busy}
               className="w-full py-3 px-4 bg-[#F3F5F8] hover:bg-white text-[#0B0E14] text-sm font-semibold rounded-md transition-colors inline-flex items-center justify-center gap-2.5 disabled:opacity-70 disabled:cursor-wait"
             >
               {busy ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin text-[#0B0E14]" />
-                  <span>Opening Google Sign-In...</span>
+                  <span>Waiting for Google Sign-In popup...</span>
                 </>
               ) : (
                 <>
@@ -291,15 +381,28 @@ export function AuthModal({
 
             {busy && (
               <div className="flex items-center justify-between gap-2 text-[11px] text-[#8E98A8] pt-1">
-                <span>Don&apos;t see the Google window? Check if a popup was blocked.</span>
-                <button
-                  type="button"
-                  onClick={handleResetAttempt}
-                  className="text-[#14B87A] hover:underline inline-flex items-center gap-1 whitespace-nowrap shrink-0"
-                >
-                  <RefreshCw className="w-3 h-3" />
-                  Reset
-                </button>
+                <span>
+                  {popupSlow
+                    ? 'No popup appeared? It may be blocked or hidden behind this window.'
+                    : "Don't see the Google window? Check if a popup was blocked."}
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleGoogleAuth(true)}
+                    className="text-[#14B87A] hover:underline inline-flex items-center gap-1 whitespace-nowrap"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Retry
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetAttempt}
+                    className="text-[#A5AEBD] hover:text-[#F3F5F8] whitespace-nowrap"
+                  >
+                    Cancel
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -308,8 +411,10 @@ export function AuthModal({
             <div className="p-3.5 bg-[#0B0E14] border border-white/[0.08] rounded-md space-y-2.5 text-xs">
               <p className="text-[#A5AEBD] leading-relaxed">
                 {inIframe
-                  ? 'Viewing inside an embedded frame? Some browsers block Google sign-in popups inside iframes. Open this page in a full tab for reliable sign-in.'
-                  : 'Having trouble with the popup window? Open the login page directly in a new browser tab or copy the link.'}
+                  ? 'Viewing inside an embedded preview frame? Browsers often block Google sign-in popups inside iframes. Open the login page in a new tab to sign in reliably.'
+                  : popupSlow
+                    ? 'Your browser may have suppressed the Google sign-in popup. Open the login page in a new tab or allow popups for this site and click Retry.'
+                    : 'Having trouble with the popup window? Open the login page directly in a new browser tab or copy the link.'}
               </p>
               <div className="flex flex-wrap items-center gap-2">
                 <a
@@ -349,6 +454,7 @@ export function AuthModal({
           </p>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

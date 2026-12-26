@@ -43,7 +43,7 @@ import { SoftwareVisual } from './components/SoftwareVisual';
 import { MarketOverviewSection } from './components/MarketOverviewSection';
 import { IndicatorsLibrarySection } from './components/IndicatorsLibrarySection';
 import { CartCheckoutDrawer } from './components/CartCheckoutDrawer';
-import { AuthModal, type AuthModalMode } from './components/AuthModal';
+import { AuthModal, type AuthModalMode, type AuthModalReason } from './components/AuthModal';
 import { useI18n } from './lib/i18n';
 
 const ProductDetailModal = lazy(() =>
@@ -96,6 +96,7 @@ export default function App() {
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<AuthModalMode>('login');
+  const [authModalReason, setAuthModalReason] = useState<AuthModalReason>('account');
   const authResolverRef = useRef<((user: User | null) => void) | null>(null);
   const authRedirectToDashboardRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
@@ -163,10 +164,16 @@ export default function App() {
     const syncAuthRoute = () => {
       const routeMode = getRouteAuthMode();
       if (!routeMode) return;
+      const params = new URLSearchParams(window.location.search);
+      const nextCheckout = params.get('next') === 'checkout';
       if (authReady && user) {
         setAuthModalOpen(false);
         authRedirectToDashboardRef.current = false;
-        setView('dashboard');
+        if (nextCheckout) {
+          setCartOpen(true);
+        } else {
+          setView('dashboard');
+        }
         clearAuthRoute();
         if (authResolverRef.current) {
           const resolve = authResolverRef.current;
@@ -176,7 +183,8 @@ export default function App() {
         return;
       }
       setAuthModalMode(routeMode);
-      authRedirectToDashboardRef.current = true;
+      setAuthModalReason(nextCheckout ? 'checkout' : 'account');
+      authRedirectToDashboardRef.current = !nextCheckout;
       setAuthModalOpen(true);
     };
     syncAuthRoute();
@@ -287,12 +295,17 @@ export default function App() {
   }, [authReady, user, refreshMemberData, showToast]);
 
   const openAuthModal = useCallback(
-    (mode: AuthModalMode = 'login', redirectToDashboard = false): Promise<User | null> => {
+    (
+      mode: AuthModalMode = 'login',
+      redirectToDashboard = false,
+      reason: AuthModalReason = 'account',
+    ): Promise<User | null> => {
       if (authResolverRef.current) {
         authResolverRef.current(null);
         authResolverRef.current = null;
       }
       setAuthModalMode(mode);
+      setAuthModalReason(reason);
       authRedirectToDashboardRef.current = redirectToDashboard;
       setAuthModalOpen(true);
       if (typeof window !== 'undefined') {
@@ -310,7 +323,7 @@ export default function App() {
 
   const handleSignIn = useCallback(
     (mode: AuthModalMode = 'login'): Promise<User | null> => {
-      return openAuthModal(mode, false);
+      return openAuthModal(mode, false, 'account');
     },
     [openAuthModal],
   );
@@ -329,11 +342,18 @@ export default function App() {
   const handleAuthSuccess = useCallback(
     (signedIn: User) => {
       const shouldOpenDashboard = authRedirectToDashboardRef.current;
+      const shouldResumeCheckout = authModalReason === 'checkout';
       setAuthModalOpen(false);
       authRedirectToDashboardRef.current = false;
       clearAuthRoute();
-      showToast('Signed in. Your member license key is ready in the dashboard.');
-      if (shouldOpenDashboard) {
+      showToast(
+        shouldResumeCheckout
+          ? 'Signed in. Resuming your checkout...'
+          : 'Signed in. Your member license key is ready in the dashboard.',
+      );
+      if (shouldResumeCheckout) {
+        setCartOpen(true);
+      } else if (shouldOpenDashboard) {
         setView('dashboard');
       }
       if (authResolverRef.current) {
@@ -342,8 +362,15 @@ export default function App() {
         resolve(signedIn);
       }
     },
-    [clearAuthRoute, showToast],
+    [authModalReason, clearAuthRoute, showToast],
   );
+
+  // Auto-close and resolve if auth completes outside the modal promise (e.g. another tab)
+  useEffect(() => {
+    if (authReady && user && authModalOpen) {
+      handleAuthSuccess(user);
+    }
+  }, [authReady, user, authModalOpen, handleAuthSuccess]);
 
   const handleSignOut = async () => {
     await signOutUser();
@@ -1007,12 +1034,13 @@ export default function App() {
 
       <CartCheckoutDrawer
         open={cartOpen}
+        authModalOpen={authModalOpen}
         onClose={() => setCartOpen(false)}
         items={cart}
         onRemoveItem={(idx) => setCart((prev) => prev.filter((_, i) => i !== idx))}
         onClearCart={() => setCart([])}
         user={user}
-        onSignIn={handleSignIn}
+        onSignIn={() => openAuthModal('login', false, 'checkout')}
         onPurchaseComplete={async () => {
           if (user) {
             await refreshMemberData(user);
@@ -1025,13 +1053,14 @@ export default function App() {
       <AuthModal
         open={authModalOpen}
         mode={authModalMode}
+        reason={authModalReason}
         onChangeMode={(nextMode) => {
           setAuthModalMode(nextMode);
           if (typeof window !== 'undefined' && getRouteAuthMode()) {
             window.history.replaceState(
               {},
               document.title,
-              nextMode === 'register' ? '/register' : '/login',
+              `${nextMode === 'register' ? '/register' : '/login'}${authModalReason === 'checkout' ? '?next=checkout' : ''}`,
             );
           }
         }}

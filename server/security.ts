@@ -192,7 +192,8 @@ export function applySecurityHeaders(req: Request, res: Response, next: NextFunc
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
-  res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   res.setHeader('X-DNS-Prefetch-Control', 'off');
 
   const proto = String(req.headers['x-forwarded-proto'] || req.protocol || '').toLowerCase();
