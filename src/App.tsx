@@ -14,11 +14,16 @@ import {
   signOutUser,
   testFirestoreConnection,
 } from './lib/firebase';
-import { verifyStripeCheckout, verifyWhopCheckout } from './lib/api';
+import {
+  verifyStripeCheckout,
+  verifyWhopCheckout,
+  type HwidResetRequestRecord,
+} from './lib/api';
 import {
   createMemberPriceAlert,
   deleteMemberPriceAlert,
   ensureMemberProfileAndStarterLicense,
+  loadFirestoreHwidResets,
   loadMemberLicenses,
   loadMemberOrders,
   loadMemberPriceAlerts,
@@ -76,6 +81,8 @@ export default function App() {
   const [licenses, setLicenses] = useState<LicenseRecord[]>([]);
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [alerts, setAlerts] = useState<PriceAlertRecord[]>([]);
+  const [resetRequests, setResetRequests] = useState<HwidResetRequestRecord[]>([]);
+  const [isAdminUser, setIsAdminUser] = useState(false);
   const [loadingMember, setLoadingMember] = useState(false);
 
   const [categoryFilter, setCategoryFilter] = useState<'all' | AssetCategory>('all');
@@ -216,6 +223,13 @@ export default function App() {
       } catch {
         // Non-fatal if webhook sync endpoint is briefly unreachable
       }
+      try {
+        const resets = await loadFirestoreHwidResets(activeUser);
+        setIsAdminUser(resets.isAdmin);
+        setResetRequests(resets.isAdmin ? resets.adminRequests : resets.myRequests);
+      } catch {
+        // Non-fatal if reset workflow collection is empty or unreachable
+      }
       setProfile(nextProfile);
       setLicenses(nextLicenses);
       setOrders(nextOrders);
@@ -237,6 +251,8 @@ export default function App() {
       setLicenses([]);
       setOrders([]);
       setAlerts([]);
+      setResetRequests([]);
+      setIsAdminUser(false);
     }
   }, [authReady, user, refreshMemberData]);
 
@@ -494,6 +510,20 @@ export default function App() {
         user={user}
         onSignIn={() => {
           void openAuthModal('login', true);
+        }}
+        alerts={alerts}
+        orders={orders}
+        licenses={licenses}
+        resetRequests={resetRequests}
+        isAdmin={isAdminUser}
+        onNavigateDashboardTab={async (nextTab) => {
+          setDashboardTab(nextTab);
+          if (user) {
+            setView('dashboard');
+          } else {
+            const signedIn = await openAuthModal('login', true);
+            if (signedIn) setView('dashboard');
+          }
         }}
         onOpenWebhooks={async () => {
           setDashboardTab('webhooks');

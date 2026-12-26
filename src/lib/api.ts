@@ -7,6 +7,8 @@ import type {
   MarketChartResponse,
   MarketQuote,
   MemberAuditEvent,
+  WebhookLifecycleEvent,
+  WebhookTestDeliveryResult,
 } from '../types';
 import type { PlatformKey } from '../shared/catalog';
 
@@ -228,6 +230,68 @@ export async function simulateWhopWebhookEvent(params: {
     eventType: string;
     outcome: string;
     event: WebhookInspectorEvent;
+  };
+}
+
+export async function fetchWebhookSigningSecret(params: {
+  endpointId: string;
+  secretVersion: number;
+}): Promise<{
+  endpointId: string;
+  secretVersion: number;
+  signingSecret: string;
+  prefix: string;
+}> {
+  const res = await fetchAuthed('/api/webhooks/endpoints/secret', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<{
+    endpointId?: string;
+    secretVersion?: number;
+    signingSecret?: string;
+    prefix?: string;
+    error?: string;
+  }>(res, 'Unable to retrieve signing secret.');
+  if (!res.ok || !data.signingSecret) {
+    throw new Error(data.error || 'Unable to retrieve signing secret.');
+  }
+  return {
+    endpointId: data.endpointId || params.endpointId,
+    secretVersion: data.secretVersion ?? params.secretVersion,
+    signingSecret: data.signingSecret,
+    prefix: data.prefix || `${data.signingSecret.slice(0, 14)}…`,
+  };
+}
+
+export async function sendTestWebhookEvent(params: {
+  endpointId: string;
+  url: string;
+  eventType: WebhookLifecycleEvent;
+  secretVersion: number;
+}): Promise<WebhookTestDeliveryResult> {
+  const res = await fetchAuthed('/api/webhooks/endpoints/test', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<Partial<WebhookTestDeliveryResult> & { error?: string }>(
+    res,
+    'Unable to send test webhook delivery.',
+  );
+  if (!res.ok || !data.deliveryId) {
+    throw new Error(data.error || 'Unable to send test webhook delivery.');
+  }
+  return {
+    ok: Boolean(data.ok),
+    deliveryId: data.deliveryId,
+    eventType: data.eventType || params.eventType,
+    statusCode: data.statusCode ?? 0,
+    latencyMs: data.latencyMs ?? 0,
+    timestamp: data.timestamp || '',
+    signatureHeader: data.signatureHeader || '',
+    responseSnippet: data.responseSnippet || '',
+    error: data.error,
+    deliveredAt: data.deliveredAt || new Date().toISOString(),
   };
 }
 

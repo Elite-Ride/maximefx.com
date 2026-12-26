@@ -140,6 +140,48 @@ export interface DownloadHistoryRecord {
   downloadedAt: string;
 }
 
+export type WebhookLifecycleEvent =
+  | 'order.created'
+  | 'order.paid'
+  | 'order.refunded'
+  | 'order.payment_failed'
+  | 'license.issued'
+  | 'license.activated'
+  | 'license.hwid_bound'
+  | 'license.hwid_reset'
+  | 'license.rotated'
+  | 'license.revoked';
+
+export interface WebhookEndpointRecord {
+  id: string;
+  ownerId: string;
+  url: string;
+  description?: string;
+  events: WebhookLifecycleEvent[];
+  active: boolean;
+  secretVersion: number;
+  lastDeliveryAt?: string;
+  lastDeliveryStatus?: number;
+  lastDeliveryLatencyMs?: number;
+  lastDeliveryEvent?: WebhookLifecycleEvent | string;
+  lastDeliveryError?: string;
+  createdAt: unknown;
+  updatedAt: unknown;
+}
+
+export interface WebhookTestDeliveryResult {
+  ok: boolean;
+  deliveryId: string;
+  eventType: WebhookLifecycleEvent;
+  statusCode: number;
+  latencyMs: number;
+  timestamp: string;
+  signatureHeader: string;
+  responseSnippet: string;
+  error?: string;
+  deliveredAt: string;
+}
+
 export type AppView = 'store' | 'dashboard';
 export type DashboardTab =
   | 'overview'

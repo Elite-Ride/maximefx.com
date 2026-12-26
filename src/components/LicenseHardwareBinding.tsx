@@ -38,6 +38,7 @@ import {
 } from '../lib/machineId';
 import { copyTextSafe } from '../lib/safeUtils';
 import type { LicenseRecord } from '../types';
+import { HwidResetConfirmModal } from './HwidResetConfirmModal';
 
 interface BindingVerificationState {
   valid: boolean;
@@ -52,6 +53,7 @@ interface LicenseHardwareBindingProps {
   license: LicenseRecord;
   busyId: string | null;
   resetState?: HwidResetLicenseState;
+  resetModalTrigger?: number;
   onRefreshResets?: () => Promise<void>;
   onSetBusy: (id: string | null) => void;
   onRefreshData: () => Promise<void>;
@@ -73,6 +75,7 @@ export function LicenseHardwareBinding({
   license,
   busyId,
   resetState,
+  resetModalTrigger = 0,
   onRefreshResets,
   onSetBusy,
   onRefreshData,
@@ -83,12 +86,16 @@ export function LicenseHardwareBinding({
   const labelInputId = useId();
   const hwidInputId = useId();
   const verifyInputId = useId();
-  const resetReasonId = useId();
 
   const [deviceLabel, setDeviceLabel] = useState('');
-  const [showResetForm, setShowResetForm] = useState(false);
-  const [resetReason, setResetReason] = useState('');
+  const [resetModalOpen, setResetModalOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (resetModalTrigger > 0) {
+      setResetModalOpen(true);
+    }
+  }, [resetModalTrigger]);
 
   const nextAvailableMs = resetState?.nextResetAvailableAt
     ? Date.parse(resetState.nextResetAvailableAt)
@@ -127,8 +134,7 @@ export function LicenseHardwareBinding({
         keySignature: license.keySignature,
         planType: license.planType,
       }).catch(() => undefined);
-      setShowResetForm(false);
-      setResetReason('');
+      setResetModalOpen(false);
       setNowMs(Date.now());
       await Promise.all([onRefreshData(), onRefreshResets ? onRefreshResets() : Promise.resolve()]);
       onNotify(
@@ -144,8 +150,8 @@ export function LicenseHardwareBinding({
     }
   };
 
-  const handleSubmitResetRequest = async () => {
-    const trimmed = resetReason.trim();
+  const handleSubmitResetRequest = async (reasonText: string) => {
+    const trimmed = reasonText.trim();
     if (trimmed.length < 8) {
       onNotify('err', 'Enter a short reason (8+ characters) explaining why you need an early reset.');
       return;
@@ -169,8 +175,7 @@ export function LicenseHardwareBinding({
         planType: license.planType,
         reason: trimmed,
       }).catch(() => undefined);
-      setShowResetForm(false);
-      setResetReason('');
+      setResetModalOpen(false);
       if (onRefreshResets) await onRefreshResets();
       onNotify('ok', `Submitted early HWID reset request for ${license.productName} for admin approval.`);
     } catch (err) {
@@ -749,7 +754,7 @@ export function LicenseHardwareBinding({
               <button
                 type="button"
                 disabled={busyId === `rst-${license.id}`}
-                onClick={() => void handleSelfServiceReset()}
+                onClick={() => setResetModalOpen(true)}
                 className="px-3 py-1.5 text-xs font-medium text-[#06140E] bg-[#14B87A] rounded hover:bg-[#10A36C] inline-flex items-center gap-1.5 disabled:opacity-60 whitespace-nowrap"
               >
                 {busyId === `rst-${license.id}` ? (
@@ -760,29 +765,27 @@ export function LicenseHardwareBinding({
                 Apply Approved Reset
               </button>
             ) : cooldownActive ? (
-              !hasPendingRequest && (
-                <button
-                  type="button"
-                  onClick={() => setShowResetForm((prev) => !prev)}
-                  className="px-3 py-1.5 text-xs font-medium text-[#E8C068] bg-[#D99B26]/10 border border-[#D99B26]/30 rounded hover:bg-[#D99B26]/20 inline-flex items-center gap-1.5 whitespace-nowrap"
-                >
-                  <Send className="w-3 h-3" />
-                  {showResetForm ? 'Cancel Request' : 'Request Early Reset'}
-                </button>
-              )
+              <button
+                type="button"
+                onClick={() => setResetModalOpen(true)}
+                className="px-3 py-1.5 text-xs font-medium text-[#E8C068] bg-[#D99B26]/10 border border-[#D99B26]/30 rounded hover:bg-[#D99B26]/20 inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Send className="w-3 h-3" />
+                {hasPendingRequest ? 'View Reset Status' : 'Request Early Reset'}
+              </button>
             ) : (
               <button
                 type="button"
                 disabled={busyId === `rst-${license.id}` || license.activations.length === 0}
-                onClick={() => void handleSelfServiceReset()}
-                className="px-3 py-1.5 text-xs font-medium text-[#F3F5F8] bg-[#161C28] border border-white/[0.1] rounded hover:bg-[#1F2738] inline-flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
+                onClick={() => setResetModalOpen(true)}
+                className="px-3 py-1.5 text-xs font-medium text-[#F3F5F8] bg-[#161C28] border border-white/[0.12] rounded hover:border-[#E05260]/50 hover:text-[#F4B6BD] inline-flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap transition-colors"
               >
                 {busyId === `rst-${license.id}` ? (
                   <Loader2 className="w-3 h-3 animate-spin text-[#14B87A]" />
                 ) : (
                   <RefreshCw className="w-3 h-3 text-[#14B87A]" />
                 )}
-                Reset Bound Machines
+                Reset HWID
               </button>
             )}
           </div>
@@ -803,7 +806,7 @@ export function LicenseHardwareBinding({
               {latestRequest.status === 'pending'
                 ? 'Early reset request pending admin approval'
                 : latestRequest.status === 'approved'
-                  ? 'Admin approved your early reset request — click "Apply Approved Reset" to clear bound machines.'
+                  ? 'Admin approved your early reset request — click "Apply Approved Reset" to confirm clearing bound machines.'
                   : 'Previous early reset request was denied'}
             </p>
             <p className="opacity-85">
@@ -812,39 +815,18 @@ export function LicenseHardwareBinding({
             </p>
           </div>
         )}
-
-        {/* Early Reset Approval Form */}
-        {cooldownActive && !hasApprovedBypass && !hasPendingRequest && showResetForm && (
-          <div className="p-3 bg-[#0B0E14] border border-white/[0.08] rounded-md space-y-2">
-            <label htmlFor={resetReasonId} className="block text-[11px] text-[#8E98A8]">
-              Why do you need an early reset before the 24-hour cooldown ends?
-            </label>
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                id={resetReasonId}
-                type="text"
-                value={resetReason}
-                onChange={(e) => setResetReason(e.target.value.slice(0, 300))}
-                placeholder="e.g. Migrated MT4 terminal to a new London trading VPS"
-                className="flex-1 px-2.5 py-1.5 text-xs bg-[#111620] border border-white/[0.1] rounded text-[#F3F5F8] placeholder:text-[#5A6475]"
-              />
-              <button
-                type="button"
-                disabled={busyId === `req-${license.id}`}
-                onClick={() => void handleSubmitResetRequest()}
-                className="px-3 py-1.5 text-xs font-medium text-[#06140E] bg-[#14B87A] rounded hover:bg-[#10A36C] inline-flex items-center justify-center gap-1.5 disabled:opacity-60 whitespace-nowrap shrink-0"
-              >
-                {busyId === `req-${license.id}` ? (
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                ) : (
-                  <Send className="w-3 h-3" />
-                )}
-                Submit for Approval
-              </button>
-            </div>
-          </div>
-        )}
       </div>
+
+      <HwidResetConfirmModal
+        open={resetModalOpen}
+        license={license}
+        resetState={resetState}
+        remainingMs={remainingMs}
+        busy={busyId === `rst-${license.id}` || busyId === `req-${license.id}`}
+        onClose={() => setResetModalOpen(false)}
+        onConfirmReset={handleSelfServiceReset}
+        onSubmitEarlyRequest={handleSubmitResetRequest}
+      />
     </div>
   );
 }

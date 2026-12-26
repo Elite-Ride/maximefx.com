@@ -1,6 +1,8 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
@@ -963,6 +965,7 @@ async function startServer() {
   const downloadRateLimit = createRateLimiter({ name: 'download', windowMs: 60_000, maxRequests: 20 });
   const webhookRateLimit = createRateLimiter({ name: 'webhook', windowMs: 60_000, maxRequests: 120 });
   const webhookInspectLimit = createRateLimiter({ name: 'webhook-inspect', windowMs: 60_000, maxRequests: 60 });
+  const webhookTestLimit = createRateLimiter({ name: 'webhook-test', windowMs: 60_000, maxRequests: 10 });
   const marketRateLimit = createRateLimiter({ name: 'market', windowMs: 60_000, maxRequests: 120 });
   const apiGeneralLimit = createRateLimiter({ name: 'api-general', windowMs: 60_000, maxRequests: 240 });
 
@@ -976,6 +979,8 @@ async function startServer() {
   app.use('/api/webhooks/whop/events', webhookInspectLimit);
   app.use('/api/webhooks/whop/simulate', webhookInspectLimit);
   app.use('/api/webhooks/whop/stream', webhookInspectLimit);
+  app.use('/api/webhooks/endpoints/test', webhookTestLimit);
+  app.use('/api/webhooks/endpoints/secret', webhookInspectLimit);
   app.use('/api/webhooks', webhookRateLimit);
   app.use('/api/market', marketRateLimit);
 
@@ -1685,6 +1690,321 @@ async function startServer() {
       isAdmin,
       scope,
       events,
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Member Outbound Webhook Endpoint Signing & Safe Test Delivery
+  // ---------------------------------------------------------------------------
+  const MEMBER_WEBHOOK_EVENTS = [
+    'order.created',
+    'order.paid',
+    'order.refunded',
+    'order.payment_failed',
+    'license.issued',
+    'license.activated',
+    'license.hwid_bound',
+    'license.hwid_reset',
+    'license.rotated',
+    'license.revoked',
+  ] as const;
+
+  const memberWebhookEventSchema = z.enum(MEMBER_WEBHOOK_EVENTS);
+
+  const webhookSecretRequestSchema = z.object({
+    endpointId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+    secretVersion: z.number().int().min(1).max(1000).default(1),
+  });
+
+  const webhookTestRequestSchema = z.object({
+    endpointId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+    url: z.string().trim().min(12).max(500),
+    eventType: memberWebhookEventSchema,
+    secretVersion: z.number().int().min(1).max(1000).default(1),
+  });
+
+  function deriveMemberWebhookSecret(uid: string, endpointId: string, secretVersion: number): string {
+    const digest = crypto
+      .createHmac('sha256', LICENSE_SIGNING_SECRET)
+      .update(`mfx-member-webhook:v1:${uid}:${endpointId}:${secretVersion}`)
+      .digest('hex');
+    return `whsec_mfx_${digest.slice(0, 40)}`;
+  }
+
+  function isDisallowedIpAddress(ip: string): boolean {
+    const normalized = ip.trim().toLowerCase();
+    const version = net.isIP(normalized);
+    if (version === 4) {
+      const parts = normalized.split('.').map((p) => Number(p));
+      if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+        return true;
+      }
+      const [a, b] = parts;
+      if (a === 0 || a === 10 || a === 127) return true;
+      if (a === 169 && b === 254) return true; // link-local & cloud metadata
+      if (a === 172 && b >= 16 && b <= 31) return true; // private RFC1918
+      if (a === 192 && b === 168) return true; // private RFC1918
+      if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+      if (a === 192 && b === 0) return true;
+      if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+      if (a >= 224) return true; // multicast & reserved
+      return false;
+    }
+    if (version === 6) {
+      if (normalized === '::' || normalized === '::1') return true;
+      if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true; // ULA
+      if (/^fe[89ab]/.test(normalized)) return true; // link-local
+      if (normalized.startsWith('ff')) return true; // multicast
+      if (normalized.startsWith('::ffff:')) {
+        const mapped = normalized.slice('::ffff:'.length);
+        return isDisallowedIpAddress(mapped);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  async function validateOutboundWebhookUrl(rawUrl: string): Promise<{ parsed: URL } | { error: string }> {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return { error: 'Enter a valid HTTPS URL (e.g., https://api.example.com/webhooks/maximefx).' };
+    }
+
+    if (parsed.protocol !== 'https:') {
+      return { error: 'Only HTTPS webhook endpoints are permitted.' };
+    }
+    if (parsed.username || parsed.password) {
+      return { error: 'Webhook URLs cannot include embedded credentials.' };
+    }
+
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      !hostname ||
+      hostname === 'localhost' ||
+      hostname.endsWith('.localhost') ||
+      hostname.endsWith('.local') ||
+      hostname.endsWith('.internal') ||
+      hostname.endsWith('.home.arpa') ||
+      hostname === 'metadata.google.internal'
+    ) {
+      return { error: 'Local or internal hostnames are not allowed for webhook deliveries.' };
+    }
+
+    if (net.isIP(hostname) !== 0) {
+      if (isDisallowedIpAddress(hostname)) {
+        return { error: 'Private, loopback, and reserved IP addresses are blocked.' };
+      }
+      return { parsed };
+    }
+
+    try {
+      const records = await dns.lookup(hostname, { all: true, verbatim: true });
+      if (!records || records.length === 0) {
+        return { error: 'Could not resolve the webhook hostname.' };
+      }
+      for (const rec of records) {
+        if (isDisallowedIpAddress(rec.address)) {
+          return { error: 'Hostname resolves to a private or reserved network address.' };
+        }
+      }
+    } catch {
+      return { error: 'Could not resolve the webhook hostname via DNS.' };
+    }
+
+    return { parsed };
+  }
+
+  function buildSampleLifecyclePayload(
+    eventType: (typeof MEMBER_WEBHOOK_EVENTS)[number],
+    uid: string,
+    deliveryId: string,
+  ): Record<string, unknown> {
+    const nowIso = new Date().toISOString();
+    const base = {
+      id: deliveryId,
+      event: eventType,
+      api_version: '2026-01',
+      simulated: true,
+      test_delivery: true,
+      created_at: nowIso,
+      account_id: uid,
+    };
+
+    if (eventType.startsWith('order.')) {
+      return {
+        ...base,
+        data: {
+          order_id: 'ord_sample_9f42a1',
+          receipt_ref: 'WHOP-TEST2026',
+          status:
+            eventType === 'order.refunded'
+              ? 'refunded'
+              : eventType === 'order.payment_failed'
+                ? 'failed'
+                : eventType === 'order.created'
+                  ? 'pending'
+                  : 'paid',
+          amount_cents: 14900,
+          currency: 'USD',
+          payment_method: 'whop',
+          items: [
+            {
+              product_id: 'maximefx-quant-terminal',
+              product_name: 'MaximeFX Quant Terminal Pro',
+              plan_type: 'monthly',
+            },
+          ],
+        },
+      };
+    }
+
+    return {
+      ...base,
+      data: {
+        license_id: 'lic_sample_7c19e4',
+        order_id: 'ord_sample_9f42a1',
+        product_id: 'maximefx-quant-terminal',
+        product_name: 'MaximeFX Quant Terminal Pro',
+        plan_type: 'monthly',
+        license_key_masked: 'MFX-••••-••••-9K2A',
+        status: eventType === 'license.revoked' ? 'revoked' : 'active',
+        seat_limit: 2,
+        ...(eventType === 'license.hwid_bound' || eventType === 'license.activated'
+          ? { workstation: 'WS-LONDON-01', hwid_tag: 'HWID-84F2A1' }
+          : {}),
+        ...(eventType === 'license.hwid_reset'
+          ? { reset_count: 1, cooldown_hours: 24 }
+          : {}),
+        ...(eventType === 'license.rotated'
+          ? { previous_key_masked: 'MFX-••••-••••-4B1C' }
+          : {}),
+      },
+    };
+  }
+
+  app.post('/api/webhooks/endpoints/secret', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+    const parsed = webhookSecretRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid endpoint identifier or secret version.' });
+      return;
+    }
+
+    const secret = deriveMemberWebhookSecret(
+      caller.uid,
+      parsed.data.endpointId,
+      parsed.data.secretVersion,
+    );
+    recordSecurityEvent({
+      event: 'webhook.endpoint_secret_viewed',
+      req,
+      uid: caller.uid,
+      detail: `Endpoint ${parsed.data.endpointId} (v${parsed.data.secretVersion})`,
+    });
+    res.json({
+      endpointId: parsed.data.endpointId,
+      secretVersion: parsed.data.secretVersion,
+      signingSecret: secret,
+      prefix: `${secret.slice(0, 14)}…`,
+    });
+  });
+
+  app.post('/api/webhooks/endpoints/test', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+    const parsedBody = webhookTestRequestSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      res.status(400).json({ error: 'Enter a valid HTTPS URL and supported lifecycle event.' });
+      return;
+    }
+
+    const urlCheck = await validateOutboundWebhookUrl(parsedBody.data.url);
+    if ('error' in urlCheck) {
+      res.status(400).json({ error: urlCheck.error });
+      return;
+    }
+
+    const deliveryId = `dlv_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const secret = deriveMemberWebhookSecret(
+      caller.uid,
+      parsedBody.data.endpointId,
+      parsedBody.data.secretVersion,
+    );
+    const payloadObj = buildSampleLifecyclePayload(
+      parsedBody.data.eventType,
+      caller.uid,
+      deliveryId,
+    );
+    const payloadBody = JSON.stringify(payloadObj);
+    const signature = crypto
+      .createHmac('sha256', secret)
+      .update(`${timestamp}.${payloadBody}`)
+      .digest('hex');
+    const signatureHeader = `t=${timestamp},v1=${signature}`;
+
+    const startedAt = Date.now();
+    let statusCode = 0;
+    let ok = false;
+    let responseSnippet = '';
+    let errorMessage = '';
+
+    try {
+      const targetRes = await fetch(urlCheck.parsed.toString(), {
+        method: 'POST',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(5000),
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'MaximeFX-Webhooks/1.0',
+          'X-MaximeFX-Event': parsedBody.data.eventType,
+          'X-MaximeFX-Delivery': deliveryId,
+          'X-MaximeFX-Timestamp': timestamp,
+          'X-MaximeFX-Signature': signatureHeader,
+        },
+        body: payloadBody,
+      });
+
+      statusCode = targetRes.status;
+      ok = statusCode >= 200 && statusCode < 300;
+      const text = await targetRes.text().catch(() => '');
+      responseSnippet = text.slice(0, 400);
+      if (!ok) {
+        if (statusCode >= 300 && statusCode < 400) {
+          errorMessage = `Endpoint returned redirect HTTP ${statusCode} (redirects are not followed).`;
+        } else {
+          errorMessage = `Endpoint responded with HTTP ${statusCode}.`;
+        }
+      }
+    } catch (err) {
+      errorMessage =
+        err instanceof Error && err.name === 'TimeoutError'
+          ? 'Delivery timed out after 5 seconds.'
+          : 'Could not reach the endpoint URL.';
+    }
+
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    recordSecurityEvent({
+      event: 'webhook.endpoint_tested',
+      req,
+      uid: caller.uid,
+      detail: `${parsedBody.data.eventType} → ${urlCheck.parsed.hostname} (HTTP ${statusCode || 'ERR'}, ${latencyMs}ms)`,
+    });
+
+    res.json({
+      ok,
+      deliveryId,
+      eventType: parsedBody.data.eventType,
+      statusCode,
+      latencyMs,
+      timestamp,
+      signatureHeader,
+      responseSnippet,
+      error: errorMessage || undefined,
+      deliveredAt: new Date().toISOString(),
     });
   });
 

@@ -75,6 +75,8 @@ import { LicenseHardwareBinding } from './LicenseHardwareBinding';
 import { PositionRiskCalculator } from './PositionRiskCalculator';
 import { WhopAccountConnector } from './WhopAccountConnector';
 import { WebhookInspectorPanel } from './WebhookInspectorPanel';
+import { WebhookEndpointsPanel } from './WebhookEndpointsPanel';
+import { SystemBenchmarkWidget } from './SystemBenchmarkWidget';
 
 interface MemberDashboardProps {
   user: User;
@@ -164,7 +166,9 @@ export function MemberDashboard({
   const [hwidResets, setHwidResets] = useState<HwidResetsSnapshot | null>(null);
   const [hwidResetsLoading, setHwidResetsLoading] = useState(false);
   const [hwidResetsError, setHwidResetsError] = useState<string | null>(null);
+  const [resetModalTicks, setResetModalTicks] = useState<Record<string, number>>({});
   const hwidResetsFetchedRef = useRef(false);
+  const [webhookSubTab, setWebhookSubTab] = useState<'endpoints' | 'inspector'>('endpoints');
 
   const loadCalcQuotes = useCallback(async () => {
     setCalcLoading(true);
@@ -1065,6 +1069,8 @@ export function MemberDashboard({
               />
             )}
 
+            <SystemBenchmarkWidget uid={user.uid} onNotify={showNotice} />
+
             <div className="space-y-4">
               {licenses.map((lic) => {
                 const isRevealed = Boolean(revealedIds[lic.id]);
@@ -1135,6 +1141,21 @@ export function MemberDashboard({
                             <Copy className="w-3.5 h-3.5" />
                           )}
                         </button>
+                        {isActive && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setResetModalTicks((prev) => ({
+                                ...prev,
+                                [lic.id]: (prev[lic.id] || 0) + 1,
+                              }))
+                            }
+                            className="px-3 py-2 text-xs font-medium text-[#F3F5F8] bg-[#0B0E14] border border-white/[0.12] rounded hover:border-[#E05260]/50 hover:text-[#F4B6BD] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5 text-[#14B87A]" />
+                            Reset HWID
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -1144,6 +1165,7 @@ export function MemberDashboard({
                         license={lic}
                         busyId={busyId}
                         resetState={hwidResets?.statesByLicense[lic.id]}
+                        resetModalTrigger={resetModalTicks[lic.id] || 0}
                         onRefreshResets={loadHwidResets}
                         onSetBusy={setBusyId}
                         onRefreshData={onRefreshData}
@@ -1225,18 +1247,64 @@ export function MemberDashboard({
 
         {tab === 'webhooks' && (
           <div className="space-y-6">
-            <div>
-              <h1 className="text-2xl font-semibold text-[#F3F5F8]">
-                Webhook Inspector &amp; Simulator
-              </h1>
-              <p className="text-sm text-[#8E98A8] mt-1">
-                Stream incoming Whop payment and fulfillment events in real time, verify HMAC-SHA256 signatures, replay deliveries, and test license provisioning or revocation.
-              </p>
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+              <div>
+                <h1 className="text-2xl font-semibold text-[#F3F5F8]">
+                  {webhookSubTab === 'endpoints'
+                    ? 'Webhook Endpoint Configuration'
+                    : 'Webhook Inspector & Simulator'}
+                </h1>
+                <p className="text-sm text-[#8E98A8] mt-1">
+                  {webhookSubTab === 'endpoints'
+                    ? 'Subscribe HTTPS endpoints to real-time order and license lifecycle events, manage derived signing secrets, and send signed test deliveries.'
+                    : 'Stream incoming Whop payment and fulfillment events in real time, verify HMAC-SHA256 signatures, replay deliveries, and test license provisioning or revocation.'}
+                </p>
+              </div>
+              <div
+                role="tablist"
+                aria-label="Webhook workspace views"
+                className="inline-flex p-0.5 bg-[#0B0E14] border border-white/[0.1] rounded-md shrink-0 self-start sm:self-auto"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={webhookSubTab === 'endpoints'}
+                  onClick={() => setWebhookSubTab('endpoints')}
+                  className={`px-3.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                    webhookSubTab === 'endpoints'
+                      ? 'bg-[#14B87A] text-[#06140E]'
+                      : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+                  }`}
+                >
+                  Endpoint Configuration
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={webhookSubTab === 'inspector'}
+                  onClick={() => setWebhookSubTab('inspector')}
+                  className={`px-3.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                    webhookSubTab === 'inspector'
+                      ? 'bg-[#14B87A] text-[#06140E]'
+                      : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+                  }`}
+                >
+                  Live Inspector &amp; Simulator
+                </button>
+              </div>
             </div>
-            <WebhookInspectorPanel
-              onRefreshData={onRefreshData}
-              onNotify={(kind, text) => showNotice(kind, text)}
-            />
+
+            {webhookSubTab === 'endpoints' ? (
+              <WebhookEndpointsPanel
+                user={user}
+                onNotify={(kind, text) => showNotice(kind, text)}
+              />
+            ) : (
+              <WebhookInspectorPanel
+                onRefreshData={onRefreshData}
+                onNotify={(kind, text) => showNotice(kind, text)}
+              />
+            )}
           </div>
         )}
 

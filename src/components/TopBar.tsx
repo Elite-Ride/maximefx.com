@@ -2,7 +2,15 @@ import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { Check, ChevronDown, Globe, Menu, X } from 'lucide-react';
 import { LOCALE_OPTIONS, useI18n } from '../lib/i18n';
-import type { AppView } from '../types';
+import type { HwidResetRequestRecord } from '../lib/api';
+import type {
+  AppView,
+  DashboardTab,
+  LicenseRecord,
+  OrderRecord,
+  PriceAlertRecord,
+} from '../types';
+import { NotificationsDropdown } from './NotificationsDropdown';
 
 interface TopBarProps {
   view: AppView;
@@ -12,6 +20,12 @@ interface TopBarProps {
   user: User | null;
   onSignIn: () => void;
   onOpenWebhooks?: () => void;
+  alerts?: PriceAlertRecord[];
+  orders?: OrderRecord[];
+  licenses?: LicenseRecord[];
+  resetRequests?: HwidResetRequestRecord[];
+  isAdmin?: boolean;
+  onNavigateDashboardTab?: (tab: DashboardTab) => void;
 }
 
 export function TopBar({
@@ -22,6 +36,12 @@ export function TopBar({
   user,
   onSignIn,
   onOpenWebhooks,
+  alerts = [],
+  orders = [],
+  licenses = [],
+  resetRequests = [],
+  isAdmin = false,
+  onNavigateDashboardTab,
 }: TopBarProps) {
   const { locale, setLocale, t } = useI18n();
   const [langOpen, setLangOpen] = useState(false);
@@ -138,6 +158,23 @@ export function TopBar({
         </nav>
 
         <div className="flex items-center gap-2 shrink-0">
+          <NotificationsDropdown
+            user={user}
+            alerts={alerts}
+            orders={orders}
+            licenses={licenses}
+            resetRequests={resetRequests}
+            isAdmin={isAdmin}
+            onNavigateTab={(nextTab) => {
+              setMobileMenuOpen(false);
+              if (onNavigateDashboardTab) {
+                onNavigateDashboardTab(nextTab);
+              } else {
+                onChangeView('dashboard');
+              }
+            }}
+            onSignIn={onSignIn}
+          />
           <div ref={langRef} className="relative">
             <button
               type="button"

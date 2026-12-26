@@ -14,6 +14,8 @@ export interface SecurityAuditEntry {
     | 'webhook.invalid_signature'
     | 'webhook.verified'
     | 'webhook.refund'
+    | 'webhook.endpoint_tested'
+    | 'webhook.endpoint_secret_viewed'
     | 'license.rotated'
     | 'license.downloaded'
     | 'license.hwid_bound'

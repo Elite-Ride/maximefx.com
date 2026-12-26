@@ -170,6 +170,34 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidWebhookEvents(list) {
+      return list is list &&
+        list.size() >= 1 &&
+        list.size() <= 10 &&
+        list[0] is string &&
+        list[0].size() >= 5 &&
+        list[0].size() <= 40;
+    }
+
+    function isValidWebhookEndpoint(data) {
+      return data.id is string && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.url is string && data.url.size() >= 12 && data.url.size() <= 500 &&
+        data.url.matches('^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?(/.*)?$') &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 160)) &&
+        isValidWebhookEvents(data.events) &&
+        data.active is bool &&
+        data.secretVersion is int && data.secretVersion >= 1 && data.secretVersion <= 1000 &&
+        (!('lastDeliveryAt' in data) || (data.lastDeliveryAt is string && data.lastDeliveryAt.size() <= 40)) &&
+        (!('lastDeliveryStatus' in data) || (data.lastDeliveryStatus is number && data.lastDeliveryStatus >= 0 && data.lastDeliveryStatus <= 599)) &&
+        (!('lastDeliveryLatencyMs' in data) || (data.lastDeliveryLatencyMs is number && data.lastDeliveryLatencyMs >= 0 && data.lastDeliveryLatencyMs <= 60000)) &&
+        (!('lastDeliveryEvent' in data) || (data.lastDeliveryEvent is string && data.lastDeliveryEvent.size() <= 64)) &&
+        (!('lastDeliveryError' in data) || (data.lastDeliveryError is string && data.lastDeliveryError.size() <= 200)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     match /admins/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list, create, update, delete: if false;
@@ -441,6 +469,48 @@ service cloud.firestore {
 
       allow update: if false;
       allow delete: if isVerified() && isValidId(logId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    match /webhookEndpoints/{endpointId} {
+      allow get: if isValidId(endpointId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(endpointId) &&
+        incoming().id == endpointId &&
+        incoming().keys().hasAll(['id', 'ownerId', 'url', 'events', 'active', 'secretVersion', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'ownerId', 'url', 'description', 'events', 'active', 'secretVersion', 'lastDeliveryAt', 'lastDeliveryStatus', 'lastDeliveryLatencyMs', 'lastDeliveryEvent', 'lastDeliveryError', 'createdAt', 'updatedAt']) &&
+        isValidWebhookEndpoint(incoming()) &&
+        incoming().secretVersion == 1 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(endpointId) &&
+        isValidWebhookEndpoint(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isOwner(existing().ownerId) &&
+            incoming().secretVersion == existing().secretVersion &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['url', 'description', 'events', 'active', 'updatedAt'])
+          ) ||
+          (
+            isOwner(existing().ownerId) &&
+            incoming().secretVersion == existing().secretVersion + 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['secretVersion', 'updatedAt'])
+          ) ||
+          (
+            isOwner(existing().ownerId) &&
+            incoming().secretVersion == existing().secretVersion &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['lastDeliveryAt', 'lastDeliveryStatus', 'lastDeliveryLatencyMs', 'lastDeliveryEvent', 'lastDeliveryError', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isVerified() && isValidId(endpointId) && (isOwner(existing().ownerId) || isAdmin());
     }
   }
 }

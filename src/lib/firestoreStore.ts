@@ -29,6 +29,8 @@ import type {
   OrderRecord,
   PriceAlertRecord,
   UserProfileRecord,
+  WebhookEndpointRecord,
+  WebhookLifecycleEvent,
 } from '../types';
 
 const DEFAULT_WATCHLIST = ['AAPL', 'NVDA', 'EURUSD', 'SPX', 'NDX'];
@@ -842,4 +844,145 @@ export async function decideFirestoreHwidResetRequest(params: {
     handleFirestoreError(error, OperationType.UPDATE, `hwidResetRequests/${params.requestId}`);
   }
 }
+
+/* -------------------------------------------------------------------------- */
+/* Member Outbound Webhook Endpoint Subscriptions (Firestore persistence)     */
+/* -------------------------------------------------------------------------- */
+
+export async function loadMemberWebhookEndpoints(uid: string): Promise<WebhookEndpointRecord[]> {
+  try {
+    const q = query(collection(db, 'webhookEndpoints'), where('ownerId', '==', uid), limit(30));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as WebhookEndpointRecord;
+        return {
+          ...data,
+          id: data.id || d.id,
+        };
+      })
+      .sort((a, b) => Date.parse(toIsoString(b.createdAt)) - Date.parse(toIsoString(a.createdAt)));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'webhookEndpoints');
+  }
+}
+
+export async function createMemberWebhookEndpoint(
+  uid: string,
+  input: {
+    url: string;
+    description?: string;
+    events: WebhookLifecycleEvent[];
+    active: boolean;
+  },
+): Promise<WebhookEndpointRecord> {
+  const id = `whk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const cleanUrl = input.url.trim().slice(0, 500);
+  const cleanDesc = (input.description || '').trim().slice(0, 160);
+  const cleanEvents = Array.from(new Set(input.events)).slice(0, 10);
+  const payload: Record<string, unknown> = {
+    id,
+    ownerId: uid,
+    url: cleanUrl,
+    events: cleanEvents,
+    active: Boolean(input.active),
+    secretVersion: 1,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (cleanDesc) {
+    payload.description = cleanDesc;
+  }
+  try {
+    await setDoc(doc(db, 'webhookEndpoints', id), payload);
+    const nowIso = new Date().toISOString();
+    return {
+      id,
+      ownerId: uid,
+      url: cleanUrl,
+      ...(cleanDesc ? { description: cleanDesc } : {}),
+      events: cleanEvents,
+      active: Boolean(input.active),
+      secretVersion: 1,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `webhookEndpoints/${id}`);
+  }
+}
+
+export async function updateMemberWebhookEndpoint(
+  endpointId: string,
+  patch: {
+    url: string;
+    description?: string;
+    events: WebhookLifecycleEvent[];
+    active: boolean;
+  },
+): Promise<void> {
+  const cleanEvents = Array.from(new Set(patch.events)).slice(0, 10);
+  const payload: Record<string, unknown> = {
+    url: patch.url.trim().slice(0, 500),
+    description: (patch.description || '').trim().slice(0, 160),
+    events: cleanEvents,
+    active: Boolean(patch.active),
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    await updateDoc(doc(db, 'webhookEndpoints', endpointId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `webhookEndpoints/${endpointId}`);
+  }
+}
+
+export async function rotateWebhookEndpointSecret(
+  endpointId: string,
+  currentVersion: number,
+): Promise<number> {
+  const nextVersion = Math.min(currentVersion + 1, 1000);
+  try {
+    await updateDoc(doc(db, 'webhookEndpoints', endpointId), {
+      secretVersion: nextVersion,
+      updatedAt: serverTimestamp(),
+    });
+    return nextVersion;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `webhookEndpoints/${endpointId}`);
+  }
+}
+
+export async function recordWebhookDeliveryResult(
+  endpointId: string,
+  result: {
+    deliveredAt: string;
+    statusCode: number;
+    latencyMs: number;
+    eventType: string;
+    error?: string;
+  },
+): Promise<void> {
+  const payload: Record<string, unknown> = {
+    lastDeliveryAt: result.deliveredAt.slice(0, 40),
+    lastDeliveryStatus: Math.max(0, Math.min(599, Math.round(result.statusCode))),
+    lastDeliveryLatencyMs: Math.max(0, Math.min(60000, Math.round(result.latencyMs))),
+    lastDeliveryEvent: result.eventType.slice(0, 64),
+    lastDeliveryError: (result.error || '').slice(0, 200),
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    await updateDoc(doc(db, 'webhookEndpoints', endpointId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `webhookEndpoints/${endpointId}`);
+  }
+}
+
+export async function deleteMemberWebhookEndpoint(endpointId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'webhookEndpoints', endpointId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `webhookEndpoints/${endpointId}`);
+  }
+}
+
 
