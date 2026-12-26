@@ -40,7 +40,7 @@ interface BacktestExecutionLogTabProps {
   onBuyNow: (item: { productId: string; planType: BillingPlan; platform: PlatformKey }) => void;
 }
 
-const LOG_TIMEFRAMES: ChartTimeframe[] = ['1H', '1D', '1W', '1Y', '5Y'];
+const LOG_TIMEFRAMES: ChartTimeframe[] = ['1H', '4H', '1D', '1W', '1Y', '5Y'];
 const INITIAL_CAPITAL = 10000;
 
 function formatUsdSigned(val: number): string {
@@ -53,6 +53,7 @@ function formatUsdSigned(val: number): string {
 
 function getSlTpForTimeframe(tf: ChartTimeframe): { sl: number; tp: number } {
   if (tf === '1H') return { sl: 0.6, tp: 1.2 };
+  if (tf === '4H') return { sl: 1.0, tp: 2.0 };
   if (tf === '1D') return { sl: 1.5, tp: 3.0 };
   if (tf === '1W') return { sl: 2.5, tp: 5.0 };
   if (tf === '1Y') return { sl: 4.0, tp: 8.0 };
@@ -297,7 +298,7 @@ export function BacktestExecutionLogTab({
           <div>
             <span className="block text-[11px] text-[#8E98A8] mb-1">Historical Window</span>
             <div
-              className="grid grid-cols-5 gap-1 bg-[#0B0E14] border border-white/[0.1] rounded p-1"
+              className="grid grid-cols-6 gap-1 bg-[#0B0E14] border border-white/[0.1] rounded p-1"
               role="group"
               aria-label="Execution log timeframe"
             >

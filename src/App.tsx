@@ -11,6 +11,8 @@ import {
 } from './shared/catalog';
 import {
   auth,
+  reloadCurrentUser,
+  resendVerificationEmail,
   signOutUser,
   testFirestoreConnection,
 } from './lib/firebase';
@@ -104,6 +106,7 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<AuthModalMode>('login');
   const [authModalReason, setAuthModalReason] = useState<AuthModalReason>('account');
+  const [verifyBusy, setVerifyBusy] = useState(false);
   const authResolverRef = useRef<((user: User | null) => void) | null>(null);
   const authRedirectToDashboardRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
@@ -173,7 +176,7 @@ export default function App() {
       if (!routeMode) return;
       const params = new URLSearchParams(window.location.search);
       const nextCheckout = params.get('next') === 'checkout';
-      if (authReady && user) {
+      if (authReady && user && user.emailVerified) {
         setAuthModalOpen(false);
         authRedirectToDashboardRef.current = false;
         if (nextCheckout) {
@@ -244,15 +247,17 @@ export default function App() {
 
   useEffect(() => {
     if (!authReady) return;
-    if (user) {
+    if (user && user.emailVerified) {
       refreshMemberData(user);
-    } else {
+    } else if (!user) {
       setProfile(null);
       setLicenses([]);
       setOrders([]);
       setAlerts([]);
       setResetRequests([]);
       setIsAdminUser(false);
+    } else {
+      setLoadingMember(false);
     }
   }, [authReady, user, refreshMemberData]);
 
@@ -359,9 +364,13 @@ export default function App() {
     (signedIn: User) => {
       const shouldOpenDashboard = authRedirectToDashboardRef.current;
       const shouldResumeCheckout = authModalReason === 'checkout';
+      setUser(signedIn);
       setAuthModalOpen(false);
       authRedirectToDashboardRef.current = false;
       clearAuthRoute();
+      if (signedIn.emailVerified) {
+        void refreshMemberData(signedIn);
+      }
       showToast(
         shouldResumeCheckout
           ? 'Signed in. Resuming your checkout...'
@@ -378,12 +387,12 @@ export default function App() {
         resolve(signedIn);
       }
     },
-    [authModalReason, clearAuthRoute, showToast],
+    [authModalReason, clearAuthRoute, refreshMemberData, showToast],
   );
 
-  // Auto-close and resolve if auth completes outside the modal promise (e.g. another tab)
+  // Auto-close and resolve if verified auth completes outside the modal promise (e.g. another tab)
   useEffect(() => {
-    if (authReady && user && authModalOpen) {
+    if (authReady && user && user.emailVerified && authModalOpen) {
       handleAuthSuccess(user);
     }
   }, [authReady, user, authModalOpen, handleAuthSuccess]);
@@ -535,6 +544,67 @@ export default function App() {
           }
         }}
       />
+
+      {user && !user.emailVerified && !authModalOpen && (
+        <div className="bg-[#D99B26]/12 border-b border-[#D99B26]/30 px-4 sm:px-6 py-2.5 text-xs">
+          <div className="max-w-[1200px] mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <span className="text-[#F3F5F8]">
+              Please verify <span className="font-mono">{user.email}</span> to activate your member workspace and free Starter Utility license key.
+            </span>
+            <div className="flex items-center gap-2 shrink-0 flex-wrap">
+              <button
+                type="button"
+                disabled={verifyBusy}
+                onClick={async () => {
+                  setVerifyBusy(true);
+                  try {
+                    const refreshed = await reloadCurrentUser();
+                    if (refreshed?.emailVerified) {
+                      setUser(refreshed);
+                      await refreshMemberData(refreshed);
+                      showToast('Email verified. Your member workspace is now active.');
+                    } else {
+                      showToast('Email is not verified yet. Check your inbox and try again.');
+                    }
+                  } catch {
+                    showToast('Could not check verification status. Please try again.');
+                  } finally {
+                    setVerifyBusy(false);
+                  }
+                }}
+                className="px-3 py-1 bg-[#14B87A] hover:bg-[#10A36C] text-[#06140E] font-medium rounded disabled:opacity-60"
+              >
+                {verifyBusy ? 'Checking...' : "I've Verified"}
+              </button>
+              <button
+                type="button"
+                disabled={verifyBusy}
+                onClick={async () => {
+                  setVerifyBusy(true);
+                  try {
+                    await resendVerificationEmail(user);
+                    showToast(`Verification link resent to ${user.email}.`);
+                  } catch {
+                    showToast('Please wait a moment before requesting another email.');
+                  } finally {
+                    setVerifyBusy(false);
+                  }
+                }}
+                className="px-3 py-1 bg-[#161C28] hover:bg-[#1F2738] border border-white/[0.12] text-[#F3F5F8] font-medium rounded disabled:opacity-60"
+              >
+                Resend Email
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                className="px-2.5 py-1 text-[#A5AEBD] hover:text-[#F3F5F8]"
+              >
+                Sign Out
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {toast && (
         <div className="fixed bottom-6 right-6 z-50 px-4 py-3 text-sm text-[#F3F5F8] bg-[#161C28] border border-white/[0.12] rounded-md shadow-xl max-w-sm">

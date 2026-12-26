@@ -23,7 +23,7 @@ interface MiniCandlestickChartProps {
   alertLines?: AlertThresholdLine[];
 }
 
-const DEFAULT_TIMEFRAMES: ChartTimeframe[] = ['1H', '1D', '1W'];
+const DEFAULT_TIMEFRAMES: ChartTimeframe[] = ['1H', '4H', '1D', '1W'];
 
 export function MiniCandlestickChart({
   symbol,

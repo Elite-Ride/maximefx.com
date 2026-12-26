@@ -359,7 +359,7 @@ function formatUsd(val: number): string {
 
 export function BacktestModal({ subject, onClose }: BacktestModalProps) {
   const [symbol, setSymbol] = useState<string>(() => defaultSymbolFor(subject));
-  const [timeframe, setTimeframe] = useState<ChartTimeframe>('1M');
+  const [timeframe, setTimeframe] = useState<ChartTimeframe>('1D');
   const [strategy, setStrategy] = useState<StrategyId>(() => defaultStrategyFor(subject));
   const [initialCapital, setInitialCapital] = useState<number>(10000);
   const [riskPct, setRiskPct] = useState<number>(2);
@@ -545,9 +545,9 @@ export function BacktestModal({ subject, onClose }: BacktestModalProps) {
             </div>
 
             <div>
-              <span className="block text-[11px] text-[#8E98A8] mb-1.5">Window</span>
-              <div className="grid grid-cols-3 gap-1" role="group" aria-label="Backtest window">
-                {(['1W', '1M', '3M'] as ChartTimeframe[]).map((tf) => (
+              <span className="block text-[11px] text-[#8E98A8] mb-1.5">Timeframe</span>
+              <div className="grid grid-cols-4 gap-1" role="group" aria-label="Backtest timeframe">
+                {(['1H', '4H', '1D', '1W'] as ChartTimeframe[]).map((tf) => (
                   <button
                     key={tf}
                     type="button"

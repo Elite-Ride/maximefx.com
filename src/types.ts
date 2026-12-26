@@ -36,7 +36,7 @@ export interface CandlePoint {
   volume?: number;
 }
 
-export type ChartTimeframe = '1H' | '1D' | '1W' | '1M' | '3M' | '1Y' | '5Y';
+export type ChartTimeframe = '1H' | '4H' | '1D' | '1W' | '1M' | '3M' | '1Y' | '5Y';
 
 export interface MemberAuditEvent {
   id: string;

@@ -54,7 +54,7 @@ const PLATFORM_LABELS: Record<PlatformKey, string> = {
   linux: 'Linux',
 };
 
-const TIMEFRAMES: ChartTimeframe[] = ['1H', '1D', '1W', '5Y'];
+const TIMEFRAMES: ChartTimeframe[] = ['1H', '4H', '1D', '1W', '5Y'];
 const TICK_RESOLUTIONS: TickResolution[] = [16, 32, 64];
 
 function formatUsdSigned(val: number): string {
@@ -220,8 +220,8 @@ export function ProductDetailModal({
       strategy: btStrategy,
       initialCapital: 10000,
       riskPct: 1.5,
-      stopLossPct: btTimeframe === '1H' ? 0.6 : btTimeframe === '1W' ? 3.5 : 1.5,
-      takeProfitPct: btTimeframe === '1H' ? 1.2 : btTimeframe === '1W' ? 7.0 : 3.0,
+      stopLossPct: btTimeframe === '1H' ? 0.6 : btTimeframe === '4H' ? 1.0 : btTimeframe === '1W' ? 3.5 : 1.5,
+      takeProfitPct: btTimeframe === '1H' ? 1.2 : btTimeframe === '4H' ? 2.0 : btTimeframe === '1W' ? 7.0 : 3.0,
       decimals: effectiveDecimals,
     });
   }, [isTickMode, effectiveCandles, btStrategy, btTimeframe, effectiveDecimals]);
@@ -449,8 +449,8 @@ export function ProductDetailModal({
                   displaySymbol={activeSymbolDef.displaySymbol}
                   decimals={activeSymbolDef.decimals}
                   height={205}
-                  initialTimeframe="1M"
-                  timeframes={['1D', '1W', '1M', '1Y']}
+                  initialTimeframe="1D"
+                  timeframes={['1H', '4H', '1D', '1W']}
                 />
               </div>
                 </div>
@@ -709,7 +709,7 @@ export function ProductDetailModal({
 
                     <div>
                       <span className="block text-[11px] text-[#8E98A8] mb-1">Timeframe / Mode</span>
-                      <div className="grid grid-cols-4 gap-1 bg-[#0B0E14] border border-white/[0.1] rounded p-1" role="group" aria-label="Backtest timeframe">
+                      <div className="grid grid-cols-5 gap-1 bg-[#0B0E14] border border-white/[0.1] rounded p-1" role="group" aria-label="Backtest timeframe">
                         {TIMEFRAMES.map((tf) => (
                           <button
                             key={tf}

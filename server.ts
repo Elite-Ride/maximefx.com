@@ -729,6 +729,7 @@ async function getMarketQuotes() {
 
 const RANGE_MAP: Record<string, { yahooRange: string; yahooInterval: string; pointsCount: number }> = {
   '1H': { yahooRange: '1d', yahooInterval: '2m', pointsCount: 28 },
+  '4H': { yahooRange: '1mo', yahooInterval: '1h', pointsCount: 36 },
   '1D': { yahooRange: '1d', yahooInterval: '15m', pointsCount: 28 },
   '1W': { yahooRange: '5d', yahooInterval: '1h', pointsCount: 30 },
   '1M': { yahooRange: '1mo', yahooInterval: '1d', pointsCount: 24 },
@@ -757,17 +758,19 @@ function buildReferenceSeries(def: (typeof MARKET_SYMBOLS)[number], rangeKey: st
   const volatility =
     rangeKey === '1H'
       ? 0.0014
-      : rangeKey === '1D'
-        ? 0.0032
-        : rangeKey === '1W'
-          ? 0.0058
-          : rangeKey === '1M'
-            ? 0.009
-            : rangeKey === '1Y'
-              ? 0.022
-              : rangeKey === '5Y'
-                ? 0.025
-                : 0.011;
+      : rangeKey === '4H'
+        ? 0.0044
+        : rangeKey === '1D'
+          ? 0.0032
+          : rangeKey === '1W'
+            ? 0.0058
+            : rangeKey === '1M'
+              ? 0.009
+              : rangeKey === '1Y'
+                ? 0.022
+                : rangeKey === '5Y'
+                  ? 0.025
+                  : 0.011;
   let prevClose =
     rangeKey === '5Y'
       ? def.baseFallback * (0.72 + deterministicWave(seed, 0) * 0.25)
@@ -776,13 +779,15 @@ function buildReferenceSeries(def: (typeof MARKET_SYMBOLS)[number], rangeKey: st
   const stepMs =
     rangeKey === '1H'
       ? 2 * 60 * 1000
-      : rangeKey === '1D'
-        ? 15 * 60 * 1000
-        : rangeKey === '1W'
-          ? 4 * 60 * 60 * 1000
-          : rangeKey === '1Y' || rangeKey === '5Y'
-            ? 7 * 24 * 60 * 60 * 1000
-            : 24 * 60 * 60 * 1000;
+      : rangeKey === '4H'
+        ? 4 * 60 * 60 * 1000
+        : rangeKey === '1D'
+          ? 15 * 60 * 1000
+          : rangeKey === '1W'
+            ? 4 * 60 * 60 * 1000
+            : rangeKey === '1Y' || rangeKey === '5Y'
+              ? 7 * 24 * 60 * 60 * 1000
+              : 24 * 60 * 60 * 1000;
 
   for (let i = cfg.pointsCount; i >= 0; i -= 1) {
     const stepIdx = cfg.pointsCount - i + 1;
@@ -799,9 +804,11 @@ function buildReferenceSeries(def: (typeof MARKET_SYMBOLS)[number], rangeKey: st
     const label =
       rangeKey === '1H' || rangeKey === '1D'
         ? dt.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
-        : rangeKey === '1Y' || rangeKey === '5Y'
-          ? dt.toLocaleDateString('en-US', { month: 'short', year: '2-digit' })
-          : dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+        : rangeKey === '4H'
+          ? `${dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} ${dt.toLocaleTimeString('en-US', { hour: '2-digit', hour12: false })}h`
+          : rangeKey === '1Y' || rangeKey === '5Y'
+            ? dt.toLocaleDateString('en-US', { month: 'short', year: '2-digit' })
+            : dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 
     const roundedOpen = Number(open.toFixed(def.decimals));
     const roundedHigh = Number(high.toFixed(def.decimals));
@@ -2344,9 +2351,11 @@ async function startServer() {
           const label =
             rangeKey === '1H' || rangeKey === '1D'
               ? dt.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
-              : rangeKey === '1Y' || rangeKey === '5Y'
-                ? dt.toLocaleDateString('en-US', { month: 'short', year: '2-digit' })
-                : dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+              : rangeKey === '4H'
+                ? `${dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} ${dt.toLocaleTimeString('en-US', { hour: '2-digit', hour12: false })}h`
+                : rangeKey === '1Y' || rangeKey === '5Y'
+                  ? dt.toLocaleDateString('en-US', { month: 'short', year: '2-digit' })
+                  : dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
           const roundedClose = Number(c.toFixed(def.decimals));
           candles.push({
             time: label,
@@ -2359,7 +2368,31 @@ async function startServer() {
           points.push({ time: label, price: roundedClose });
         }
       }
-      if (rangeKey === '1H' && candles.length > 30) {
+      if (rangeKey === '4H' && candles.length >= 8) {
+        const grouped: CandleEntry[] = [];
+        const groupedPoints: { time: string; price: number }[] = [];
+        for (let i = 0; i < candles.length; i += 4) {
+          const slice = candles.slice(i, i + 4);
+          if (slice.length === 0) continue;
+          const aggOpen = slice[0].open;
+          const aggClose = slice[slice.length - 1].close;
+          const aggHigh = Math.max(...slice.map((s) => s.high));
+          const aggLow = Math.min(...slice.map((s) => s.low));
+          const aggVol = slice.reduce((acc, s) => acc + (s.volume || 0), 0);
+          const aggLabel = slice[slice.length - 1].time;
+          grouped.push({
+            time: aggLabel,
+            open: Number(aggOpen.toFixed(def.decimals)),
+            high: Number(aggHigh.toFixed(def.decimals)),
+            low: Number(aggLow.toFixed(def.decimals)),
+            close: Number(aggClose.toFixed(def.decimals)),
+            volume: aggVol > 0 ? aggVol : undefined,
+          });
+          groupedPoints.push({ time: aggLabel, price: Number(aggClose.toFixed(def.decimals)) });
+        }
+        candles = grouped.slice(-40);
+        points = groupedPoints.slice(-40);
+      } else if (rangeKey === '1H' && candles.length > 30) {
         candles = candles.slice(-30);
         points = points.slice(-30);
       } else if (rangeKey === '5Y') {
