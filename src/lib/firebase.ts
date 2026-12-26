@@ -4,6 +4,7 @@ import {
   getAuth,
   signInWithPopup,
   signOut,
+  type User,
 } from 'firebase/auth';
 import {
   doc,
@@ -20,28 +21,66 @@ auth.useDeviceLanguage();
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
+let activeSignInPromise: Promise<User> | null = null;
+
+export function isRunningInIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
 export async function signInWithGoogle() {
-  const result = await signInWithPopup(auth, googleProvider);
-  return result.user;
+  if (activeSignInPromise) {
+    return activeSignInPromise;
+  }
+  const run = signInWithPopup(auth, googleProvider)
+    .then((result) => result.user)
+    .finally(() => {
+      activeSignInPromise = null;
+    });
+  activeSignInPromise = run;
+  return run;
+}
+
+export function resetSignInAttempt(): void {
+  activeSignInPromise = null;
+}
+
+export function getAuthErrorCode(error: unknown): string {
+  return typeof error === 'object' && error !== null && 'code' in error
+    ? String((error as { code?: unknown }).code || '')
+    : '';
 }
 
 export function getAuthErrorMessage(error: unknown): string {
-  const code =
-    typeof error === 'object' && error !== null && 'code' in error
-      ? String((error as { code?: unknown }).code || '')
-      : '';
+  const code = getAuthErrorCode(error);
+  const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
   switch (code) {
     case 'auth/popup-blocked':
-      return 'Sign-in popup was blocked by your browser. Allow popups for this site or open it in a new tab.';
+      return 'Your browser blocked the Google sign-in popup. Allow popups for this site, or click "Open in New Tab" below to sign in directly.';
     case 'auth/popup-closed-by-user':
+      return 'The Google sign-in window was closed before finishing. Click "Continue with Google" to try again.';
     case 'auth/cancelled-popup-request':
-      return 'Sign-in window was closed before completing login.';
+      return 'A previous sign-in attempt was cancelled. Click "Continue with Google" once to open a single sign-in window.';
     case 'auth/unauthorized-domain':
-      return 'This domain is not authorized in Firebase Authentication. Add it under Authorized Domains in the Firebase console.';
+      return `The domain "${host}" is not authorized in Firebase Authentication. Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains.`;
     case 'auth/operation-not-allowed':
-      return 'Google Sign-In is disabled in this Firebase project. Enable it under Authentication → Sign-in method.';
+      return 'Google Sign-In is currently disabled in Firebase Authentication. Enable Google under Authentication → Sign-in method.';
     case 'auth/network-request-failed':
-      return 'Network error during sign-in. Please check your connection and try again.';
+      return 'Unable to reach Google Sign-In due to a network or ad-blocker issue. Check your connection, disable strict blockers for this site, and retry.';
+    case 'auth/web-storage-unsupported':
+      return 'Browser storage or cookies are blocked in this window. Enable cookies/storage or open MaximeFX in a standard browser tab.';
+    case 'auth/too-many-requests':
+      return 'Too many sign-in attempts in a short time. Please wait a minute before trying again.';
+    case 'auth/user-disabled':
+      return 'This account has been disabled. Contact support if you believe this is a mistake.';
+    case 'auth/account-exists-with-different-credential':
+      return 'An account already exists with this email using a different sign-in provider.';
+    case 'auth/internal-error':
+      return 'Google Sign-In returned an internal error. Refresh or open MaximeFX in a full browser tab and try again.';
     default:
       return error instanceof Error && error.message
         ? error.message

@@ -36,7 +36,16 @@ export interface CandlePoint {
   volume?: number;
 }
 
-export type ChartTimeframe = '1H' | '1D' | '1W' | '1M' | '3M' | '1Y';
+export type ChartTimeframe = '1H' | '1D' | '1W' | '1M' | '3M' | '1Y' | '5Y';
+
+export interface MemberAuditEvent {
+  id: string;
+  timestamp: string;
+  event: string;
+  ip: string;
+  route: string;
+  detail?: string;
+}
 
 export interface MarketChartResponse {
   symbol: string;
@@ -132,4 +141,12 @@ export interface DownloadHistoryRecord {
 }
 
 export type AppView = 'store' | 'dashboard';
-export type DashboardTab = 'overview' | 'software' | 'indicators' | 'licenses' | 'markets' | 'billing';
+export type DashboardTab =
+  | 'overview'
+  | 'software'
+  | 'indicators'
+  | 'licenses'
+  | 'markets'
+  | 'calculator'
+  | 'webhooks'
+  | 'billing';

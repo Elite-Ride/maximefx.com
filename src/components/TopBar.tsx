@@ -11,6 +11,7 @@ interface TopBarProps {
   onOpenCart: () => void;
   user: User | null;
   onSignIn: () => void;
+  onOpenWebhooks?: () => void;
 }
 
 export function TopBar({
@@ -20,6 +21,7 @@ export function TopBar({
   onOpenCart,
   user,
   onSignIn,
+  onOpenWebhooks,
 }: TopBarProps) {
   const { locale, setLocale, t } = useI18n();
   const [langOpen, setLangOpen] = useState(false);
@@ -124,6 +126,15 @@ export function TopBar({
           >
             {t.nav.cart} ({cartCount})
           </button>
+          {onOpenWebhooks && (
+            <button
+              type="button"
+              onClick={onOpenWebhooks}
+              className="hover:text-[#14B87A] transition-colors whitespace-nowrap shrink-0"
+            >
+              Webhooks
+            </button>
+          )}
         </nav>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -263,6 +274,18 @@ export function TopBar({
               <span>{t.nav.cart}</span>
               <span className="font-mono text-xs text-[#14B87A]">({cartCount})</span>
             </button>
+            {onOpenWebhooks && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  onOpenWebhooks();
+                }}
+                className="w-full text-left px-3 py-2.5 rounded-md hover:bg-white/[0.06] text-[#14B87A]"
+              >
+                Webhook Inspector
+              </button>
+            )}
           </div>
         </nav>
       )}

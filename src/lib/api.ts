@@ -6,6 +6,7 @@ import type {
   IssuedLicensePayload,
   MarketChartResponse,
   MarketQuote,
+  MemberAuditEvent,
 } from '../types';
 import type { PlatformKey } from '../shared/catalog';
 
@@ -107,13 +108,24 @@ export interface WebhookInspectorEvent {
   payload: Record<string, unknown>;
 }
 
-export async function fetchWhopWebhookEvents(): Promise<{
+export type SimulatedWebhookEventType =
+  | 'payment.succeeded'
+  | 'subscription.renewed'
+  | 'membership.activated'
+  | 'payment.failed'
+  | 'refund.created';
+
+export async function fetchWhopWebhookEvents(
+  scope: 'mine' | 'all' = 'mine',
+): Promise<{
   webhookConfigured: boolean;
   webhookEndpoint: string;
   environment: 'sandbox' | 'production';
+  isAdmin: boolean;
+  scope: 'mine' | 'all';
   events: WebhookInspectorEvent[];
 }> {
-  const res = await fetchAuthed('/api/webhooks/whop/events');
+  const res = await fetchAuthed(`/api/webhooks/whop/events?scope=${encodeURIComponent(scope)}`);
   if (!res.ok) {
     const errData = await parseJsonSafe<{ error?: string }>(res, 'Unable to load webhook event log.').catch(() => ({} as { error?: string }));
     throw new Error(errData.error || 'Unable to load webhook event log.');
@@ -121,12 +133,78 @@ export async function fetchWhopWebhookEvents(): Promise<{
   return parseJsonSafe(res, 'Unable to load webhook event log.');
 }
 
+export async function subscribeWhopWebhookStream(params: {
+  scope: 'mine' | 'all';
+  signal: AbortSignal;
+  onConnected?: (meta: { isAdmin: boolean; scope: 'mine' | 'all' }) => void;
+  onEvent: (entry: WebhookInspectorEvent) => void;
+}): Promise<void> {
+  const headers = await authHeaders(false);
+  const res = await fetch(
+    `/api/webhooks/whop/stream?scope=${encodeURIComponent(params.scope)}`,
+    {
+      method: 'GET',
+      headers: {
+        ...headers,
+        Accept: 'text/event-stream',
+      },
+      signal: params.signal,
+    },
+  );
+  if (!res.ok || !res.body) {
+    throw new Error('Unable to open live webhook stream.');
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let boundary = buffer.indexOf('\n\n');
+    while (boundary !== -1) {
+      const chunk = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      boundary = buffer.indexOf('\n\n');
+
+      const lines = chunk.split('\n');
+      let eventName = 'message';
+      let dataLine = '';
+      for (const line of lines) {
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLine += line.slice(5).trim();
+        }
+      }
+      if (!dataLine) continue;
+      try {
+        const parsed = JSON.parse(dataLine);
+        if (eventName === 'connected' && params.onConnected) {
+          params.onConnected({
+            isAdmin: Boolean(parsed.isAdmin),
+            scope: parsed.scope === 'all' ? 'all' : 'mine',
+          });
+        } else if (eventName === 'webhook' && parsed && typeof parsed.webhookId === 'string') {
+          params.onEvent(parsed as WebhookInspectorEvent);
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    }
+  }
+}
+
 export async function simulateWhopWebhookEvent(params: {
-  eventType: 'payment.succeeded' | 'subscription.renewed' | 'membership.activated' | 'refund.created';
+  eventType: SimulatedWebhookEventType;
   productId: string;
   planType: 'monthly' | 'lifetime';
   cardLast4?: string;
   originalPaymentId?: string;
+  simulateInvalidSignature?: boolean;
 }): Promise<{
   ok: boolean;
   webhookId: string;
@@ -252,6 +330,162 @@ export async function requestVerifyHardware(params: {
     bindingSignature: string | null;
     reason: string;
     verifiedAt: string;
+  };
+}
+
+export interface HwidResetRequestRecord {
+  id: string;
+  licenseId: string;
+  productId: string;
+  productName: string;
+  uid: string;
+  email: string;
+  reason: string;
+  status: 'pending' | 'approved' | 'denied' | 'applied';
+  reviewerEmail?: string;
+  reviewNote?: string;
+  createdAt: string;
+  reviewedAt?: string;
+  appliedAt?: string;
+}
+
+export interface HwidResetLicenseState {
+  lastResetAt: string | null;
+  nextResetAvailableAt: string | null;
+  cooldownActive: boolean;
+  remainingMs: number;
+  resetCount: number;
+  latestRequest: HwidResetRequestRecord | null;
+}
+
+export interface HwidResetsSnapshot {
+  cooldownMs: number;
+  serverTime: string;
+  isAdmin: boolean;
+  statesByLicense: Record<string, HwidResetLicenseState>;
+  myRequests: HwidResetRequestRecord[];
+  adminRequests: HwidResetRequestRecord[];
+}
+
+export async function fetchHwidResets(): Promise<HwidResetsSnapshot> {
+  const res = await fetchAuthed('/api/licenses/hwid-resets');
+  const data = await parseJsonSafe<Partial<HwidResetsSnapshot> & { error?: string }>(
+    res,
+    'Unable to load hardware reset status.',
+  );
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to load hardware reset status.');
+  }
+  return {
+    cooldownMs: data.cooldownMs ?? 24 * 60 * 60 * 1000,
+    serverTime: data.serverTime || new Date().toISOString(),
+    isAdmin: Boolean(data.isAdmin),
+    statesByLicense: data.statesByLicense || {},
+    myRequests: Array.isArray(data.myRequests) ? data.myRequests : [],
+    adminRequests: Array.isArray(data.adminRequests) ? data.adminRequests : [],
+  };
+}
+
+export async function executeHwidReset(params: {
+  licenseId: string;
+  productId: string;
+  licenseKey: string;
+  keySignature: string;
+  planType: 'starter_trial' | 'monthly' | 'lifetime';
+}): Promise<{
+  ok: boolean;
+  usedApproval: boolean;
+  resetAt: string;
+  nextResetAvailableAt: string;
+  cooldownMs: number;
+  resetCount: number;
+}> {
+  const res = await fetchAuthed('/api/licenses/hwid-reset', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    usedApproval?: boolean;
+    resetAt?: string;
+    nextResetAvailableAt?: string;
+    cooldownMs?: number;
+    resetCount?: number;
+    error?: string;
+  }>(res, 'Unable to reset hardware bindings.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to reset hardware bindings.');
+  }
+  return {
+    ok: Boolean(data.ok),
+    usedApproval: Boolean(data.usedApproval),
+    resetAt: data.resetAt || new Date().toISOString(),
+    nextResetAvailableAt: data.nextResetAvailableAt || new Date().toISOString(),
+    cooldownMs: data.cooldownMs ?? 24 * 60 * 60 * 1000,
+    resetCount: data.resetCount ?? 1,
+  };
+}
+
+export async function submitHwidResetRequest(params: {
+  licenseId: string;
+  productId: string;
+  productName: string;
+  licenseKey: string;
+  keySignature: string;
+  planType: 'starter_trial' | 'monthly' | 'lifetime';
+  reason: string;
+}): Promise<{ ok: boolean; request: HwidResetRequestRecord }> {
+  const res = await fetchAuthed('/api/licenses/hwid-reset-requests', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    request?: HwidResetRequestRecord;
+    error?: string;
+  }>(res, 'Unable to submit reset approval request.');
+  if (!res.ok || !data.request) {
+    throw new Error(data.error || 'Unable to submit reset approval request.');
+  }
+  return { ok: true, request: data.request };
+}
+
+export async function decideHwidResetRequest(
+  requestId: string,
+  decision: 'approved' | 'denied',
+  reviewNote?: string,
+): Promise<{ ok: boolean; request: HwidResetRequestRecord }> {
+  const res = await fetchAuthed(`/api/licenses/hwid-reset-requests/${encodeURIComponent(requestId)}/decision`, {
+    method: 'POST',
+    body: JSON.stringify({ decision, reviewNote }),
+  });
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    request?: HwidResetRequestRecord;
+    error?: string;
+  }>(res, 'Unable to record approval decision.');
+  if (!res.ok || !data.request) {
+    throw new Error(data.error || 'Unable to record approval decision.');
+  }
+  return { ok: true, request: data.request };
+}
+
+export async function fetchMemberAuditLogs(): Promise<{
+  events: MemberAuditEvent[];
+  fetchedAt: string;
+}> {
+  const res = await fetchAuthed('/api/licenses/audit-logs');
+  const data = await parseJsonSafe<{
+    events?: MemberAuditEvent[];
+    fetchedAt?: string;
+    error?: string;
+  }>(res, 'Unable to load license audit logs.');
+  if (!res.ok) {
+    throw new Error(data?.error || 'Unable to load license audit logs.');
+  }
+  return {
+    events: Array.isArray(data.events) ? data.events : [],
+    fetchedAt: data.fetchedAt || new Date().toISOString(),
   };
 }
 

@@ -37,6 +37,7 @@ import {
   applySecurityHeaders,
   createRateLimiter,
   getRecentSecurityEvents,
+  getSecurityEventsForUser,
   recordSecurityEvent,
 } from './server/security.ts';
 
@@ -427,11 +428,37 @@ const refundedPaymentRefs = new Map<string, string[]>();
 const webhookEventLog: WebhookEventLogEntry[] = [];
 const MAX_WEBHOOK_LOGS = 80;
 
+interface WebhookSseClient {
+  uid: string;
+  isAdmin: boolean;
+  scope: 'mine' | 'all';
+  res: Response;
+}
+
+const webhookSseClients = new Set<WebhookSseClient>();
+const MAX_WEBHOOK_SSE_CLIENTS = 50;
+
+function broadcastWebhookEvent(entry: WebhookEventLogEntry) {
+  if (webhookSseClients.size === 0) return;
+  const serialized = `event: webhook\ndata: ${JSON.stringify(entry)}\n\n`;
+  for (const client of webhookSseClients) {
+    const allowed =
+      (client.isAdmin && client.scope === 'all') || entry.uid === client.uid;
+    if (!allowed) continue;
+    try {
+      client.res.write(serialized);
+    } catch {
+      webhookSseClients.delete(client);
+    }
+  }
+}
+
 function appendWebhookLog(entry: WebhookEventLogEntry) {
   webhookEventLog.unshift(entry);
   if (webhookEventLog.length > MAX_WEBHOOK_LOGS) {
     webhookEventLog.length = MAX_WEBHOOK_LOGS;
   }
+  broadcastWebhookEvent(entry);
 }
 
 function parseWhopAmountCents(data: Record<string, unknown>): number | undefined {
@@ -705,6 +732,7 @@ const RANGE_MAP: Record<string, { yahooRange: string; yahooInterval: string; poi
   '1M': { yahooRange: '1mo', yahooInterval: '1d', pointsCount: 24 },
   '3M': { yahooRange: '3mo', yahooInterval: '1d', pointsCount: 40 },
   '1Y': { yahooRange: '1y', yahooInterval: '1wk', pointsCount: 52 },
+  '5Y': { yahooRange: '5y', yahooInterval: '1wk', pointsCount: 260 },
 };
 
 interface CandleEntry {
@@ -735,8 +763,13 @@ function buildReferenceSeries(def: (typeof MARKET_SYMBOLS)[number], rangeKey: st
             ? 0.009
             : rangeKey === '1Y'
               ? 0.022
-              : 0.011;
-  let prevClose = def.baseFallback * (0.985 + deterministicWave(seed, 0) * 0.03);
+              : rangeKey === '5Y'
+                ? 0.025
+                : 0.011;
+  let prevClose =
+    rangeKey === '5Y'
+      ? def.baseFallback * (0.72 + deterministicWave(seed, 0) * 0.25)
+      : def.baseFallback * (0.985 + deterministicWave(seed, 0) * 0.03);
   const now = Date.now();
   const stepMs =
     rangeKey === '1H'
@@ -745,7 +778,7 @@ function buildReferenceSeries(def: (typeof MARKET_SYMBOLS)[number], rangeKey: st
         ? 15 * 60 * 1000
         : rangeKey === '1W'
           ? 4 * 60 * 60 * 1000
-          : rangeKey === '1Y'
+          : rangeKey === '1Y' || rangeKey === '5Y'
             ? 7 * 24 * 60 * 60 * 1000
             : 24 * 60 * 60 * 1000;
 
@@ -754,16 +787,17 @@ function buildReferenceSeries(def: (typeof MARKET_SYMBOLS)[number], rangeKey: st
     const dt = new Date(now - i * stepMs);
     const open = prevClose;
     const bodyDelta = (deterministicWave(seed, stepIdx) - 0.485) * volatility * 2;
-    const close = Math.max(open * (1 + bodyDelta), def.baseFallback * 0.8);
+    const floorMult = rangeKey === '5Y' ? 0.45 : 0.8;
+    const close = Math.max(open * (1 + bodyDelta), def.baseFallback * floorMult);
     const upperWick = deterministicWave(seed + 31, stepIdx) * volatility * 0.9 * open;
     const lowerWick = deterministicWave(seed + 71, stepIdx) * volatility * 0.9 * open;
     const high = Math.max(open, close) + upperWick;
-    const low = Math.max(Math.min(open, close) - lowerWick, def.baseFallback * 0.78);
+    const low = Math.max(Math.min(open, close) - lowerWick, def.baseFallback * (floorMult - 0.03));
 
     const label =
       rangeKey === '1H' || rangeKey === '1D'
         ? dt.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
-        : rangeKey === '1Y'
+        : rangeKey === '1Y' || rangeKey === '5Y'
           ? dt.toLocaleDateString('en-US', { month: 'short', year: '2-digit' })
           : dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 
@@ -928,7 +962,7 @@ async function startServer() {
   const licenseRateLimit = createRateLimiter({ name: 'license', windowMs: 60_000, maxRequests: 30 });
   const downloadRateLimit = createRateLimiter({ name: 'download', windowMs: 60_000, maxRequests: 20 });
   const webhookRateLimit = createRateLimiter({ name: 'webhook', windowMs: 60_000, maxRequests: 120 });
-  const webhookInspectLimit = createRateLimiter({ name: 'webhook-inspect', windowMs: 60_000, maxRequests: 30 });
+  const webhookInspectLimit = createRateLimiter({ name: 'webhook-inspect', windowMs: 60_000, maxRequests: 60 });
   const marketRateLimit = createRateLimiter({ name: 'market', windowMs: 60_000, maxRequests: 120 });
   const apiGeneralLimit = createRateLimiter({ name: 'api-general', windowMs: 60_000, maxRequests: 240 });
 
@@ -941,6 +975,7 @@ async function startServer() {
   app.use('/api/indicators/download', downloadRateLimit);
   app.use('/api/webhooks/whop/events', webhookInspectLimit);
   app.use('/api/webhooks/whop/simulate', webhookInspectLimit);
+  app.use('/api/webhooks/whop/stream', webhookInspectLimit);
   app.use('/api/webhooks', webhookRateLimit);
   app.use('/api/market', marketRateLimit);
 
@@ -951,7 +986,7 @@ async function startServer() {
     simulated: boolean;
   }): {
     eventType: string;
-    action: 'renewal' | 'refund' | 'fulfillment' | 'logged';
+    action: 'renewal' | 'refund' | 'fulfillment' | 'failed' | 'logged';
     outcome: string;
     logEntry: WebhookEventLogEntry;
   } {
@@ -1028,14 +1063,19 @@ async function startServer() {
       eventType === 'membership.renewed' ||
       ((eventType === 'payment.succeeded' || eventType === 'invoice.paid') &&
         billingReason === 'subscription_cycle');
+    const isFailedPayment =
+      eventType === 'payment.failed' ||
+      eventType === 'invoice.payment_failed' ||
+      status === 'failed';
     const isPaidOrActivated =
-      eventType === 'payment.succeeded' ||
-      eventType === 'invoice.paid' ||
-      eventType === 'membership.activated' ||
-      eventType === 'membership.went_valid' ||
-      isRenewal;
+      !isFailedPayment &&
+      (eventType === 'payment.succeeded' ||
+        eventType === 'invoice.paid' ||
+        eventType === 'membership.activated' ||
+        eventType === 'membership.went_valid' ||
+        isRenewal);
 
-    let action: 'renewal' | 'refund' | 'fulfillment' | 'logged' = 'logged';
+    let action: 'renewal' | 'refund' | 'fulfillment' | 'failed' | 'logged' = 'logged';
     let outcome = 'Recorded (no license mutation required)';
 
     if (isRefundPayload && /^[a-zA-Z0-9_-]+$/.test(uid) && externalRef) {
@@ -1043,6 +1083,21 @@ async function startServer() {
       recordRefund(uid, targetRef);
       action = 'refund';
       outcome = `Refund processed — license marked revoked for ${targetRef}`;
+      recordSecurityEvent({
+        event: 'webhook.refund',
+        uid,
+        route: '/api/webhooks/whop',
+        detail: `${eventType} (${targetRef})${params.simulated ? ' [simulated]' : ''}`,
+      });
+    } else if (isFailedPayment) {
+      action = 'failed';
+      outcome = 'Payment failed — no license granted (retry/dunning required)';
+      recordSecurityEvent({
+        event: 'checkout.failed',
+        uid: /^[a-zA-Z0-9_-]+$/.test(uid) ? uid : undefined,
+        route: '/api/webhooks/whop',
+        detail: `${eventType} (${externalRef || 'no-id'})${params.simulated ? ' [simulated]' : ''}`,
+      });
     } else if (isPaidOrActivated && /^[a-zA-Z0-9_-]+$/.test(uid) && items) {
       const fulfillment = buildFulfillmentFromItems({
         externalRef,
@@ -1059,6 +1114,12 @@ async function startServer() {
       outcome = isRenewal
         ? `Subscription renewed (+30 days) — ${fulfillment.licenses.length} key(s) synced`
         : `Fulfilled ${fulfillment.licenses.length} signed license key(s)`;
+      recordSecurityEvent({
+        event: 'webhook.verified',
+        uid,
+        route: '/api/webhooks/whop',
+        detail: `${eventType} (${externalRef})${params.simulated ? ' [simulated]' : ''}`,
+      });
     } else if (isPaidOrActivated && (!uid || !items)) {
       outcome = 'Verified event logged (missing metadata.uid or metadata.items)';
     }
@@ -1072,8 +1133,10 @@ async function startServer() {
       amountCents: amountTotalCents,
       currency,
       cardLast4,
-      status: status || (isRefundPayload ? 'refunded' : 'paid'),
-      substatus: substatus || (isRefundPayload ? 'refunded' : 'succeeded'),
+      status: status || (isRefundPayload ? 'refunded' : isFailedPayment ? 'failed' : 'paid'),
+      substatus:
+        substatus ||
+        (isRefundPayload ? 'refunded' : isFailedPayment ? 'card_declined' : 'succeeded'),
       signatureVerified: params.signatureVerified,
       simulated: params.simulated,
       outcome,
@@ -1086,7 +1149,9 @@ async function startServer() {
 
   const WHOP_SUPPORTED_EVENTS = [
     'payment.succeeded',
+    'payment.failed',
     'invoice.paid',
+    'invoice.payment_failed',
     'subscription.renewed',
     'membership.renewed',
     'membership.activated',
@@ -1517,6 +1582,15 @@ async function startServer() {
     });
   });
 
+  app.get('/api/licenses/audit-logs', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+    res.json({
+      events: getSecurityEventsForUser(caller.uid, 120),
+      fetchedAt: new Date().toISOString(),
+    });
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ status: 'ok', brand: 'MaximeFX', time: new Date().toISOString() });
   });
@@ -1592,32 +1666,89 @@ async function startServer() {
     }
   });
 
-  // Member Webhook Inspector: list events strictly scoped to the signed-in user
+  // Member & Admin Webhook Inspector: members strictly see their own events;
+  // verified admins can inspect all workspace webhook deliveries with ?scope=all.
   app.get('/api/webhooks/whop/events', async (req: Request, res: Response) => {
     const caller = await verifyBearerUser(req, res);
     if (!caller) return;
-    const events = webhookEventLog.filter((entry) => entry.uid === caller.uid);
+    const isAdmin = Boolean(caller.emailVerified && ADMIN_EMAILS.has(caller.email.toLowerCase()));
+    const requestedScope = String(req.query.scope || '').toLowerCase();
+    const scope: 'mine' | 'all' = isAdmin && requestedScope === 'all' ? 'all' : 'mine';
+    const events =
+      scope === 'all'
+        ? webhookEventLog
+        : webhookEventLog.filter((entry) => entry.uid === caller.uid);
     res.json({
       webhookConfigured: Boolean(WHOP_WEBHOOK_SECRET),
       webhookEndpoint: '/api/webhooks/whop',
       environment: WHOP_ENVIRONMENT,
+      isAdmin,
+      scope,
       events,
     });
   });
 
-  // Member Webhook Simulator: constructs an authentic Whop Payment v1 payload,
+  // Real-time Server-Sent Events stream for live webhook deliveries (Bearer auth via fetch stream)
+  app.get('/api/webhooks/whop/stream', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+    if (webhookSseClients.size >= MAX_WEBHOOK_SSE_CLIENTS) {
+      res.status(503).json({ error: 'Too many active webhook stream listeners.' });
+      return;
+    }
+
+    const isAdmin = Boolean(caller.emailVerified && ADMIN_EMAILS.has(caller.email.toLowerCase()));
+    const requestedScope = String(req.query.scope || '').toLowerCase();
+    const scope: 'mine' | 'all' = isAdmin && requestedScope === 'all' ? 'all' : 'mine';
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const client: WebhookSseClient = { uid: caller.uid, isAdmin, scope, res };
+    webhookSseClients.add(client);
+
+    res.write(
+      `event: connected\ndata: ${JSON.stringify({
+        ok: true,
+        isAdmin,
+        scope,
+        connectedAt: new Date().toISOString(),
+      })}\n\n`,
+    );
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        webhookSseClients.delete(client);
+      }
+    }, 20_000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      webhookSseClients.delete(client);
+    });
+  });
+
+  // Member & Admin Webhook Simulator: constructs an authentic Whop Payment v1 payload,
   // signs it with Standard Webhooks HMAC-SHA256, verifies the signature, and runs fulfillment.
   const simulateWebhookSchema = z.object({
     eventType: z.enum([
       'payment.succeeded',
       'subscription.renewed',
       'membership.activated',
+      'payment.failed',
       'refund.created',
     ]),
     productId: z.string().min(1).max(64).default('equities-desk'),
     planType: z.enum(['monthly', 'lifetime']).default('monthly'),
     cardLast4: z.string().regex(/^[0-9]{4}$/).optional(),
     originalPaymentId: z.string().max(80).optional(),
+    simulateInvalidSignature: z.boolean().optional(),
   });
 
   app.post('/api/webhooks/whop/simulate', async (req: Request, res: Response) => {
@@ -1629,7 +1760,14 @@ async function startServer() {
       return;
     }
 
-    const { eventType, productId, planType, cardLast4, originalPaymentId } = parsed.data;
+    const {
+      eventType,
+      productId,
+      planType,
+      cardLast4,
+      originalPaymentId,
+      simulateInvalidSignature,
+    } = parsed.data;
     const product = getProductById(productId);
     const indicator = !product ? indicatorAllowlist.get(productId) : undefined;
     if (!product && !indicator) {
@@ -1646,6 +1784,7 @@ async function startServer() {
     const unitDollars = (unitCents / 100).toFixed(2);
     const isRefund = eventType === 'refund.created';
     const isRenewal = eventType === 'subscription.renewed';
+    const isFailed = eventType === 'payment.failed';
     const paymentId =
       isRefund && originalPaymentId ? originalPaymentId : makeSafeId('pay');
     const webhookId = `msg_${crypto.randomBytes(10).toString('hex')}`;
@@ -1664,7 +1803,7 @@ async function startServer() {
         account_id: WHOP_COMPANY_ID && WHOP_COMPANY_ID.startsWith('biz_') ? WHOP_COMPANY_ID : 'biz_sandbox_demo',
         amount_charged: { amount: unitDollars, currency: 'usd', decimals: 2, display_decimals: 2 },
         amount_after_fees: {
-          amount: ((unitCents * 0.96) / 100).toFixed(2),
+          amount: isFailed ? '0.00' : ((unitCents * 0.96) / 100).toFixed(2),
           currency: 'usd',
           decimals: 2,
           display_decimals: 2,
@@ -1702,15 +1841,15 @@ async function startServer() {
           original_payment_id: isRefund ? paymentId : undefined,
           items: JSON.stringify([{ productId, planType }]),
         },
-        paid_at: nowIso,
+        paid_at: isFailed ? null : nowIso,
         payment_instrument: {
           card: {
             brand: 'visa',
-            last4: cardLast4 || '4242',
+            last4: cardLast4 || (isFailed ? '0341' : '4242'),
             exp_month: 12,
             exp_year: 2034,
           },
-          display_name: `Visa •••• ${cardLast4 || '4242'}`,
+          display_name: `Visa •••• ${cardLast4 || (isFailed ? '0341' : '4242')}`,
           payment_method_type: 'card',
         },
         payment_method_type: 'card',
@@ -1721,11 +1860,12 @@ async function startServer() {
           display_decimals: 2,
         },
         refunded_at: isRefund ? nowIso : null,
-        risk_score: 12,
-        status: isRefund ? 'refunded' : 'paid',
-        substatus: isRefund ? 'refunded' : 'succeeded',
+        risk_score: isFailed ? 74 : 12,
+        status: isRefund ? 'refunded' : isFailed ? 'failed' : 'paid',
+        substatus: isRefund ? 'refunded' : isFailed ? 'card_declined' : 'succeeded',
+        failure_message: isFailed ? 'Issuer declined transaction (simulated test).' : undefined,
         subtotal: { amount: unitDollars, currency: 'usd', decimals: 2, display_decimals: 2 },
-        three_ds_verified: true,
+        three_ds_verified: !isFailed,
         total: { amount: unitDollars, currency: 'usd', decimals: 2, display_decimals: 2 },
         usd_total: { amount: unitDollars, currency: 'usd', decimals: 2, display_decimals: 2 },
         user: {
@@ -1735,7 +1875,7 @@ async function startServer() {
         verification_checks: {
           address_line1: 'PASS',
           card_holder_name: 'PASS',
-          card_security_code: 'PASS',
+          card_security_code: isFailed ? 'FAIL' : 'PASS',
           zip_code: 'PASS',
         },
         checkout_surface: 'embedded_checkout',
@@ -1749,7 +1889,9 @@ async function startServer() {
       .createHmac('sha256', signingKey)
       .update(`${webhookId}.${webhookTimestamp}.${rawBody.toString('utf8')}`)
       .digest('base64');
-    const webhookSignature = `v1,${expectedSig}`;
+    const webhookSignature = simulateInvalidSignature
+      ? `v1,${Buffer.from('tampered_signature_test').toString('base64')}`
+      : `v1,${expectedSig}`;
 
     const signatureVerified = verifyWhopWebhookSignature({
       rawBody,
@@ -1758,6 +1900,43 @@ async function startServer() {
       webhookSignature,
       secret: signingKey,
     });
+
+    // If signature fails (e.g. intentional tampered-HMAC test), log rejection without mutating licenses
+    if (!signatureVerified) {
+      recordSecurityEvent({
+        event: 'webhook.invalid_signature',
+        req,
+        uid: caller.uid,
+        detail: `Simulated invalid HMAC for ${webhookId}`,
+      });
+      const rejectedEntry: WebhookEventLogEntry = {
+        webhookId,
+        uid: caller.uid,
+        eventType,
+        billingReason,
+        paymentId,
+        amountCents: unitCents,
+        currency: 'USD',
+        cardLast4: cardLast4 || '4242',
+        status: 'rejected',
+        substatus: 'invalid_signature',
+        signatureVerified: false,
+        simulated: true,
+        outcome: 'Rejected (invalid HMAC-SHA256 signature) — no license mutation performed',
+        receivedAt: nowIso,
+        payload,
+      };
+      appendWebhookLog(rejectedEntry);
+      res.json({
+        ok: true,
+        webhookId,
+        signatureVerified: false,
+        eventType,
+        outcome: rejectedEntry.outcome,
+        event: rejectedEntry,
+      });
+      return;
+    }
 
     const result = handleVerifiedWhopPayload({
       webhookId,
@@ -1845,7 +2024,9 @@ async function startServer() {
           const label =
             rangeKey === '1H' || rangeKey === '1D'
               ? dt.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
-              : dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+              : rangeKey === '1Y' || rangeKey === '5Y'
+                ? dt.toLocaleDateString('en-US', { month: 'short', year: '2-digit' })
+                : dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
           const roundedClose = Number(c.toFixed(def.decimals));
           candles.push({
             time: label,
@@ -1861,6 +2042,11 @@ async function startServer() {
       if (rangeKey === '1H' && candles.length > 30) {
         candles = candles.slice(-30);
         points = points.slice(-30);
+      } else if (rangeKey === '5Y') {
+        if (candles.length > 265) {
+          candles = candles.slice(-265);
+          points = points.slice(-265);
+        }
       } else if (candles.length > 48) {
         // Keep mini chart crisp and readable
         const step = Math.ceil(candles.length / 40);
@@ -2076,6 +2262,317 @@ async function startServer() {
       verifiedAt: new Date().toISOString(),
     });
   });
+
+  // Self-service HWID Reset Cooldown Timer & Admin Approval Workflow (server-authoritative)
+  const HWID_RESET_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+  const MAX_HWID_RESET_REQUESTS = 200;
+
+  interface HwidResetHistoryEntry {
+    lastResetAt: number;
+    uid: string;
+    resetCount: number;
+  }
+
+  interface HwidResetRequestRecord {
+    id: string;
+    licenseId: string;
+    productId: string;
+    productName: string;
+    uid: string;
+    email: string;
+    reason: string;
+    status: 'pending' | 'approved' | 'denied' | 'applied';
+    reviewerEmail?: string;
+    reviewNote?: string;
+    createdAt: string;
+    reviewedAt?: string;
+    appliedAt?: string;
+  }
+
+  const hwidResetHistory = new Map<string, HwidResetHistoryEntry>();
+  const hwidResetRequests: HwidResetRequestRecord[] = [];
+  const hwidResetRateLimit = createRateLimiter({
+    name: 'hwid-reset',
+    windowMs: 60_000,
+    maxRequests: 20,
+    message: 'Too many hardware reset requests. Please wait a minute and try again.',
+  });
+
+  const hwidResetActionSchema = z.object({
+    licenseId: z.string().min(1).max(128),
+    productId: z.string().min(1).max(64),
+    licenseKey: z.string().min(18).max(24),
+    keySignature: z.string().min(16).max(128),
+    planType: z.enum(['starter_trial', 'monthly', 'lifetime']),
+  });
+
+  const hwidResetRequestSchema = hwidResetActionSchema.extend({
+    productName: z.string().trim().min(1).max(120),
+    reason: z.string().trim().min(8).max(300),
+  });
+
+  const hwidResetDecisionSchema = z.object({
+    decision: z.enum(['approved', 'denied']),
+    reviewNote: z.string().trim().max(240).optional(),
+  });
+
+  function isCallerAdmin(caller: VerifiedCaller): boolean {
+    return caller.emailVerified && ADMIN_EMAILS.has(caller.email.toLowerCase());
+  }
+
+  app.get('/api/licenses/hwid-resets', hwidResetRateLimit, async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+
+    const now = Date.now();
+    const statesByLicense: Record<
+      string,
+      {
+        lastResetAt: string | null;
+        nextResetAvailableAt: string | null;
+        cooldownActive: boolean;
+        remainingMs: number;
+        resetCount: number;
+        latestRequest: HwidResetRequestRecord | null;
+      }
+    > = {};
+
+    const relevantLicenseIds = new Set<string>();
+    for (const [licId, hist] of hwidResetHistory.entries()) {
+      if (hist.uid === caller.uid) relevantLicenseIds.add(licId);
+    }
+    const myRequests = hwidResetRequests.filter((r) => r.uid === caller.uid);
+    for (const r of myRequests) {
+      relevantLicenseIds.add(r.licenseId);
+    }
+
+    for (const licId of relevantLicenseIds) {
+      const hist = hwidResetHistory.get(licId);
+      const isOwnedHist = hist && hist.uid === caller.uid ? hist : undefined;
+      const nextMs = isOwnedHist ? isOwnedHist.lastResetAt + HWID_RESET_COOLDOWN_MS : 0;
+      const remainingMs = isOwnedHist ? Math.max(0, nextMs - now) : 0;
+      const latestRequest = myRequests.find((r) => r.licenseId === licId) || null;
+      statesByLicense[licId] = {
+        lastResetAt: isOwnedHist ? new Date(isOwnedHist.lastResetAt).toISOString() : null,
+        nextResetAvailableAt: remainingMs > 0 ? new Date(nextMs).toISOString() : null,
+        cooldownActive: remainingMs > 0,
+        remainingMs,
+        resetCount: isOwnedHist ? isOwnedHist.resetCount : 0,
+        latestRequest,
+      };
+    }
+
+    const admin = isCallerAdmin(caller);
+    res.json({
+      cooldownMs: HWID_RESET_COOLDOWN_MS,
+      serverTime: new Date(now).toISOString(),
+      isAdmin: admin,
+      statesByLicense,
+      myRequests: myRequests.slice(0, 50),
+      adminRequests: admin ? hwidResetRequests.slice(0, 100) : [],
+    });
+  });
+
+  app.post('/api/licenses/hwid-reset', hwidResetRateLimit, async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+
+    const parsed = hwidResetActionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid hardware reset payload.' });
+      return;
+    }
+
+    const sigValid = verifyLicenseSignature({
+      uid: caller.uid,
+      productId: parsed.data.productId,
+      licenseKey: parsed.data.licenseKey,
+      planType: parsed.data.planType,
+      keySignature: parsed.data.keySignature,
+    });
+    if (!sigValid) {
+      res.status(403).json({ error: 'License key signature verification failed.' });
+      return;
+    }
+
+    const now = Date.now();
+    const existingHist = hwidResetHistory.get(parsed.data.licenseId);
+    const ownedHist = existingHist && existingHist.uid === caller.uid ? existingHist : undefined;
+    const nextMs = ownedHist ? ownedHist.lastResetAt + HWID_RESET_COOLDOWN_MS : 0;
+    const remainingMs = ownedHist ? Math.max(0, nextMs - now) : 0;
+
+    const approvedReq = hwidResetRequests.find(
+      (r) =>
+        r.uid === caller.uid &&
+        r.licenseId === parsed.data.licenseId &&
+        r.status === 'approved',
+    );
+
+    if (remainingMs > 0 && !approvedReq) {
+      res.status(429).json({
+        error: 'Self-service reset cooldown is still active. Submit an approval request below for an early reset.',
+        nextResetAvailableAt: new Date(nextMs).toISOString(),
+        remainingMs,
+      });
+      return;
+    }
+
+    if (hwidResetHistory.size > 5000) {
+      const oldestKey = hwidResetHistory.keys().next().value;
+      if (oldestKey) hwidResetHistory.delete(oldestKey);
+    }
+
+    const resetCount = (ownedHist?.resetCount || 0) + 1;
+    hwidResetHistory.set(parsed.data.licenseId, {
+      lastResetAt: now,
+      uid: caller.uid,
+      resetCount,
+    });
+
+    if (approvedReq) {
+      approvedReq.status = 'applied';
+      approvedReq.appliedAt = new Date(now).toISOString();
+    }
+
+    recordSecurityEvent({
+      event: approvedReq ? 'license.hwid_reset_approved' : 'license.hwid_reset',
+      req,
+      uid: caller.uid,
+      detail: approvedReq
+        ? `Applied approved early HWID reset (${parsed.data.productId})`
+        : `Self-service HWID reset #${resetCount} (${parsed.data.productId})`,
+    });
+
+    res.json({
+      ok: true,
+      usedApproval: Boolean(approvedReq),
+      resetAt: new Date(now).toISOString(),
+      nextResetAvailableAt: new Date(now + HWID_RESET_COOLDOWN_MS).toISOString(),
+      cooldownMs: HWID_RESET_COOLDOWN_MS,
+      resetCount,
+    });
+  });
+
+  app.post(
+    '/api/licenses/hwid-reset-requests',
+    hwidResetRateLimit,
+    async (req: Request, res: Response) => {
+      const caller = await verifyBearerUser(req, res);
+      if (!caller) return;
+
+      const parsed = hwidResetRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Please enter a brief reason (8–300 characters) for your early hardware reset request.',
+        });
+        return;
+      }
+
+      const sigValid = verifyLicenseSignature({
+        uid: caller.uid,
+        productId: parsed.data.productId,
+        licenseKey: parsed.data.licenseKey,
+        planType: parsed.data.planType,
+        keySignature: parsed.data.keySignature,
+      });
+      if (!sigValid) {
+        res.status(403).json({ error: 'License key signature verification failed.' });
+        return;
+      }
+
+      const duplicate = hwidResetRequests.find(
+        (r) =>
+          r.uid === caller.uid &&
+          r.licenseId === parsed.data.licenseId &&
+          (r.status === 'pending' || r.status === 'approved'),
+      );
+      if (duplicate) {
+        res.status(409).json({
+          error:
+            duplicate.status === 'approved'
+              ? 'An approved reset is already waiting for you. Click "Apply Approved Reset" to clear bound machines.'
+              : 'You already have a pending reset approval request for this license key.',
+        });
+        return;
+      }
+
+      const record: HwidResetRequestRecord = {
+        id: `hwr_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        licenseId: parsed.data.licenseId,
+        productId: parsed.data.productId,
+        productName: parsed.data.productName.slice(0, 120),
+        uid: caller.uid,
+        email: caller.email,
+        reason: parsed.data.reason.slice(0, 300),
+        status: 'pending',
+        createdAt: new Date().toISOString(),
+      };
+
+      hwidResetRequests.unshift(record);
+      if (hwidResetRequests.length > MAX_HWID_RESET_REQUESTS) {
+        hwidResetRequests.length = MAX_HWID_RESET_REQUESTS;
+      }
+
+      recordSecurityEvent({
+        event: 'license.hwid_reset_requested',
+        req,
+        uid: caller.uid,
+        detail: `Early HWID reset requested for ${parsed.data.productId}`,
+      });
+
+      res.status(201).json({ ok: true, request: record });
+    },
+  );
+
+  app.post(
+    '/api/licenses/hwid-reset-requests/:id/decision',
+    hwidResetRateLimit,
+    async (req: Request, res: Response) => {
+      const caller = await verifyBearerUser(req, res);
+      if (!caller) return;
+
+      if (!isCallerAdmin(caller)) {
+        res.status(403).json({ error: 'Administrator privileges are required to review reset requests.' });
+        return;
+      }
+
+      const parsed = hwidResetDecisionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid approval decision payload.' });
+        return;
+      }
+
+      const reqId = String(req.params.id || '').trim();
+      const target = hwidResetRequests.find((r) => r.id === reqId);
+      if (!target) {
+        res.status(404).json({ error: 'Reset approval request not found.' });
+        return;
+      }
+      if (target.status !== 'pending') {
+        res.status(409).json({ error: `This request has already been ${target.status}.` });
+        return;
+      }
+
+      target.status = parsed.data.decision;
+      target.reviewerEmail = caller.email;
+      if (parsed.data.reviewNote?.trim()) {
+        target.reviewNote = parsed.data.reviewNote.trim().slice(0, 240);
+      }
+      target.reviewedAt = new Date().toISOString();
+
+      recordSecurityEvent({
+        event:
+          parsed.data.decision === 'approved'
+            ? 'license.hwid_reset_approved'
+            : 'license.hwid_reset_denied',
+        req,
+        uid: target.uid,
+        detail: `Admin ${parsed.data.decision} HWID reset request ${target.id} (${target.productId})`,
+      });
+
+      res.json({ ok: true, request: target });
+    },
+  );
 
   app.get('/api/payments/fulfillments', async (req: Request, res: Response) => {
     const caller = await verifyBearerUser(req, res);
@@ -2664,6 +3161,13 @@ async function startServer() {
     const archive = zipSync(zipEntries, { level: 6 });
     const filename = `maximefx-${product.id}-${parsed.data.platform}.zip`;
 
+    recordSecurityEvent({
+      event: 'license.downloaded',
+      req,
+      uid: caller.uid,
+      detail: `software:${product.id}:${parsed.data.platform}`,
+    });
+
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.setHeader('Content-Length', String(archive.length));
@@ -2791,6 +3295,12 @@ async function startServer() {
 
       const buffer = Buffer.concat(chunks);
       const safeName = entry.fileName.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      recordSecurityEvent({
+        event: 'license.downloaded',
+        req,
+        uid: caller.uid,
+        detail: `indicator:${id}`,
+      });
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
       res.setHeader('Content-Length', String(buffer.length));

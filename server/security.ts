@@ -15,8 +15,13 @@ export interface SecurityAuditEntry {
     | 'webhook.verified'
     | 'webhook.refund'
     | 'license.rotated'
+    | 'license.downloaded'
     | 'license.hwid_bound'
     | 'license.hwid_failed'
+    | 'license.hwid_reset'
+    | 'license.hwid_reset_requested'
+    | 'license.hwid_reset_approved'
+    | 'license.hwid_reset_denied'
     | 'csrf.origin_blocked';
   ip: string;
   route: string;
@@ -109,6 +114,12 @@ export function recordSecurityEvent(params: {
 export function getRecentSecurityEvents(limit = 50): SecurityAuditEntry[] {
   const safeLimit = Math.min(Math.max(Math.floor(limit), 1), MAX_AUDIT_ENTRIES);
   return auditLog.slice(0, safeLimit);
+}
+
+export function getSecurityEventsForUser(uid: string, limit = 100): SecurityAuditEntry[] {
+  if (!uid) return [];
+  const safeLimit = Math.min(Math.max(Math.floor(limit), 1), MAX_AUDIT_ENTRIES);
+  return auditLog.filter((entry) => entry.uid === uid).slice(0, safeLimit);
 }
 
 interface RateBucket {

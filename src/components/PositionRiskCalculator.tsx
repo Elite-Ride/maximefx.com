@@ -1,7 +1,18 @@
 import { useEffect, useId, useMemo, useState } from 'react';
-import { Bell, Check, Copy, RefreshCw, RotateCcw } from 'lucide-react';
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { Bell, Check, Copy, RefreshCw, RotateCcw, Shuffle } from 'lucide-react';
 import { MARKET_SYMBOLS } from '../shared/catalog';
 import { useI18n } from '../lib/i18n';
+import { copyTextSafe } from '../lib/safeUtils';
 import type { MarketQuote } from '../types';
 
 type CalcMode = 'stocks' | 'forex';
@@ -151,6 +162,10 @@ export function PositionRiskCalculator({
   const [copied, setCopied] = useState(false);
   const [alertStatus, setAlertStatus] = useState<string | null>(null);
   const [alertBusyKey, setAlertBusyKey] = useState<'sl' | 'tp' | null>(null);
+  const [simWinRate, setSimWinRate] = useState<number>(52);
+  const [simTrades, setSimTrades] = useState<20 | 50 | 100>(50);
+  const [sizingModel, setSizingModel] = useState<'fractional' | 'fixed'>('fractional');
+  const [simSeed, setSimSeed] = useState<number>(1);
 
   const symbolList = mode === 'stocks' ? STOCK_SYMBOLS : FOREX_SYMBOLS;
   const activeDef = MARKET_SYMBOLS.find((m) => m.symbol === symbol) || symbolList[0];
@@ -422,12 +437,10 @@ export function PositionRiskCalculator({
         `Est. Margin (1:${leverage}): ${formatMoney(calc.marginRequired)}`,
       );
     }
-    try {
-      await navigator.clipboard.writeText(lines.join('\n'));
+    const ok = await copyTextSafe(lines.join('\n'));
+    if (ok) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // Clipboard may be unavailable in restricted contexts
     }
   };
 
@@ -471,6 +484,74 @@ export function PositionRiskCalculator({
     ? Math.min(82, Math.max(18, (1 / (1 + calc.rrRatio)) * 100))
     : 50;
   const rewardSegmentPct = 100 - riskSegmentPct;
+
+  const simulation = useMemo(() => {
+    if (!calc.valid) return null;
+    const p = Math.min(0.95, Math.max(0.05, simWinRate / 100));
+    const q = 1 - p;
+    const r = calc.rrRatio;
+    const riskFrac = Math.min(0.5, Math.max(0.0005, calc.actualRiskPct / 100));
+    const expectancyR = p * r - q;
+    const expectancyUsd = calc.actualRisk * expectancyR;
+    const kellyRaw = r > 0 ? p - q / r : 0;
+    const kellyPct = Math.max(0, kellyRaw * 100);
+    const halfKellyPct = kellyPct / 2;
+
+    // Deterministic seeded PRNG (Mulberry32) so paths are reproducible & reseedable
+    let state = (simSeed * 2654435761 + Math.round(simWinRate * 17) + simTrades * 31) >>> 0;
+    const rand = () => {
+      state += 0x6d2b79f5;
+      let tVal = state;
+      tVal = Math.imul(tVal ^ (tVal >>> 15), tVal | 1);
+      tVal ^= tVal + Math.imul(tVal ^ (tVal >>> 7), tVal | 61);
+      return ((tVal ^ (tVal >>> 14)) >>> 0) / 4294967296;
+    };
+
+    let equity = calc.balance;
+    let peak = calc.balance;
+    let maxDrawdownPct = 0;
+    let wins = 0;
+    let losses = 0;
+    const curve: { trade: number; equity: number }[] = [{ trade: 0, equity: Number(equity.toFixed(2)) }];
+
+    for (let i = 1; i <= simTrades; i += 1) {
+      const isWin = rand() < p;
+      if (isWin) wins += 1;
+      else losses += 1;
+      const riskAmount = sizingModel === 'fractional' ? equity * riskFrac : calc.actualRisk;
+      const delta = isWin ? riskAmount * r : -riskAmount;
+      equity = Math.max(0, equity + delta);
+      if (equity > peak) peak = equity;
+      const dd = peak > 0 ? ((peak - equity) / peak) * 100 : 0;
+      if (dd > maxDrawdownPct) maxDrawdownPct = dd;
+      curve.push({ trade: i, equity: Number(equity.toFixed(2)) });
+    }
+
+    const streakScenarios = [3, 5, 8, 10].map((streak) => {
+      const remaining =
+        sizingModel === 'fractional'
+          ? calc.balance * Math.pow(1 - riskFrac, streak)
+          : Math.max(0, calc.balance - calc.actualRisk * streak);
+      const lossPct = calc.balance > 0 ? ((calc.balance - remaining) / calc.balance) * 100 : 0;
+      const recoveryPct =
+        remaining > 0 ? ((calc.balance - remaining) / remaining) * 100 : Infinity;
+      return { streak, remaining, lossPct, recoveryPct };
+    });
+
+    return {
+      curve,
+      endingBalance: equity,
+      netReturnPct: calc.balance > 0 ? ((equity - calc.balance) / calc.balance) * 100 : 0,
+      maxDrawdownPct,
+      wins,
+      losses,
+      expectancyR,
+      expectancyUsd,
+      kellyPct,
+      halfKellyPct,
+      streakScenarios,
+    };
+  }, [calc, simWinRate, simTrades, sizingModel, simSeed]);
 
   return (
     <div className="bg-[#111620] border border-white/[0.08] rounded-lg p-5 md:p-6">
@@ -993,6 +1074,262 @@ export function PositionRiskCalculator({
           )}
         </div>
       </div>
+
+      {/* Interactive Position Sizing & Drawdown Simulator */}
+      {calc.valid && simulation && (
+        <div className="mt-6 pt-6 border-t border-white/[0.08] space-y-5">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div>
+              <h4 className="text-sm font-semibold text-[#F3F5F8]">
+                Position Sizing &amp; Drawdown Simulator
+              </h4>
+              <p className="text-xs text-[#8E98A8] mt-0.5">
+                Stress-test your exact {calc.actualRiskPct.toFixed(2)}% risk and 1:{calc.rrRatio.toFixed(2)} R:R over a sequence of trades.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap shrink-0">
+              <div
+                className="flex items-center gap-0.5 p-0.5 bg-[#0B0E14] border border-white/[0.08] rounded-md text-xs"
+                role="group"
+                aria-label="Position sizing model"
+              >
+                <button
+                  type="button"
+                  onClick={() => setSizingModel('fractional')}
+                  className={`px-2.5 py-1 rounded-sm transition-colors whitespace-nowrap ${
+                    sizingModel === 'fractional'
+                      ? 'bg-[#1D2535] text-[#14B87A]'
+                      : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+                  }`}
+                >
+                  Fixed % (Compounding)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSizingModel('fixed')}
+                  className={`px-2.5 py-1 rounded-sm transition-colors whitespace-nowrap ${
+                    sizingModel === 'fixed'
+                      ? 'bg-[#1D2535] text-[#14B87A]'
+                      : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+                  }`}
+                >
+                  Fixed $
+                </button>
+              </div>
+
+              <div
+                className="flex items-center gap-0.5 p-0.5 bg-[#0B0E14] border border-white/[0.08] rounded-md text-xs font-mono"
+                role="group"
+                aria-label="Number of simulated trades"
+              >
+                {([20, 50, 100] as const).map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    onClick={() => setSimTrades(n)}
+                    className={`px-2.5 py-1 rounded-sm transition-colors ${
+                      simTrades === n
+                        ? 'bg-[#1D2535] text-[#F3F5F8]'
+                        : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+                    }`}
+                  >
+                    {n}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setSimSeed((s) => s + 1)}
+                className="px-3 py-1.5 text-xs font-medium text-[#D6DCE6] bg-[#0B0E14] border border-white/[0.1] rounded-md hover:bg-[#192130] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Shuffle className="w-3.5 h-3.5 text-[#14B87A]" />
+                Reseed Path
+              </button>
+            </div>
+          </div>
+
+          {/* Win Rate Slider */}
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+            <label
+              htmlFor={`${fieldId}-sim-winrate`}
+              className="text-xs text-[#8E98A8] whitespace-nowrap shrink-0"
+            >
+              Assumed Win Rate: <span className="font-mono tabular-nums text-[#F3F5F8]">{simWinRate}%</span>
+            </label>
+            <input
+              id={`${fieldId}-sim-winrate`}
+              type="range"
+              min={20}
+              max={85}
+              step={1}
+              value={simWinRate}
+              onChange={(e) => setSimWinRate(Number(e.target.value))}
+              className="flex-1 accent-[#14B87A]"
+            />
+            <span className="text-[11px] font-mono tabular-nums text-[#8E98A8] whitespace-nowrap">
+              Break-even: {calc.breakevenWinRate.toFixed(1)}%
+            </span>
+          </div>
+
+          {/* Simulation Metrics Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 border-y border-white/[0.08] divide-y lg:divide-y-0 lg:divide-x divide-white/[0.08]">
+            <div className="py-3 pr-4">
+              <p className="text-[11px] text-[#8E98A8]">Projected Balance ({simTrades} trades)</p>
+              <p
+                className={`font-mono tabular-nums text-lg font-semibold mt-0.5 ${
+                  simulation.endingBalance >= calc.balance ? 'text-[#14B87A]' : 'text-[#E05260]'
+                }`}
+              >
+                {formatMoney(simulation.endingBalance)}
+              </p>
+              <p className="text-[10px] font-mono tabular-nums text-[#8E98A8]">
+                {simulation.netReturnPct >= 0 ? '+' : ''}
+                {simulation.netReturnPct.toFixed(1)}% ({simulation.wins}W / {simulation.losses}L)
+              </p>
+            </div>
+            <div className="py-3 sm:px-4">
+              <p className="text-[11px] text-[#8E98A8]">Expectancy / Trade</p>
+              <p
+                className={`font-mono tabular-nums text-lg font-semibold mt-0.5 ${
+                  simulation.expectancyR >= 0 ? 'text-[#14B87A]' : 'text-[#E05260]'
+                }`}
+              >
+                {simulation.expectancyR >= 0 ? '+' : ''}
+                {simulation.expectancyR.toFixed(2)}R
+              </p>
+              <p className="text-[10px] font-mono tabular-nums text-[#8E98A8]">
+                {simulation.expectancyUsd >= 0 ? '+' : ''}
+                {formatMoney(simulation.expectancyUsd)} avg
+              </p>
+            </div>
+            <div className="py-3 pr-4 lg:px-4">
+              <p className="text-[11px] text-[#8E98A8]">Simulated Max Drawdown</p>
+              <p className="font-mono tabular-nums text-lg font-semibold text-[#E05260] mt-0.5">
+                -{simulation.maxDrawdownPct.toFixed(2)}%
+              </p>
+              <p className="text-[10px] font-mono tabular-nums text-[#8E98A8]">
+                Seed #{simSeed} · {sizingModel === 'fractional' ? 'compounded' : 'flat risk'}
+              </p>
+            </div>
+            <div className="py-3 sm:pl-4">
+              <p className="text-[11px] text-[#8E98A8]">Kelly Optimal Risk</p>
+              <p className="font-mono tabular-nums text-lg font-semibold text-[#F3F5F8] mt-0.5">
+                {simulation.kellyPct.toFixed(1)}%
+              </p>
+              <p className="text-[10px] font-mono tabular-nums text-[#8E98A8]">
+                Half-Kelly: {simulation.halfKellyPct.toFixed(1)}% / trade
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            {/* Projected Equity Curve */}
+            <div className="lg:col-span-7 p-4 bg-[#0B0E14] border border-white/[0.08] rounded-md">
+              <div className="flex items-center justify-between gap-2 mb-2 text-xs">
+                <span className="font-medium text-[#F3F5F8]">
+                  Simulated Equity Projection
+                </span>
+                <span className="text-[11px] text-[#8E98A8] font-mono tabular-nums">
+                  Start {formatMoney(calc.balance, 0)}
+                </span>
+              </div>
+              <div className="h-44 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={simulation.curve} margin={{ top: 6, right: 8, left: 0, bottom: 0 }}>
+                    <defs>
+                      <linearGradient id="posSimGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop
+                          offset="5%"
+                          stopColor={simulation.endingBalance >= calc.balance ? '#14B87A' : '#E05260'}
+                          stopOpacity={0.28}
+                        />
+                        <stop
+                          offset="95%"
+                          stopColor={simulation.endingBalance >= calc.balance ? '#14B87A' : '#E05260'}
+                          stopOpacity={0}
+                        />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 3" vertical={false} />
+                    <XAxis
+                      dataKey="trade"
+                      tick={{ fill: '#8E98A8', fontSize: 10 }}
+                      axisLine={false}
+                      tickLine={false}
+                    />
+                    <YAxis
+                      domain={['auto', 'auto']}
+                      tick={{ fill: '#8E98A8', fontSize: 10 }}
+                      axisLine={false}
+                      tickLine={false}
+                      width={60}
+                      tickFormatter={(v: number) => `$${Math.round(v).toLocaleString()}`}
+                    />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: '#111620',
+                        borderColor: 'rgba(255,255,255,0.12)',
+                        fontSize: '12px',
+                        color: '#F3F5F8',
+                      }}
+                      labelFormatter={(lbl) => `Trade #${lbl}`}
+                      formatter={(v) => [formatMoney(Number(v ?? 0)), 'Projected Equity']}
+                    />
+                    <ReferenceLine y={calc.balance} stroke="rgba(255,255,255,0.22)" strokeDasharray="4 4" />
+                    <Area
+                      type="monotone"
+                      dataKey="equity"
+                      stroke={simulation.endingBalance >= calc.balance ? '#14B87A' : '#E05260'}
+                      strokeWidth={2}
+                      fill="url(#posSimGrad)"
+                      isAnimationActive={false}
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            {/* Consecutive Loss Stress-Test Table */}
+            <div className="lg:col-span-5 bg-[#0B0E14] border border-white/[0.08] rounded-md overflow-hidden flex flex-col">
+              <div className="px-4 py-3 border-b border-white/[0.08]">
+                <span className="text-xs font-semibold text-[#F3F5F8]">
+                  Losing-Streak Stress Test
+                </span>
+              </div>
+              <div className="overflow-x-auto flex-1">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-white/[0.08] text-[11px] font-medium text-[#8E98A8] bg-[#111620]">
+                      <th className="py-2 px-3">Streak</th>
+                      <th className="py-2 px-3 text-right">Remaining</th>
+                      <th className="py-2 px-3 text-right">Drawdown</th>
+                      <th className="py-2 px-3 text-right">To Recover</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.05] font-mono tabular-nums">
+                    {simulation.streakScenarios.map((row) => (
+                      <tr key={row.streak}>
+                        <td className="py-2.5 px-3 text-[#D6DCE6]">{row.streak} losses</td>
+                        <td className="py-2.5 px-3 text-right text-[#F3F5F8]">
+                          {formatMoney(row.remaining, 0)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-[#E05260]">
+                          -{row.lossPct.toFixed(1)}%
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-[#D99B26]">
+                          {Number.isFinite(row.recoveryPct) ? `+${row.recoveryPct.toFixed(1)}%` : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

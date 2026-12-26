@@ -11,8 +11,6 @@ import {
 } from './shared/catalog';
 import {
   auth,
-  getAuthErrorMessage,
-  signInWithGoogle,
   signOutUser,
   testFirestoreConnection,
 } from './lib/firebase';
@@ -34,6 +32,7 @@ import {
 import type {
   AppView,
   CartItem,
+  DashboardTab,
   LicenseRecord,
   OrderRecord,
   PriceAlertRecord,
@@ -44,6 +43,7 @@ import { SoftwareVisual } from './components/SoftwareVisual';
 import { MarketOverviewSection } from './components/MarketOverviewSection';
 import { IndicatorsLibrarySection } from './components/IndicatorsLibrarySection';
 import { CartCheckoutDrawer } from './components/CartCheckoutDrawer';
+import { AuthModal, type AuthModalMode } from './components/AuthModal';
 import { useI18n } from './lib/i18n';
 
 const ProductDetailModal = lazy(() =>
@@ -69,6 +69,7 @@ const CATEGORY_TABS: { id: 'all' | AssetCategory; label: string }[] = [
 export default function App() {
   const { t } = useI18n();
   const [view, setView] = useState<AppView>('store');
+  const [dashboardTab, setDashboardTab] = useState<DashboardTab>('overview');
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfileRecord | null>(null);
@@ -80,6 +81,7 @@ export default function App() {
   const [categoryFilter, setCategoryFilter] = useState<'all' | AssetCategory>('all');
   const [billingPlan, setBillingPlan] = useState<BillingPlan>('lifetime');
   const [selectedProduct, setSelectedProduct] = useState<SoftwareProduct | null>(null);
+  const [productModalTab, setProductModalTab] = useState<'overview' | 'execlog' | 'backtest' | 'calculator'>('overview');
   const [cart, setCart] = useState<CartItem[]>(() => {
     try {
       const saved = window.localStorage.getItem('meridian_cart_v1');
@@ -92,7 +94,30 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<AuthModalMode>('login');
+  const authResolverRef = useRef<((user: User | null) => void) | null>(null);
+  const authRedirectToDashboardRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
+
+  const getRouteAuthMode = useCallback((): AuthModalMode | null => {
+    if (typeof window === 'undefined') return null;
+    const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
+    if (p === '/register' || p === '/signup' || p === '/sign-up' || p === '/create-account') {
+      return 'register';
+    }
+    if (p === '/login' || p === '/signin' || p === '/sign-in' || p === '/auth') {
+      return 'login';
+    }
+    return null;
+  }, []);
+
+  const clearAuthRoute = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    if (getRouteAuthMode()) {
+      window.history.replaceState({}, document.title, '/');
+    }
+  }, [getRouteAuthMode]);
 
   useEffect(() => {
     return () => {
@@ -133,6 +158,31 @@ export default function App() {
     });
     return unsub;
   }, []);
+
+  useEffect(() => {
+    const syncAuthRoute = () => {
+      const routeMode = getRouteAuthMode();
+      if (!routeMode) return;
+      if (authReady && user) {
+        setAuthModalOpen(false);
+        authRedirectToDashboardRef.current = false;
+        setView('dashboard');
+        clearAuthRoute();
+        if (authResolverRef.current) {
+          const resolve = authResolverRef.current;
+          authResolverRef.current = null;
+          resolve(user);
+        }
+        return;
+      }
+      setAuthModalMode(routeMode);
+      authRedirectToDashboardRef.current = true;
+      setAuthModalOpen(true);
+    };
+    syncAuthRoute();
+    window.addEventListener('popstate', syncAuthRoute);
+    return () => window.removeEventListener('popstate', syncAuthRoute);
+  }, [authReady, user, getRouteAuthMode, clearAuthRoute]);
 
   const refreshMemberData = useCallback(async (activeUser: User) => {
     setLoadingMember(true);
@@ -236,17 +286,64 @@ export default function App() {
     }
   }, [authReady, user, refreshMemberData, showToast]);
 
-  const handleSignIn = async (): Promise<User | null> => {
-    try {
-      const signedIn = await signInWithGoogle();
-      showToast('Signed in. Your member license key is ready in the dashboard.');
-      return signedIn;
-    } catch (err) {
-      console.error('Sign-in error:', err);
-      showToast(getAuthErrorMessage(err));
-      return null;
+  const openAuthModal = useCallback(
+    (mode: AuthModalMode = 'login', redirectToDashboard = false): Promise<User | null> => {
+      if (authResolverRef.current) {
+        authResolverRef.current(null);
+        authResolverRef.current = null;
+      }
+      setAuthModalMode(mode);
+      authRedirectToDashboardRef.current = redirectToDashboard;
+      setAuthModalOpen(true);
+      if (typeof window !== 'undefined') {
+        const nextPath = mode === 'register' ? '/register' : '/login';
+        if (window.location.pathname !== nextPath && redirectToDashboard) {
+          window.history.replaceState({}, document.title, nextPath);
+        }
+      }
+      return new Promise<User | null>((resolve) => {
+        authResolverRef.current = resolve;
+      });
+    },
+    [],
+  );
+
+  const handleSignIn = useCallback(
+    (mode: AuthModalMode = 'login'): Promise<User | null> => {
+      return openAuthModal(mode, false);
+    },
+    [openAuthModal],
+  );
+
+  const handleAuthModalClose = useCallback(() => {
+    setAuthModalOpen(false);
+    authRedirectToDashboardRef.current = false;
+    clearAuthRoute();
+    if (authResolverRef.current) {
+      const resolve = authResolverRef.current;
+      authResolverRef.current = null;
+      resolve(null);
     }
-  };
+  }, [clearAuthRoute]);
+
+  const handleAuthSuccess = useCallback(
+    (signedIn: User) => {
+      const shouldOpenDashboard = authRedirectToDashboardRef.current;
+      setAuthModalOpen(false);
+      authRedirectToDashboardRef.current = false;
+      clearAuthRoute();
+      showToast('Signed in. Your member license key is ready in the dashboard.');
+      if (shouldOpenDashboard) {
+        setView('dashboard');
+      }
+      if (authResolverRef.current) {
+        const resolve = authResolverRef.current;
+        authResolverRef.current = null;
+        resolve(signedIn);
+      }
+    },
+    [clearAuthRoute, showToast],
+  );
 
   const handleSignOut = async () => {
     await signOutUser();
@@ -368,7 +465,18 @@ export default function App() {
         cartCount={cart.length}
         onOpenCart={() => setCartOpen(true)}
         user={user}
-        onSignIn={handleSignIn}
+        onSignIn={() => {
+          void openAuthModal('login', true);
+        }}
+        onOpenWebhooks={async () => {
+          setDashboardTab('webhooks');
+          if (user) {
+            setView('dashboard');
+          } else {
+            const signedIn = await handleSignIn();
+            if (signedIn) setView('dashboard');
+          }
+        }}
       />
 
       {toast && (
@@ -392,6 +500,7 @@ export default function App() {
             orders={orders}
             alerts={alerts}
             loading={loadingMember}
+            initialTab={dashboardTab}
             onRefreshData={() => refreshMemberData(user)}
             onToggleWatchlist={handleToggleWatchlist}
             onCreateAlert={handleCreateAlert}
@@ -459,7 +568,7 @@ export default function App() {
                       if (user) {
                         setView('dashboard');
                       } else {
-                        const signedIn = await handleSignIn();
+                        const signedIn = await openAuthModal('register', true);
                         if (signedIn) setView('dashboard');
                       }
                     }}
@@ -585,7 +694,10 @@ export default function App() {
                   >
                     <button
                       type="button"
-                      onClick={() => setSelectedProduct(product)}
+                      onClick={() => {
+                        setProductModalTab('overview');
+                        setSelectedProduct(product);
+                      }}
                       className="text-left block w-full overflow-hidden border-b border-white/[0.06]"
                     >
                       <SoftwareVisual product={product} />
@@ -602,7 +714,10 @@ export default function App() {
                         </p>
                         <button
                           type="button"
-                          onClick={() => setSelectedProduct(product)}
+                          onClick={() => {
+                            setProductModalTab('overview');
+                            setSelectedProduct(product);
+                          }}
                           className="text-left mt-1.5"
                         >
                           <h3 className="text-lg font-semibold text-[#F3F5F8] group-hover:text-[#14B87A] transition-colors">
@@ -627,19 +742,31 @@ export default function App() {
                           </div>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleAddToCart({
-                              productId: product.id,
-                              planType: billingPlan,
-                              platform: 'macos',
-                            })
-                          }
-                          className="px-4 py-2 text-xs font-medium text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] transition-colors whitespace-nowrap shrink-0"
-                        >
-                          {t.catalog.addToCart}
-                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setProductModalTab('execlog');
+                              setSelectedProduct(product);
+                            }}
+                            className="px-3 py-2 text-xs font-medium text-[#D6DCE6] bg-[#161C28] border border-white/[0.1] rounded-md hover:bg-[#1F2738] transition-colors whitespace-nowrap shrink-0"
+                          >
+                            Backtest Log
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleAddToCart({
+                                productId: product.id,
+                                planType: billingPlan,
+                                platform: 'macos',
+                              })
+                            }
+                            className="px-4 py-2 text-xs font-medium text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] transition-colors whitespace-nowrap shrink-0"
+                          >
+                            {t.catalog.addToCart}
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </article>
@@ -807,6 +934,7 @@ export default function App() {
             <button
               type="button"
               onClick={async () => {
+                setDashboardTab('overview');
                 if (user) {
                   setView('dashboard');
                 } else {
@@ -817,6 +945,21 @@ export default function App() {
               className="hover:text-[#F3F5F8] transition-colors whitespace-nowrap"
             >
               {t.footer.memberDashboard}
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                setDashboardTab('webhooks');
+                if (user) {
+                  setView('dashboard');
+                } else {
+                  const signedIn = await handleSignIn();
+                  if (signedIn) setView('dashboard');
+                }
+              }}
+              className="hover:text-[#F3F5F8] transition-colors whitespace-nowrap"
+            >
+              Webhook Inspector
             </button>
             <button
               type="button"
@@ -842,6 +985,7 @@ export default function App() {
           <ProductDetailModal
             product={selectedProduct}
             defaultPlan={billingPlan}
+            initialTab={productModalTab}
             onClose={() => setSelectedProduct(null)}
             onAddToCart={handleAddToCart}
             onBuyNow={handleBuyNow}
@@ -876,6 +1020,23 @@ export default function App() {
           setView('dashboard');
           showToast('Order complete. Your license keys are ready to download.');
         }}
+      />
+
+      <AuthModal
+        open={authModalOpen}
+        mode={authModalMode}
+        onChangeMode={(nextMode) => {
+          setAuthModalMode(nextMode);
+          if (typeof window !== 'undefined' && getRouteAuthMode()) {
+            window.history.replaceState(
+              {},
+              document.title,
+              nextMode === 'register' ? '/register' : '/login',
+            );
+          }
+        }}
+        onClose={handleAuthModalClose}
+        onAuthenticated={handleAuthSuccess}
       />
     </div>
   );

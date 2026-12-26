@@ -9,7 +9,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Activity, Calculator, Check, Download, Loader2, RefreshCw, X } from 'lucide-react';
+import { Activity, Calculator, Check, Download, ListOrdered, Loader2, RefreshCw, X } from 'lucide-react';
 import {
   MARKET_SYMBOLS,
   formatCurrencyCents,
@@ -30,10 +30,19 @@ import {
   runBacktest,
   type StrategyId,
 } from './BacktestModal';
+import {
+  buildTickIndicatorOptions,
+  runTickBacktest,
+  type TickResolution,
+} from '../lib/tickBacktest';
+import type { CustomCsvDataset } from '../lib/customDataset';
+import { CustomCsvDatasetControl } from './CustomCsvDatasetControl';
+import { BacktestExecutionLogTab } from './BacktestExecutionLogTab';
 
 interface ProductDetailModalProps {
   product: SoftwareProduct;
   defaultPlan: BillingPlan;
+  initialTab?: 'overview' | 'execlog' | 'backtest' | 'calculator';
   onClose: () => void;
   onAddToCart: (item: { productId: string; planType: BillingPlan; platform: PlatformKey }) => void;
   onBuyNow: (item: { productId: string; planType: BillingPlan; platform: PlatformKey }) => void;
@@ -45,7 +54,8 @@ const PLATFORM_LABELS: Record<PlatformKey, string> = {
   linux: 'Linux',
 };
 
-const TIMEFRAMES: ChartTimeframe[] = ['1H', '1D', '1W'];
+const TIMEFRAMES: ChartTimeframe[] = ['1H', '1D', '1W', '5Y'];
+const TICK_RESOLUTIONS: TickResolution[] = [16, 32, 64];
 
 function formatUsdSigned(val: number): string {
   const abs = Math.abs(val).toLocaleString('en-US', {
@@ -58,11 +68,12 @@ function formatUsdSigned(val: number): string {
 export function ProductDetailModal({
   product,
   defaultPlan,
+  initialTab = 'overview',
   onClose,
   onAddToCart,
   onBuyNow,
 }: ProductDetailModalProps) {
-  const [activeTab, setActiveTab] = useState<'overview' | 'backtest' | 'calculator'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'execlog' | 'backtest' | 'calculator'>(initialTab);
   const [calcQuotes, setCalcQuotes] = useState<MarketQuote[]>([]);
   const [calcLoading, setCalcLoading] = useState(false);
   const [calcError, setCalcError] = useState<string | null>(null);
@@ -104,20 +115,39 @@ export function ProductDetailModal({
     [product],
   );
 
-  // Backtesting execution log state
+  // Backtesting & 5Y tick simulator state
+  const tickIndicators = useMemo(() => buildTickIndicatorOptions(), []);
   const [btSymbol, setBtSymbol] = useState<string>(() => defaultSymbolFor(subject));
   const [btStrategy, setBtStrategy] = useState<StrategyId>(() => defaultStrategyFor(subject));
-  const [btTimeframe, setBtTimeframe] = useState<ChartTimeframe>('1D');
+  const [btTimeframe, setBtTimeframe] = useState<ChartTimeframe>('5Y');
+  const [btIndicatorId, setBtIndicatorId] = useState<string>(
+    () => `preset:${defaultStrategyFor(subject)}`,
+  );
+  const [ticksPerBar, setTicksPerBar] = useState<TickResolution>(32);
+  const [spreadBps, setSpreadBps] = useState<number>(2);
+  const [slippageBps, setSlippageBps] = useState<number>(1);
+  const [simCapital, setSimCapital] = useState<number>(10000);
+  const [simRiskPct, setSimRiskPct] = useState<number>(1.5);
   const [btFilter, setBtFilter] = useState<'all' | 'wins' | 'losses'>('all');
   const [candles, setCandles] = useState<CandlePoint[]>([]);
+  const [customDataset, setCustomDataset] = useState<CustomCsvDataset | null>(null);
   const [btSourceMode, setBtSourceMode] = useState<'live' | 'reference'>('reference');
   const [btLoading, setBtLoading] = useState(false);
   const [btError, setBtError] = useState<string | null>(null);
+
+  const isTickMode = btTimeframe === '5Y';
+  const activeTickIndicator = useMemo(
+    () => tickIndicators.find((item) => item.id === btIndicatorId) || tickIndicators[0],
+    [tickIndicators, btIndicatorId],
+  );
 
   const btSymbolDef = useMemo(
     () => MARKET_SYMBOLS.find((s) => s.symbol === btSymbol) || MARKET_SYMBOLS[0],
     [btSymbol],
   );
+
+  const effectiveCandles = customDataset ? customDataset.candles : candles;
+  const effectiveDecimals = customDataset ? customDataset.decimals : btSymbolDef.decimals;
 
   const loadBacktestCandles = useCallback(async () => {
     setBtLoading(true);
@@ -148,34 +178,116 @@ export function ProductDetailModal({
   }, []);
 
   useEffect(() => {
-    if (activeTab === 'backtest') {
+    if (activeTab === 'backtest' && !customDataset) {
       void loadBacktestCandles();
     } else if (activeTab === 'calculator' && calcQuotes.length === 0) {
       void loadCalcQuotes();
     }
-  }, [activeTab, loadBacktestCandles, loadCalcQuotes, calcQuotes.length]);
+  }, [activeTab, customDataset, loadBacktestCandles, loadCalcQuotes, calcQuotes.length]);
+
+  const tickResult = useMemo(() => {
+    if (!isTickMode || effectiveCandles.length < 10) return null;
+    const safeCapital = Number.isFinite(simCapital) && simCapital >= 100 ? simCapital : 10000;
+    const safeRisk = Number.isFinite(simRiskPct) ? Math.min(10, Math.max(0.25, simRiskPct)) : 1.5;
+    return runTickBacktest({
+      candles: effectiveCandles,
+      indicator: activeTickIndicator,
+      ticksPerBar,
+      spreadBps: Number.isFinite(spreadBps) ? Math.max(0, spreadBps) : 2,
+      slippageBps: Number.isFinite(slippageBps) ? Math.max(0, slippageBps) : 1,
+      initialCapital: safeCapital,
+      riskPct: safeRisk,
+      stopLossPct: 4.0,
+      takeProfitPct: 8.5,
+      decimals: effectiveDecimals,
+    });
+  }, [
+    isTickMode,
+    effectiveCandles,
+    activeTickIndicator,
+    ticksPerBar,
+    spreadBps,
+    slippageBps,
+    simCapital,
+    simRiskPct,
+    effectiveDecimals,
+  ]);
 
   const btResult = useMemo(() => {
-    if (candles.length < 6) return null;
+    if (isTickMode || effectiveCandles.length < 6) return null;
     return runBacktest({
-      candles,
+      candles: effectiveCandles,
       strategy: btStrategy,
       initialCapital: 10000,
       riskPct: 1.5,
       stopLossPct: btTimeframe === '1H' ? 0.6 : btTimeframe === '1W' ? 3.5 : 1.5,
       takeProfitPct: btTimeframe === '1H' ? 1.2 : btTimeframe === '1W' ? 7.0 : 3.0,
-      decimals: btSymbolDef.decimals,
+      decimals: effectiveDecimals,
     });
-  }, [candles, btStrategy, btTimeframe, btSymbolDef.decimals]);
+  }, [isTickMode, effectiveCandles, btStrategy, btTimeframe, effectiveDecimals]);
+
+  const activeResult = isTickMode ? tickResult : btResult;
 
   const filteredTrades = useMemo(() => {
-    if (!btResult) return [];
-    if (btFilter === 'wins') return btResult.trades.filter((t) => t.pnlUsd > 0);
-    if (btFilter === 'losses') return btResult.trades.filter((t) => t.pnlUsd <= 0);
-    return btResult.trades;
-  }, [btResult, btFilter]);
+    if (!activeResult) return [];
+    if (btFilter === 'wins') return activeResult.trades.filter((t) => t.pnlUsd > 0);
+    if (btFilter === 'losses') return activeResult.trades.filter((t) => t.pnlUsd <= 0);
+    return activeResult.trades;
+  }, [activeResult, btFilter]);
 
   const handleExportLogCsv = () => {
+    if (isTickMode && tickResult) {
+      downloadCsv(
+        `${product.id}-5y-tick-backtest-${btSymbol.toLowerCase()}.csv`,
+        [
+          'Trade #',
+          'Software',
+          'Symbol',
+          'Timeframe',
+          'Indicator',
+          'Ticks Processed',
+          'Spread (bps)',
+          'Slippage (bps)',
+          'Side',
+          'Entry Time',
+          'Entry Tick #',
+          'Entry Price',
+          'Exit Time',
+          'Exit Tick #',
+          'Exit Price',
+          'Outcome',
+          'Spread & Slippage Cost (USD)',
+          'P&L (USD)',
+          'P&L (%)',
+          'Equity After',
+        ],
+        tickResult.trades.map((t) => [
+          t.id,
+          product.name,
+          customDataset ? `CSV: ${customDataset.fileName}` : btSymbolDef.displaySymbol,
+          customDataset
+            ? `Custom CSV (${ticksPerBar} ticks/bar)`
+            : `5Y (${ticksPerBar} ticks/bar)`,
+          tickResult.indicatorLabel,
+          tickResult.totalTicks,
+          tickResult.spreadBps,
+          tickResult.slippageBps,
+          t.side,
+          t.entryTime,
+          t.entryTick,
+          t.entryPrice,
+          t.exitTime,
+          t.exitTick,
+          t.exitPrice,
+          t.outcome,
+          t.spreadDragUsd.toFixed(2),
+          t.pnlUsd.toFixed(2),
+          t.pnlPct.toFixed(2),
+          t.equityAfter.toFixed(2),
+        ]),
+      );
+      return;
+    }
     if (!btResult) return;
     downloadCsv(
       `${product.id}-backtest-log-${btSymbol.toLowerCase()}-${btTimeframe.toLowerCase()}.csv`,
@@ -238,11 +350,11 @@ export function ProductDetailModal({
               {product.releaseDate}
             </p>
             <h3 className="text-xl font-semibold text-[#F3F5F8] mt-1 truncate">{product.name}</h3>
-            <div className="flex items-center gap-6 mt-3">
+            <div className="flex items-center gap-6 mt-3 overflow-x-auto">
               <button
                 type="button"
                 onClick={() => setActiveTab('overview')}
-                className={`pb-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+                className={`pb-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                   activeTab === 'overview'
                     ? 'border-[#14B87A] text-[#F3F5F8]'
                     : 'border-transparent text-[#8E98A8] hover:text-[#F3F5F8]'
@@ -252,20 +364,32 @@ export function ProductDetailModal({
               </button>
               <button
                 type="button"
+                onClick={() => setActiveTab('execlog')}
+                className={`pb-3 text-xs font-medium border-b-2 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                  activeTab === 'execlog'
+                    ? 'border-[#14B87A] text-[#F3F5F8]'
+                    : 'border-transparent text-[#8E98A8] hover:text-[#F3F5F8]'
+                }`}
+              >
+                <ListOrdered className="w-3.5 h-3.5" />
+                Backtesting Execution Log
+              </button>
+              <button
+                type="button"
                 onClick={() => setActiveTab('backtest')}
-                className={`pb-3 text-xs font-medium border-b-2 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
+                className={`pb-3 text-xs font-medium border-b-2 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                   activeTab === 'backtest'
                     ? 'border-[#14B87A] text-[#F3F5F8]'
                     : 'border-transparent text-[#8E98A8] hover:text-[#F3F5F8]'
                 }`}
               >
                 <Activity className="w-3.5 h-3.5" />
-                Backtesting Execution Log
+                5Y Tick Backtester
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('calculator')}
-                className={`pb-3 text-xs font-medium border-b-2 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
+                className={`pb-3 text-xs font-medium border-b-2 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                   activeTab === 'calculator'
                     ? 'border-[#14B87A] text-[#F3F5F8]'
                     : 'border-transparent text-[#8E98A8] hover:text-[#F3F5F8]'
@@ -465,6 +589,15 @@ export function ProductDetailModal({
                 </div>
               </div>
             </div>
+          ) : activeTab === 'execlog' ? (
+            <BacktestExecutionLogTab
+              product={product}
+              plan={plan}
+              platform={platform}
+              priceCents={priceCents}
+              onAddToCart={onAddToCart}
+              onBuyNow={onBuyNow}
+            />
           ) : activeTab === 'calculator' ? (
             <div className="p-6 space-y-5">
               {calcError && (
@@ -521,95 +654,210 @@ export function ProductDetailModal({
           ) : (
             <div className="p-6 space-y-5">
               {/* Backtest Controls */}
-              <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-3 pb-4 border-b border-white/[0.08]">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 flex-1">
-                  <div>
-                    <label htmlFor="pdm-bt-symbol" className="block text-[11px] text-[#8E98A8] mb-1">Market Symbol</label>
-                    <select
-                      id="pdm-bt-symbol"
-                      value={btSymbol}
-                      onChange={(e) => setBtSymbol(e.target.value)}
-                      className="w-full px-3 py-2 text-xs bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8]"
-                    >
-                      {MARKET_SYMBOLS.map((sym) => (
-                        <option key={sym.symbol} value={sym.symbol}>
-                          {sym.displaySymbol} — {sym.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+              <div className="space-y-3 pb-4 border-b border-white/[0.08]">
+                <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 flex-1">
+                    <div>
+                      <label htmlFor="pdm-bt-symbol" className="block text-[11px] text-[#8E98A8] mb-1">Market Symbol</label>
+                      <select
+                        id="pdm-bt-symbol"
+                        value={btSymbol}
+                        onChange={(e) => setBtSymbol(e.target.value)}
+                        className="w-full px-3 py-2 text-xs bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8]"
+                      >
+                        {MARKET_SYMBOLS.map((sym) => (
+                          <option key={sym.symbol} value={sym.symbol}>
+                            {sym.displaySymbol} — {sym.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
 
-                  <div>
-                    <label htmlFor="pdm-bt-strategy" className="block text-[11px] text-[#8E98A8] mb-1">Strategy Model</label>
-                    <select
-                      id="pdm-bt-strategy"
-                      value={btStrategy}
-                      onChange={(e) => setBtStrategy(e.target.value as StrategyId)}
-                      className="w-full px-3 py-2 text-xs bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8]"
-                    >
-                      {STRATEGIES.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <span className="block text-[11px] text-[#8E98A8] mb-1">Timeframe</span>
-                    <div className="grid grid-cols-3 gap-1 bg-[#0B0E14] border border-white/[0.1] rounded p-1" role="group" aria-label="Backtest timeframe">
-                      {TIMEFRAMES.map((tf) => (
-                        <button
-                          key={tf}
-                          type="button"
-                          onClick={() => setBtTimeframe(tf)}
-                          className={`py-1 text-xs font-mono rounded transition-colors ${
-                            btTimeframe === tf
-                              ? 'bg-[#1D2535] text-[#14B87A]'
-                              : 'text-[#8E98A8] hover:text-[#F3F5F8]'
-                          }`}
+                    {isTickMode ? (
+                      <div>
+                        <label htmlFor="pdm-bt-indicator" className="block text-[11px] text-[#8E98A8] mb-1">Trading Indicator</label>
+                        <select
+                          id="pdm-bt-indicator"
+                          value={btIndicatorId}
+                          onChange={(e) => setBtIndicatorId(e.target.value)}
+                          className="w-full px-3 py-2 text-xs bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8]"
                         >
-                          {tf}
-                        </button>
-                      ))}
+                          {tickIndicators.map((ind) => (
+                            <option key={ind.id} value={ind.id}>
+                              {ind.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : (
+                      <div>
+                        <label htmlFor="pdm-bt-strategy" className="block text-[11px] text-[#8E98A8] mb-1">Strategy Model</label>
+                        <select
+                          id="pdm-bt-strategy"
+                          value={btStrategy}
+                          onChange={(e) => setBtStrategy(e.target.value as StrategyId)}
+                          className="w-full px-3 py-2 text-xs bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8]"
+                        >
+                          {STRATEGIES.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              {s.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    <div>
+                      <span className="block text-[11px] text-[#8E98A8] mb-1">Timeframe / Mode</span>
+                      <div className="grid grid-cols-4 gap-1 bg-[#0B0E14] border border-white/[0.1] rounded p-1" role="group" aria-label="Backtest timeframe">
+                        {TIMEFRAMES.map((tf) => (
+                          <button
+                            key={tf}
+                            type="button"
+                            onClick={() => setBtTimeframe(tf)}
+                            className={`py-1 text-xs font-mono rounded transition-colors ${
+                              btTimeframe === tf
+                                ? 'bg-[#1D2535] text-[#14B87A]'
+                                : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+                            }`}
+                          >
+                            {tf === '5Y' ? '5Y Tick' : tf}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void loadBacktestCandles()}
+                      disabled={btLoading}
+                      className="px-3 py-2 text-xs font-medium text-[#F3F5F8] bg-[#0B0E14] border border-white/[0.1] rounded hover:bg-[#1B2230] inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${btLoading ? 'animate-spin' : ''}`} />
+                      Refresh
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!activeResult || activeResult.trades.length === 0}
+                      onClick={handleExportLogCsv}
+                      className="px-3 py-2 text-xs font-medium text-[#06140E] bg-[#14B87A] rounded hover:bg-[#10A36C] inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Export Log CSV
+                    </button>
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => void loadBacktestCandles()}
-                    disabled={btLoading}
-                    className="px-3 py-2 text-xs font-medium text-[#F3F5F8] bg-[#0B0E14] border border-white/[0.1] rounded hover:bg-[#1B2230] inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${btLoading ? 'animate-spin' : ''}`} />
-                    Refresh
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!btResult || btResult.trades.length === 0}
-                    onClick={handleExportLogCsv}
-                    className="px-3 py-2 text-xs font-medium text-[#06140E] bg-[#14B87A] rounded hover:bg-[#10A36C] inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    Export Log CSV
-                  </button>
-                </div>
+                {isTickMode && (
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-2">
+                    <div>
+                      <span className="block text-[11px] text-[#8E98A8] mb-1">Tick Density</span>
+                      <div className="grid grid-cols-3 gap-1 bg-[#0B0E14] border border-white/[0.1] rounded p-1" role="group" aria-label="Ticks per historical bar">
+                        {TICK_RESOLUTIONS.map((res) => (
+                          <button
+                            key={res}
+                            type="button"
+                            onClick={() => setTicksPerBar(res)}
+                            className={`py-1 text-[11px] font-mono tabular-nums rounded transition-colors ${
+                              ticksPerBar === res
+                                ? 'bg-[#1D2535] text-[#14B87A]'
+                                : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+                            }`}
+                          >
+                            {res}x
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <label htmlFor="pdm-sim-capital" className="block text-[11px] text-[#8E98A8] mb-1">Capital ($)</label>
+                      <input
+                        id="pdm-sim-capital"
+                        type="number"
+                        min={100}
+                        step={500}
+                        value={simCapital}
+                        onChange={(e) => setSimCapital(Number(e.target.value))}
+                        className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="pdm-sim-risk" className="block text-[11px] text-[#8E98A8] mb-1">Risk / Trade (%)</label>
+                      <input
+                        id="pdm-sim-risk"
+                        type="number"
+                        min={0.25}
+                        max={10}
+                        step={0.25}
+                        value={simRiskPct}
+                        onChange={(e) => setSimRiskPct(Number(e.target.value))}
+                        className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="pdm-sim-spread" className="block text-[11px] text-[#8E98A8] mb-1">Spread (bps)</label>
+                      <input
+                        id="pdm-sim-spread"
+                        type="number"
+                        min={0}
+                        max={50}
+                        step={0.5}
+                        value={spreadBps}
+                        onChange={(e) => setSpreadBps(Number(e.target.value))}
+                        className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="pdm-sim-slippage" className="block text-[11px] text-[#8E98A8] mb-1">Slippage (bps)</label>
+                      <input
+                        id="pdm-sim-slippage"
+                        type="number"
+                        min={0}
+                        max={50}
+                        step={0.5}
+                        value={slippageBps}
+                        onChange={(e) => setSlippageBps(Number(e.target.value))}
+                        className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8]"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <CustomCsvDatasetControl
+                  dataset={customDataset}
+                  onDatasetLoaded={(ds) => {
+                    setCustomDataset(ds);
+                    setBtError(null);
+                  }}
+                  onClearDataset={() => {
+                    setCustomDataset(null);
+                  }}
+                />
               </div>
 
               {btError && (
-                <div className="px-4 py-3 text-xs text-[#E05260] border border-[#E05260]/30 bg-[#E05260]/10 rounded">
-                  {btError}
+                <div className="px-4 py-3 text-xs text-[#E05260] border border-[#E05260]/30 bg-[#E05260]/10 rounded flex items-center justify-between gap-3">
+                  <span>{btError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void loadBacktestCandles()}
+                    className="underline text-[#F3F5F8] hover:text-[#14B87A] whitespace-nowrap shrink-0"
+                  >
+                    Retry
+                  </button>
                 </div>
               )}
 
               {btLoading ? (
                 <div className="py-16 flex items-center justify-center gap-2 text-xs text-[#8E98A8]">
                   <Loader2 className="w-4 h-4 animate-spin text-[#14B87A]" />
-                  Loading historical candles &amp; executing backtest...
+                  {isTickMode
+                    ? 'Loading 5-year anchor bars & running intrabar tick simulation...'
+                    : 'Loading historical candles & executing backtest...'}
                 </div>
-              ) : !btResult ? (
+              ) : !activeResult ? (
                 <div className="py-12 text-center text-xs text-[#8E98A8]">
                   Not enough historical candle data available for this symbol and timeframe.
                 </div>
@@ -621,74 +869,130 @@ export function ProductDetailModal({
                       <p className="text-[11px] text-[#8E98A8]">Win Rate</p>
                       <p
                         className={`font-mono tabular-nums text-lg font-semibold mt-0.5 ${
-                          btResult.winRate >= 50 ? 'text-[#14B87A]' : 'text-[#E05260]'
+                          activeResult.winRate >= 50 ? 'text-[#14B87A]' : 'text-[#E05260]'
                         }`}
                       >
-                        {btResult.winRate.toFixed(1)}%
+                        {activeResult.winRate.toFixed(1)}%
                       </p>
                     </div>
                     <div className="py-3.5 sm:px-4">
                       <p className="text-[11px] text-[#8E98A8]">Max Drawdown</p>
                       <p className="font-mono tabular-nums text-lg font-semibold text-[#E05260] mt-0.5">
-                        -{btResult.maxDrawdownPct.toFixed(2)}%
+                        -{activeResult.maxDrawdownPct.toFixed(2)}%
                       </p>
                     </div>
                     <div className="py-3.5 pr-4 sm:px-4">
                       <p className="text-[11px] text-[#8E98A8]">Net Return</p>
                       <p
                         className={`font-mono tabular-nums text-lg font-semibold mt-0.5 ${
-                          btResult.netReturnPct >= 0 ? 'text-[#14B87A]' : 'text-[#E05260]'
+                          activeResult.netReturnPct >= 0 ? 'text-[#14B87A]' : 'text-[#E05260]'
                         }`}
                       >
-                        {btResult.netReturnPct >= 0 ? '+' : ''}
-                        {btResult.netReturnPct.toFixed(2)}%
+                        {activeResult.netReturnPct >= 0 ? '+' : ''}
+                        {activeResult.netReturnPct.toFixed(2)}%
                       </p>
                     </div>
                     <div className="py-3.5 sm:px-4">
                       <p className="text-[11px] text-[#8E98A8]">Profit Factor</p>
                       <p className="font-mono tabular-nums text-lg font-semibold text-[#F3F5F8] mt-0.5">
-                        {btResult.profitFactor === null ? '∞' : btResult.profitFactor.toFixed(2)}
+                        {activeResult.profitFactor === null ? '∞' : activeResult.profitFactor.toFixed(2)}
                       </p>
                     </div>
                     <div className="py-3.5 sm:pl-4">
                       <p className="text-[11px] text-[#8E98A8]">Executions</p>
                       <p className="font-mono tabular-nums text-lg font-semibold text-[#F3F5F8] mt-0.5">
-                        {btResult.trades.length}{' '}
+                        {activeResult.trades.length}{' '}
                         <span className="text-xs font-normal text-[#8E98A8]">
-                          ({btResult.wins}W / {btResult.losses}L)
+                          ({activeResult.wins}W / {activeResult.losses}L)
                         </span>
                       </p>
                     </div>
                   </div>
 
+                  {isTickMode && tickResult && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                      <div className="p-3 bg-[#0B0E14] border border-white/[0.08] rounded-md">
+                        <p className="text-[11px] text-[#8E98A8]">5Y Ticks Processed</p>
+                        <p className="font-mono tabular-nums text-sm font-semibold text-[#14B87A] mt-0.5">
+                          {tickResult.totalTicks.toLocaleString('en-US')}
+                        </p>
+                        <p className="text-[10px] text-[#8E98A8] mt-0.5">
+                          {tickResult.barsCount} weekly bars × {tickResult.ticksPerBar}
+                        </p>
+                      </div>
+                      <div className="p-3 bg-[#0B0E14] border border-white/[0.08] rounded-md">
+                        <p className="text-[11px] text-[#8E98A8]">Expectancy / Trade</p>
+                        <p
+                          className={`font-mono tabular-nums text-sm font-semibold mt-0.5 ${
+                            tickResult.expectancyUsd >= 0 ? 'text-[#14B87A]' : 'text-[#E05260]'
+                          }`}
+                        >
+                          {formatUsdSigned(tickResult.expectancyUsd)}
+                        </p>
+                        <p className="text-[10px] text-[#8E98A8] mt-0.5">
+                          Avg W ${tickResult.avgWinUsd.toFixed(0)} / L ${tickResult.avgLossUsd.toFixed(0)}
+                        </p>
+                      </div>
+                      <div className="p-3 bg-[#0B0E14] border border-white/[0.08] rounded-md">
+                        <p className="text-[11px] text-[#8E98A8]">Spread &amp; Slippage Drag</p>
+                        <p className="font-mono tabular-nums text-sm font-semibold text-[#D99B26] mt-0.5">
+                          -${tickResult.totalSpreadCostUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </p>
+                        <p className="text-[10px] text-[#8E98A8] mt-0.5">
+                          {tickResult.spreadBps} bps spread · {tickResult.slippageBps} bps slip
+                        </p>
+                      </div>
+                      <div className="p-3 bg-[#0B0E14] border border-white/[0.08] rounded-md">
+                        <p className="text-[11px] text-[#8E98A8]">Coverage Window</p>
+                        <p className="font-mono tabular-nums text-sm font-semibold text-[#F3F5F8] mt-0.5 truncate">
+                          {tickResult.dateStart} – {tickResult.dateEnd}
+                        </p>
+                        <p className="text-[10px] text-[#8E98A8] mt-0.5">
+                          End eq ${tickResult.endingEquity.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Equity Curve */}
                   <div className="p-4 bg-[#0B0E14] border border-white/[0.08] rounded-md">
-                    <div className="flex items-center justify-between gap-2 mb-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2 text-xs">
                       <span className="font-medium text-[#F3F5F8]">
-                        Simulated Equity Curve ($10,000 start)
+                        Simulated Equity Curve ($
+                        {(isTickMode && Number.isFinite(simCapital) && simCapital >= 100
+                          ? simCapital
+                          : 10000
+                        ).toLocaleString('en-US')}{' '}
+                        start)
                       </span>
                       <span className="text-[11px] text-[#8E98A8]">
-                        Feed: {btSourceMode === 'live' ? 'Live market candles' : 'Reference candles'}
-                        <span aria-hidden="true"> · </span>
-                        {candles.length} bars
+                        {isTickMode && tickResult
+                          ? customDataset
+                            ? `Custom CSV (${customDataset.fileName}) · ${tickResult.totalTicks.toLocaleString()} simulated ticks`
+                            : btSourceMode === 'live'
+                              ? `5Y live anchor bars + ${tickResult.totalTicks.toLocaleString()} interpolated ticks`
+                              : `Reference 5Y ticks (${tickResult.totalTicks.toLocaleString()})`
+                          : customDataset
+                            ? `Custom CSV (${customDataset.fileName}) · ${effectiveCandles.length} bars`
+                            : `Feed: ${btSourceMode === 'live' ? 'Live market candles' : 'Reference candles'} · ${effectiveCandles.length} bars`}
                       </span>
                     </div>
                     <div className="h-44 w-full">
                       <ResponsiveContainer width="100%" height="100%">
                         <AreaChart
-                          data={btResult.equityCurve}
+                          data={activeResult.equityCurve}
                           margin={{ top: 6, right: 8, left: 0, bottom: 0 }}
                         >
                           <defs>
                             <linearGradient id="pdEquityGrad" x1="0" y1="0" x2="0" y2="1">
                               <stop
                                 offset="5%"
-                                stopColor={btResult.netPnlUsd >= 0 ? '#14B87A' : '#E05260'}
+                                stopColor={activeResult.netPnlUsd >= 0 ? '#14B87A' : '#E05260'}
                                 stopOpacity={0.28}
                               />
                               <stop
                                 offset="95%"
-                                stopColor={btResult.netPnlUsd >= 0 ? '#14B87A' : '#E05260'}
+                                stopColor={activeResult.netPnlUsd >= 0 ? '#14B87A' : '#E05260'}
                                 stopOpacity={0}
                               />
                             </linearGradient>
@@ -729,14 +1033,18 @@ export function ProductDetailModal({
                             }}
                           />
                           <ReferenceLine
-                            y={10000}
+                            y={
+                              isTickMode && Number.isFinite(simCapital) && simCapital >= 100
+                                ? simCapital
+                                : 10000
+                            }
                             stroke="rgba(255,255,255,0.2)"
                             strokeDasharray="4 4"
                           />
                           <Area
                             type="monotone"
                             dataKey="equity"
-                            stroke={btResult.netPnlUsd >= 0 ? '#14B87A' : '#E05260'}
+                            stroke={activeResult.netPnlUsd >= 0 ? '#14B87A' : '#E05260'}
                             strokeWidth={2}
                             fill="url(#pdEquityGrad)"
                             isAnimationActive={false}
@@ -750,9 +1058,9 @@ export function ProductDetailModal({
                   <div className="bg-[#0B0E14] border border-white/[0.08] rounded-md overflow-hidden">
                     <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-3 flex-wrap">
                       <span className="text-xs font-semibold text-[#F3F5F8]">
-                        Historical Execution Log ({filteredTrades.length})
+                        {isTickMode ? '5-Year Tick Execution Log' : 'Historical Execution Log'} ({filteredTrades.length})
                       </span>
-                      <div className="flex items-center gap-1 text-[11px]">
+                      <div className="flex items-center gap-1 text-[11px]" role="group" aria-label="Filter execution outcomes">
                         {(['all', 'wins', 'losses'] as const).map((key) => (
                           <button
                             key={key}
@@ -805,12 +1113,14 @@ export function ProductDetailModal({
                                     {trade.entryPrice.toFixed(btSymbolDef.decimals)}
                                     <span className="block text-[10px] text-[#8E98A8]">
                                       {trade.entryTime}
+                                      {'entryTick' in trade ? ` · T#${trade.entryTick}` : ''}
                                     </span>
                                   </td>
                                   <td className="py-2.5 px-3 text-[#D6DCE6] whitespace-nowrap">
                                     {trade.exitPrice.toFixed(btSymbolDef.decimals)}
                                     <span className="block text-[10px] text-[#8E98A8]">
                                       {trade.exitTime}
+                                      {'exitTick' in trade ? ` · T#${trade.exitTick}` : ''}
                                     </span>
                                   </td>
                                   <td className="py-2.5 px-3">
@@ -850,9 +1160,9 @@ export function ProductDetailModal({
                   </div>
 
                   <p className="text-[11px] text-[#8E98A8] leading-relaxed">
-                    Historical backtest simulations evaluate signals strictly on closed bars to avoid
-                    lookahead bias. Past simulated win rates and drawdowns do not guarantee future
-                    trading results.
+                    {isTickMode
+                      ? '5-year tick simulations expand weekly historical OHLC anchor bars into deterministic intrabar bid/ask tick paths with configurable spread and slippage. Indicator signals evaluate strictly on closed bars to prevent lookahead bias. Simulated results do not guarantee future performance.'
+                      : 'Historical backtest simulations evaluate signals strictly on closed bars to avoid lookahead bias. Past simulated win rates and drawdowns do not guarantee future trading results.'}
                   </p>
                 </>
               )}
