@@ -3,6 +3,7 @@ import type { User } from 'firebase/auth';
 import {
   Bell,
   CheckCheck,
+  Clock,
   KeyRound,
   Receipt,
   ShieldAlert,
@@ -35,7 +36,7 @@ type NotificationFilter = 'all' | 'alerts' | 'membership';
 
 interface NotificationItem {
   id: string;
-  kind: 'alert' | 'order' | 'license' | 'reset';
+  kind: 'alert' | 'order' | 'license' | 'reset' | 'expiry';
   title: string;
   subtitle: string;
   timestampMs: number;
@@ -177,6 +178,8 @@ export function NotificationsDropdown({
     }
 
     // License updates (revocations + active issued keys)
+    const EXPIRY_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+    const nowTime = Date.now();
     for (const lic of licenses.slice(0, 12)) {
       const ms = toMs(lic.status === 'revoked' ? lic.updatedAt : lic.createdAt);
       list.push({
@@ -197,6 +200,38 @@ export function NotificationsDropdown({
         targetTab: 'licenses',
         tone: lic.status === 'revoked' ? 'negative' : 'neutral',
       });
+
+      // Automated renewal & expiry alerts for active non-lifetime licenses
+      if (lic.status === 'active' && lic.planType !== 'lifetime' && lic.expiresAt) {
+        const expMs = Date.parse(lic.expiresAt);
+        if (Number.isFinite(expMs)) {
+          const remainingMs = expMs - nowTime;
+          if (remainingMs <= 0) {
+            list.push({
+              id: `expiry:${lic.id}:expired`,
+              kind: 'expiry',
+              title: `License expired · ${lic.productName}`,
+              subtitle: `Expired on ${formatFirestoreDate(lic.expiresAt)}. Renew in Billing to restore updates and access.`,
+              timestampMs: nowTime,
+              timeLabel: 'Action needed',
+              targetTab: 'billing',
+              tone: 'negative',
+            });
+          } else if (remainingMs <= EXPIRY_WINDOW_MS) {
+            const daysLeft = Math.max(1, Math.ceil(remainingMs / (24 * 60 * 60 * 1000)));
+            list.push({
+              id: `expiry:${lic.id}:soon:${daysLeft}`,
+              kind: 'expiry',
+              title: `Renewing in ${daysLeft} day${daysLeft === 1 ? '' : 's'} · ${lic.productName}`,
+              subtitle: `Expires ${formatFirestoreDate(lic.expiresAt)}. Open Billing to keep your subscription uninterrupted.`,
+              timestampMs: nowTime - (14 - daysLeft) * 1000,
+              timeLabel: `${daysLeft}d left`,
+              targetTab: 'billing',
+              tone: 'warning',
+            });
+          }
+        }
+      }
     }
 
     // HWID reset approval workflow updates
@@ -281,6 +316,15 @@ export function NotificationsDropdown({
     }
     if (item.kind === 'order') {
       return <Receipt className="w-4 h-4 text-[#14B87A] shrink-0 mt-0.5" />;
+    }
+    if (item.kind === 'expiry') {
+      return (
+        <Clock
+          className={`w-4 h-4 shrink-0 mt-0.5 ${
+            item.tone === 'negative' ? 'text-[#E05260]' : 'text-[#D99B26]'
+          }`}
+        />
+      );
     }
     if (item.kind === 'reset') {
       return item.tone === 'warning' ? (

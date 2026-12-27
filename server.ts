@@ -38,10 +38,29 @@ import {
 import {
   applySecurityHeaders,
   createRateLimiter,
+  getClientIp,
   getRecentSecurityEvents,
   getSecurityEventsForUser,
   recordSecurityEvent,
 } from './server/security.ts';
+import {
+  bankOrdersById,
+  bankOrdersByTransferId,
+  bankOrdersByUid,
+  formatPlaidError,
+  getAllBankOrders,
+  getPlaidClient,
+  getPlaidEnv,
+  getTransferEventCursor,
+  isPlaidConfigured,
+  resolvePlaidWebhookUrl,
+  saveBankOrder,
+  setTransferEventCursor,
+  storeEncryptedAccessToken,
+  verifyPlaidWebhookSignature,
+  type BankOrderStatus,
+  type ServerBankOrderRecord,
+} from './server/plaidService.ts';
 
 const ADMIN_EMAILS = new Set(['maxblanc4577@gmail.com']);
 const consumedSandboxCheckouts = new Map<
@@ -55,8 +74,44 @@ const consumedSandboxCheckouts = new Map<
   }
 >();
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+function getModuleDir(): string {
+  try {
+    if (typeof import.meta?.url === 'string' && import.meta.url.startsWith('file:')) {
+      return path.dirname(fileURLToPath(import.meta.url));
+    }
+  } catch {
+    // fall through for bundled runtimes
+  }
+  const cjsDir = (globalThis as Record<string, unknown>).__dirname;
+  if (typeof cjsDir === 'string' && cjsDir) {
+    return cjsDir;
+  }
+  return process.cwd();
+}
+
+const __dirname = getModuleDir();
+
+function resolveProjectFile(relativePath: string): string | null {
+  const candidates = [
+    path.resolve(__dirname, relativePath),
+    path.resolve(process.cwd(), relativePath),
+    path.resolve(__dirname, '../..', relativePath),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function getRawRequestBody(req: Request): Buffer {
+  const withRaw = req as Request & { rawBody?: Buffer };
+  if (Buffer.isBuffer(withRaw.rawBody)) return withRaw.rawBody;
+  if (Buffer.isBuffer(req.body)) return req.body;
+  if (typeof req.body === 'string') return Buffer.from(req.body, 'utf8');
+  return Buffer.alloc(0);
+}
 
 function normalizeSecret(raw: string | undefined): string {
   if (!raw) return '';
@@ -116,6 +171,7 @@ const STRIPE_SECRET_KEY = normalizeSecret(process.env.STRIPE_SECRET_KEY);
 const STRIPE_WEBHOOK_SECRET = normalizeSecret(process.env.STRIPE_WEBHOOK_SECRET);
 const LICENSE_SIGNING_SECRET =
   normalizeSecret(process.env.LICENSE_SIGNING_SECRET) || crypto.randomBytes(32).toString('hex');
+const ADMIN_PASSCODE = normalizeSecret(process.env.ADMIN_PASSCODE);
 
 const stripeKeyValid = isLikelyStripeSecretKey(STRIPE_SECRET_KEY);
 if (STRIPE_SECRET_KEY && !stripeKeyValid) {
@@ -150,17 +206,19 @@ async function whopFetch(
 }
 
 // Initialize Firebase Admin strictly with projectId for ID token verification (requires zero IAM)
-let adminProjectId = '';
-try {
-  const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
-  if (fs.existsSync(cfgPath)) {
-    const parsedCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
-    if (parsedCfg.projectId && parsedCfg.projectId !== 'remixed-project-id') {
-      adminProjectId = parsedCfg.projectId;
+let adminProjectId = normalizeSecret(process.env.FIREBASE_PROJECT_ID);
+if (!adminProjectId) {
+  try {
+    const cfgPath = resolveProjectFile('firebase-applet-config.json');
+    if (cfgPath) {
+      const parsedCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
+      if (parsedCfg.projectId && parsedCfg.projectId !== 'remixed-project-id') {
+        adminProjectId = parsedCfg.projectId;
+      }
     }
+  } catch {
+    adminProjectId = '';
   }
-} catch {
-  adminProjectId = '';
 }
 
 const adminApp =
@@ -182,8 +240,8 @@ interface IndicatorAllowlistEntry {
 
 const indicatorAllowlist = new Map<string, IndicatorAllowlistEntry>();
 try {
-  const indPath = path.resolve(__dirname, 'src/shared/dadforexIndicators.json');
-  if (fs.existsSync(indPath)) {
+  const indPath = resolveProjectFile('src/shared/dadforexIndicators.json');
+  if (indPath) {
     const rawList = JSON.parse(fs.readFileSync(indPath, 'utf8')) as (IndicatorAllowlistEntry & { priceCents?: number })[];
     for (const item of rawList) {
       if (
@@ -359,7 +417,7 @@ function addDaysIso(days: number): string {
 }
 
 function getValidatedOrigin(req: Request): string {
-  const configured = process.env.APP_URL?.trim();
+  const configured = (process.env.APP_URL || process.env.URL || '').trim();
   if (configured && /^https?:\/\//.test(configured)) {
     return configured.replace(/\/+$/, '');
   }
@@ -850,6 +908,38 @@ const metadataItemsSchema = z
 
 const createCheckoutSchema = z.object({
   items: z.array(cartItemSchema).min(1).max(10),
+  provider: z.enum(['auto', 'stripe', 'whop']).optional(),
+});
+
+const plaidLinkTokenSchema = z.object({
+  legalName: z.string().trim().min(2).max(120).optional(),
+});
+
+const plaidCreateTransferSchema = z.object({
+  publicToken: z.string().min(10).max(512),
+  accountId: z.string().min(4).max(256),
+  accountMask: z.string().regex(/^[0-9]{2,4}$/).default('0000'),
+  institutionName: z.string().trim().min(1).max(120).default('US Bank'),
+  legalName: z.string().trim().min(2).max(120),
+  consentAccepted: z.literal(true),
+  items: z.array(cartItemSchema).min(1).max(10),
+});
+
+const manualBankOrderSchema = z.object({
+  legalName: z.string().trim().min(2).max(120),
+  items: z.array(cartItemSchema).min(1).max(10),
+});
+
+const plaidSandboxSimulateSchema = z.object({
+  orderId: z.string().regex(/^[a-zA-Z0-9_-]{4,128}$/),
+  eventType: z.enum(['posted', 'settled', 'failed', 'returned']),
+});
+
+const adminGenerateLicenseSchema = z.object({
+  productId: z.string().regex(/^[a-z0-9-]+$/).max(64),
+  planType: z.enum(['starter_trial', 'monthly', 'lifetime']),
+  ownerEmail: z.string().email().max(254).optional(),
+  seatLimit: z.number().int().min(1).max(5).optional(),
 });
 
 const confirmSandboxSchema = z.object({
@@ -960,33 +1050,144 @@ function parseMetadataItems(raw: string | undefined): { productId: string; planT
 // Express Server Setup
 // -----------------------------------------------------------------------------
 
-async function startServer() {
+export function createApiApp(): express.Express {
   const app = express();
   app.disable('x-powered-by');
+
+  const allowedCorsOrigins = new Set(
+    String(process.env.CORS_ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .flatMap((item) => {
+        try {
+          return [new URL(item).origin];
+        } catch {
+          return [];
+        }
+      }),
+  );
+
+  app.use('/api', (req: Request, res: Response, next: express.NextFunction) => {
+    const originHeader = req.headers.origin;
+    if (originHeader && allowedCorsOrigins.has(originHeader)) {
+      res.setHeader('Access-Control-Allow-Origin', originHeader);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
   app.set('trust proxy', 1);
   app.use(applySecurityHeaders);
 
   const authRateLimit = createRateLimiter({ name: 'auth', windowMs: 60_000, maxRequests: 25 });
+  const authBruteForceLimit = createRateLimiter({
+    name: 'auth-failures',
+    windowMs: 10 * 60_000,
+    maxRequests: 10,
+    blockDurationMs: 10 * 60_000,
+    skipSuccessfulRequests: true,
+    message: 'Too many failed authentication attempts. Please wait 10 minutes and try again.',
+  });
   const checkoutRateLimit = createRateLimiter({ name: 'checkout', windowMs: 60_000, maxRequests: 20 });
+  const paymentVerifyLimit = createRateLimiter({
+    name: 'payment-verify',
+    windowMs: 60_000,
+    maxRequests: 10,
+    blockDurationMs: 2 * 60_000,
+    message: 'Too many payment verification attempts. Please wait a couple of minutes and try again.',
+  });
+  const healthProbeLimit = createRateLimiter({
+    name: 'health-probe',
+    windowMs: 60_000,
+    maxRequests: 6,
+    message: 'Too many gateway health checks. Please wait a minute and try again.',
+  });
   const licenseRateLimit = createRateLimiter({ name: 'license', windowMs: 60_000, maxRequests: 30 });
+  const licenseVerifyLimit = createRateLimiter({
+    name: 'license-verify',
+    windowMs: 60_000,
+    maxRequests: 12,
+    message: 'Too many license verification attempts. Please wait a minute and try again.',
+  });
+  const licenseVerifyBruteForceLimit = createRateLimiter({
+    name: 'license-verify-failures',
+    windowMs: 10 * 60_000,
+    maxRequests: 5,
+    blockDurationMs: 10 * 60_000,
+    skipSuccessfulRequests: true,
+    message: 'Too many failed license verification attempts. Please wait 10 minutes and try again.',
+  });
+  const auditRateLimit = createRateLimiter({
+    name: 'audit',
+    windowMs: 60_000,
+    maxRequests: 20,
+    message: 'Too many audit log requests. Please wait a minute and try again.',
+  });
   const downloadRateLimit = createRateLimiter({ name: 'download', windowMs: 60_000, maxRequests: 20 });
   const webhookRateLimit = createRateLimiter({ name: 'webhook', windowMs: 60_000, maxRequests: 120 });
   const webhookInspectLimit = createRateLimiter({ name: 'webhook-inspect', windowMs: 60_000, maxRequests: 60 });
   const webhookTestLimit = createRateLimiter({ name: 'webhook-test', windowMs: 60_000, maxRequests: 10 });
+  const webhookDispatchLimit = createRateLimiter({ name: 'webhook-dispatch', windowMs: 60_000, maxRequests: 20 });
+  const adminAuthLimit = createRateLimiter({
+    name: 'admin-auth',
+    windowMs: 15 * 60_000,
+    maxRequests: 10,
+    blockDurationMs: 15 * 60_000,
+    message: 'Too many admin sign-in attempts. Please wait 15 minutes and try again.',
+  });
+  const adminAuthBruteForceLimit = createRateLimiter({
+    name: 'admin-auth-failures',
+    windowMs: 15 * 60_000,
+    maxRequests: 5,
+    blockDurationMs: 15 * 60_000,
+    skipSuccessfulRequests: true,
+    message: 'Admin sign-in temporarily locked after repeated failed attempts. Please wait 15 minutes.',
+  });
+  const adminMutationLimit = createRateLimiter({
+    name: 'admin-mutation',
+    windowMs: 60_000,
+    maxRequests: 15,
+    message: 'Too many administrative changes in a short period. Please slow down and try again.',
+  });
+  const adminApiLimit = createRateLimiter({ name: 'admin-api', windowMs: 60_000, maxRequests: 60 });
   const marketRateLimit = createRateLimiter({ name: 'market', windowMs: 60_000, maxRequests: 120 });
   const apiGeneralLimit = createRateLimiter({ name: 'api-general', windowMs: 60_000, maxRequests: 240 });
 
   app.use('/api', apiGeneralLimit);
-  app.use('/api/auth/whop', authRateLimit);
+  app.use('/api/admin/auth/login', adminAuthLimit, adminAuthBruteForceLimit);
+  app.use('/api/admin/auth/setup', adminAuthLimit, adminAuthBruteForceLimit);
+  app.use('/api/admin/licenses/generate', adminMutationLimit);
+  app.use('/api/admin/manual-bank', adminMutationLimit);
+  app.use('/api/admin/hwid-resets', adminMutationLimit);
+  app.use('/api/admin', adminApiLimit);
+  app.use('/api/auth/whop', authRateLimit, authBruteForceLimit);
+  app.use('/api/security/audit', auditRateLimit);
+  app.use('/api/licenses/audit-logs', auditRateLimit);
+  app.use('/api/licenses/verify-hardware', licenseVerifyLimit, licenseVerifyBruteForceLimit);
+  app.use('/api/licenses/bind-hardware', licenseVerifyLimit, licenseVerifyBruteForceLimit);
+  app.use('/api/licenses/rotate', licenseVerifyLimit);
+  app.use('/api/licenses', licenseRateLimit);
+  app.use('/api/checkout/whop-health', healthProbeLimit);
+  app.use('/api/checkout/plaid-health', healthProbeLimit);
+  app.use('/api/checkout/confirm-sandbox', paymentVerifyLimit);
+  app.use('/api/checkout/verify-whop', paymentVerifyLimit);
+  app.use('/api/checkout/verify-stripe', paymentVerifyLimit);
   app.use('/api/checkout', checkoutRateLimit);
   app.use('/api/payments', checkoutRateLimit);
-  app.use('/api/licenses', licenseRateLimit);
   app.use('/api/download', downloadRateLimit);
   app.use('/api/indicators/download', downloadRateLimit);
   app.use('/api/webhooks/whop/events', webhookInspectLimit);
   app.use('/api/webhooks/whop/simulate', webhookInspectLimit);
   app.use('/api/webhooks/whop/stream', webhookInspectLimit);
   app.use('/api/webhooks/endpoints/test', webhookTestLimit);
+  app.use('/api/webhooks/endpoints/dispatch', webhookDispatchLimit);
   app.use('/api/webhooks/endpoints/secret', webhookInspectLimit);
   app.use('/api/webhooks', webhookRateLimit);
   app.use('/api/market', marketRateLimit);
@@ -1213,7 +1414,7 @@ async function startServer() {
       return;
     }
 
-    const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from('');
+    const rawBody = getRawRequestBody(req);
     const valid = verifyWhopWebhookSignature({
       rawBody,
       webhookId,
@@ -1312,7 +1513,7 @@ async function startServer() {
 
       let event: Stripe.Event;
       try {
-        event = stripeClient.webhooks.constructEvent(req.body, sig, STRIPE_WEBHOOK_SECRET);
+        event = stripeClient.webhooks.constructEvent(getRawRequestBody(req), sig, STRIPE_WEBHOOK_SECRET);
       } catch {
         res.status(400).json({ error: 'Invalid Stripe webhook signature.' });
         return;
@@ -1381,6 +1582,209 @@ async function startServer() {
       } catch {
         res.status(500).json({ error: 'Webhook processing failed.' });
       }
+    },
+  );
+
+  // Helper to release signed software licenses strictly after bank funds settle or manual wire receipt is confirmed.
+  function releaseLicensesForBankOrder(order: ServerBankOrderRecord): ServerBankOrderRecord {
+    if (order.licensesReleased && Array.isArray(order.releasedLicenses)) {
+      return order;
+    }
+    const nowIso = new Date().toISOString();
+    const issued = order.items.map((item, idx) =>
+      issueSignedLicensePayload({
+        uid: order.uid,
+        orderId: order.id,
+        productId: item.productId,
+        productName: item.productName,
+        planType: item.planType,
+        seatLimit: item.seatLimit,
+        expiresAt: item.planType === 'lifetime' ? 'Perpetual' : addDaysIso(30),
+        deterministicSeed: `${order.id}:${idx}:${item.productId}`,
+      }),
+    );
+    order.licensesReleased = true;
+    order.releasedLicenses = issued;
+    order.settledAt = order.settledAt || nowIso;
+    order.updatedAt = nowIso;
+    return saveBankOrder(order);
+  }
+
+  function applyPlaidTransferStatus(
+    order: ServerBankOrderRecord,
+    nextStatus: BankOrderStatus,
+    failureReason?: string,
+  ): ServerBankOrderRecord {
+    order.status = nextStatus;
+    order.updatedAt = new Date().toISOString();
+    if (failureReason) {
+      order.failureReason = failureReason.slice(0, 200);
+    }
+    if (nextStatus === 'settled') {
+      return releaseLicensesForBankOrder(order);
+    }
+    return saveBankOrder(order);
+  }
+
+  async function syncPlaidTransferEventsFromApi(): Promise<{
+    synced: number;
+    updatedOrders: number;
+    cursor: number;
+  }> {
+    const client = getPlaidClient();
+    if (!client) {
+      return { synced: 0, updatedOrders: 0, cursor: getTransferEventCursor() };
+    }
+    let afterId = getTransferEventCursor();
+    let synced = 0;
+    let updatedOrders = 0;
+
+    for (let page = 0; page < 5; page += 1) {
+      const resp = await client.transfer.event.sync({ after_id: afterId, count: 100 });
+      const events = Array.isArray(resp.transfer_events) ? resp.transfer_events : [];
+      if (events.length === 0) break;
+
+      for (const ev of events) {
+        synced += 1;
+        const evId = Number(ev.event_id);
+        if (Number.isFinite(evId) && evId > afterId) {
+          afterId = evId;
+        }
+        const transferId = typeof ev.transfer_id === 'string' ? ev.transfer_id : '';
+        const order = transferId ? bankOrdersByTransferId.get(transferId) : undefined;
+        if (!order) continue;
+
+        const evType = String(ev.event_type || '').toLowerCase();
+        const reason =
+          (ev.failure_reason &&
+            (ev.failure_reason.description || ev.failure_reason.ach_return_code)) ||
+          undefined;
+
+        if (evType === 'pending') {
+          applyPlaidTransferStatus(order, 'pending');
+          updatedOrders += 1;
+        } else if (evType === 'posted') {
+          if (order.status !== 'settled') {
+            applyPlaidTransferStatus(order, 'posted');
+            updatedOrders += 1;
+          }
+        } else if (evType === 'settled' || evType === 'funds_available') {
+          applyPlaidTransferStatus(order, 'settled');
+          updatedOrders += 1;
+        } else if (evType === 'failed') {
+          applyPlaidTransferStatus(order, 'failed', reason);
+          updatedOrders += 1;
+        } else if (evType === 'returned') {
+          applyPlaidTransferStatus(order, 'returned', reason);
+          updatedOrders += 1;
+        }
+      }
+
+      if (events.length < 100) break;
+    }
+
+    setTransferEventCursor(afterId);
+    return { synced, updatedOrders, cursor: getTransferEventCursor() };
+  }
+
+  // IMPORTANT: Plaid webhook endpoint MUST receive raw unparsed bytes so the ES256
+  // Plaid-Verification JWT request_body_sha256 claim matches the exact payload.
+  app.post(
+    '/api/webhooks/plaid',
+    express.raw({ type: 'application/json', limit: '2mb' }),
+    async (req: Request, res: Response) => {
+      if (!getPlaidClient()) {
+        res.status(503).json({
+          error: 'Plaid is not configured. Set PLAID_CLIENT_ID and PLAID_SECRET.',
+        });
+        return;
+      }
+      const rawBody = getRawRequestBody(req);
+      const headerSig = req.headers['plaid-verification'];
+      const verification = await verifyPlaidWebhookSignature(
+        rawBody,
+        typeof headerSig === 'string' ? headerSig : undefined,
+      );
+
+      if (!verification.valid) {
+        recordSecurityEvent({
+          event: 'plaid.webhook_invalid',
+          req,
+          detail: verification.reason || 'Plaid webhook signature failed',
+        });
+        appendWebhookLog({
+          webhookId: makeSafeId('plaid_rej'),
+          uid: 'system',
+          eventType: 'PLAID_WEBHOOK_REJECTED',
+          billingReason: 'ach_debit',
+          paymentId: verification.keyId || 'unknown',
+          amountCents: 0,
+          currency: 'USD',
+          cardLast4: 'ACH ',
+          status: 'rejected',
+          substatus: 'invalid_jwt',
+          signatureVerified: false,
+          simulated: getPlaidEnv() === 'sandbox',
+          outcome: verification.reason || 'Rejected unverified Plaid webhook.',
+          receivedAt: new Date().toISOString(),
+          payload: { error: verification.reason || 'invalid_signature' },
+        });
+        res.status(401).json({ error: verification.reason || 'Invalid Plaid webhook signature.' });
+        return;
+      }
+
+      let bodyJson: Record<string, unknown> = {};
+      try {
+        bodyJson = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown>;
+      } catch {
+        res.status(400).json({ error: 'Invalid Plaid webhook JSON body.' });
+        return;
+      }
+
+      const webhookType = String(bodyJson.webhook_type || '');
+      const webhookCode = String(bodyJson.webhook_code || '');
+      recordSecurityEvent({
+        event: 'plaid.webhook_verified',
+        req,
+        detail: `${webhookType}:${webhookCode}`,
+      });
+
+      let syncSummary = { synced: 0, updatedOrders: 0, cursor: getTransferEventCursor() };
+      if (webhookType === 'TRANSFER' && webhookCode === 'TRANSFER_EVENTS_UPDATE') {
+        try {
+          syncSummary = await syncPlaidTransferEventsFromApi();
+        } catch (err) {
+          const safeErr = formatPlaidError(err, 'Verified webhook received, but transfer event sync failed.');
+          console.error('[Plaid webhook sync error]', safeErr.errorCode || safeErr.status, safeErr.message);
+          res.status(502).json({ error: safeErr.message, errorCode: safeErr.errorCode });
+          return;
+        }
+      }
+
+      appendWebhookLog({
+        webhookId: makeSafeId('plaid_wh'),
+        uid: 'system',
+        eventType: `${webhookType || 'TRANSFER'}.${webhookCode || 'EVENT'}`,
+        billingReason: 'ach_debit',
+        paymentId: `cursor_${syncSummary.cursor}`,
+        amountCents: 0,
+        currency: 'USD',
+        cardLast4: 'ACH ',
+        status: 'verified',
+        substatus: `${syncSummary.updatedOrders}_orders_updated`,
+        signatureVerified: true,
+        simulated: getPlaidEnv() === 'sandbox',
+        outcome: `Verified ES256 JWT; synced ${syncSummary.synced} event(s), updated ${syncSummary.updatedOrders} order(s).`,
+        receivedAt: new Date().toISOString(),
+        payload: {
+          webhook_type: webhookType,
+          webhook_code: webhookCode,
+          environment: getPlaidEnv(),
+          syncSummary,
+        },
+      });
+
+      res.json({ received: true, verified: true, ...syncSummary });
     },
   );
 
@@ -1607,6 +2011,27 @@ async function startServer() {
     res.json({ status: 'ok', brand: 'MaximeFX', time: new Date().toISOString() });
   });
 
+  // Safe single-node deployment readiness probe (exposes booleans only, never secrets)
+  app.get('/api/health/readiness', (_req: Request, res: Response) => {
+    const whopActive = whopEnabled && !whopAuthFailed;
+    const checkoutMode = whopActive ? 'whop' : stripeClient ? 'stripe' : 'sandbox';
+    const webhookSecretConfigured = Boolean(
+      WHOP_WEBHOOK_SECRET || (stripeClient && STRIPE_WEBHOOK_SECRET),
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      status: 'ok',
+      checkoutMode,
+      whopConfigured: whopActive,
+      stripeConfigured: Boolean(stripeClient),
+      webhookSecretConfigured,
+      firebaseAdminReady: Boolean(adminApp),
+      isProduction: IS_PROD,
+      nodeVersion: process.version,
+      time: new Date().toISOString(),
+    });
+  });
+
   app.get('/api/checkout/config', (_req: Request, res: Response) => {
     const whopActive = whopEnabled && !whopAuthFailed;
     const mode = whopActive ? 'whop' : stripeClient ? 'stripe' : 'sandbox';
@@ -1617,8 +2042,12 @@ async function startServer() {
       whopApiBase: WHOP_API_BASE,
       whopWebhookConfigured: Boolean(WHOP_WEBHOOK_SECRET),
       stripeConfigured: Boolean(stripeClient),
+      stripeWebhookConfigured: Boolean(stripeClient && STRIPE_WEBHOOK_SECRET),
+      plaidConfigured: isPlaidConfigured(),
+      plaidEnv: getPlaidEnv(),
+      manualBankEnabled: true,
       webhookConfigured: Boolean(
-        WHOP_WEBHOOK_SECRET || (stripeClient && STRIPE_WEBHOOK_SECRET),
+        WHOP_WEBHOOK_SECRET || (stripeClient && STRIPE_WEBHOOK_SECRET) || isPlaidConfigured(),
       ),
       webhookEndpoint: WHOP_WEBHOOK_SECRET || whopActive || !stripeClient ? '/api/webhooks/whop' : '/api/webhooks/stripe',
       currency: 'USD',
@@ -1674,6 +2103,47 @@ async function startServer() {
         apiBase: WHOP_API_BASE,
         status: 502,
         detail: `Unable to reach ${WHOP_API_BASE}.`,
+      });
+    }
+  });
+
+  // Safe credential health check against the configured Plaid environment (never exposes secrets or link tokens).
+  app.get('/api/checkout/plaid-health', async (_req: Request, res: Response) => {
+    const env = getPlaidEnv();
+    const client = getPlaidClient();
+    if (!client) {
+      res.json({
+        configured: false,
+        ok: false,
+        environment: env,
+        status: 0,
+        message: 'PLAID_CLIENT_ID and/or PLAID_SECRET are missing or placeholder values.',
+      });
+      return;
+    }
+    try {
+      const resp = await client.link.createToken({
+        client_name: 'MaximeFX Trading',
+        language: 'en',
+        country_codes: ['US'],
+        products: ['transfer'],
+        user: { client_user_id: 'maximefx-health-probe' },
+      });
+      res.json({
+        configured: true,
+        ok: Boolean(resp.link_token),
+        environment: env,
+        status: 200,
+        expiration: resp.expiration,
+      });
+    } catch (err) {
+      const safeErr = formatPlaidError(err, 'Plaid Link token probe failed.');
+      console.error('[Plaid checkout health probe failed]', env, safeErr.errorCode || safeErr.status, safeErr.message);
+      res.status(502).json({
+        configured: true,
+        ok: false,
+        environment: env,
+        ...safeErr,
       });
     }
   });
@@ -2013,6 +2483,141 @@ async function startServer() {
       error: errorMessage || undefined,
       deliveredAt: new Date().toISOString(),
     });
+  });
+
+  const webhookDispatchTargetSchema = z.object({
+    endpointId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+    url: z.string().trim().min(12).max(500),
+    secretVersion: z.number().int().min(1).max(1000).default(1),
+  });
+
+  const webhookDispatchRequestSchema = z.object({
+    eventType: memberWebhookEventSchema,
+    data: z.record(z.string().max(64), z.unknown()).default({}),
+    endpoints: z.array(webhookDispatchTargetSchema).min(1).max(10),
+  });
+
+  app.post('/api/webhooks/endpoints/dispatch', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+
+    const parsedBody = webhookDispatchRequestSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      res.status(400).json({ error: 'Invalid lifecycle event dispatch payload.' });
+      return;
+    }
+
+    let safeDataJson: string;
+    try {
+      safeDataJson = JSON.stringify(parsedBody.data.data);
+    } catch {
+      res.status(400).json({ error: 'Event payload data must be valid JSON.' });
+      return;
+    }
+    if (safeDataJson.length > 8192) {
+      res.status(413).json({ error: 'Event payload data exceeds maximum allowed size.' });
+      return;
+    }
+
+    const { eventType, endpoints } = parsedBody.data;
+    const nowIso = new Date().toISOString();
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const parsedData = JSON.parse(safeDataJson) as Record<string, unknown>;
+
+    const results = await Promise.all(
+      endpoints.map(async (target) => {
+        const deliveryId = `dlv_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+        const urlCheck = await validateOutboundWebhookUrl(target.url);
+        if ('error' in urlCheck) {
+          return {
+            endpointId: target.endpointId,
+            ok: false,
+            statusCode: 0,
+            latencyMs: 0,
+            deliveryId,
+            deliveredAt: nowIso,
+            error: urlCheck.error,
+          };
+        }
+
+        const secret = deriveMemberWebhookSecret(
+          caller.uid,
+          target.endpointId,
+          target.secretVersion,
+        );
+        const payloadBody = JSON.stringify({
+          id: deliveryId,
+          event: eventType,
+          api_version: '2026-01',
+          simulated: false,
+          test_delivery: false,
+          created_at: nowIso,
+          account_id: caller.uid,
+          data: parsedData,
+        });
+        const signature = crypto
+          .createHmac('sha256', secret)
+          .update(`${timestamp}.${payloadBody}`)
+          .digest('hex');
+        const signatureHeader = `t=${timestamp},v1=${signature}`;
+
+        const startedAt = Date.now();
+        let statusCode = 0;
+        let ok = false;
+        let errorMessage = '';
+
+        try {
+          const targetRes = await fetch(urlCheck.parsed.toString(), {
+            method: 'POST',
+            redirect: 'manual',
+            signal: AbortSignal.timeout(5000),
+            headers: {
+              'Content-Type': 'application/json',
+              'User-Agent': 'MaximeFX-Webhooks/1.0',
+              'X-MaximeFX-Event': eventType,
+              'X-MaximeFX-Delivery': deliveryId,
+              'X-MaximeFX-Timestamp': timestamp,
+              'X-MaximeFX-Signature': signatureHeader,
+            },
+            body: payloadBody,
+          });
+          statusCode = targetRes.status;
+          ok = statusCode >= 200 && statusCode < 300;
+          if (!ok) {
+            errorMessage =
+              statusCode >= 300 && statusCode < 400
+                ? `Endpoint returned redirect HTTP ${statusCode} (redirects are not followed).`
+                : `Endpoint responded with HTTP ${statusCode}.`;
+          }
+        } catch (err) {
+          errorMessage =
+            err instanceof Error && err.name === 'TimeoutError'
+              ? 'Delivery timed out after 5 seconds.'
+              : 'Could not reach the endpoint URL.';
+        }
+
+        const latencyMs = Math.max(1, Date.now() - startedAt);
+        return {
+          endpointId: target.endpointId,
+          ok,
+          statusCode,
+          latencyMs,
+          deliveryId,
+          deliveredAt: new Date().toISOString(),
+          ...(errorMessage ? { error: errorMessage } : {}),
+        };
+      }),
+    );
+
+    const okCount = results.filter((r) => r.ok).length;
+    recordSecurityEvent({
+      event: 'webhook.lifecycle_dispatched',
+      req,
+      uid: caller.uid,
+      detail: `${eventType} → ${okCount}/${results.length} delivered`,
+    });
+
+    res.json({ eventType, results });
   });
 
   // Real-time Server-Sent Events stream for live webhook deliveries (Bearer auth via fetch stream)
@@ -2927,6 +3532,923 @@ async function startServer() {
     },
   );
 
+  // ---------------------------------------------------------------------------
+  // Admin Backend Login & Operations Console API (/api/admin/*)
+  // ---------------------------------------------------------------------------
+  const ADMIN_SESSION_PREFIX = 'mfxadm_';
+  const ADMIN_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+  const MAX_ADMIN_SESSIONS = 50;
+
+  interface ClaimedAdminCredential {
+    label: string;
+    saltHex: string;
+    hashHex: string;
+    createdAt: string;
+  }
+
+  interface AdminSessionRecord {
+    token: string;
+    id: string;
+    label: string;
+    method: 'env_passcode' | 'setup_password';
+    createdAt: string;
+    expiresAt: number;
+  }
+
+  let claimedAdminCredential: ClaimedAdminCredential | null = null;
+  const adminSessions = new Map<string, AdminSessionRecord>();
+
+  function hashAdminPassword(password: string, saltHex?: string): Promise<{ saltHex: string; hashHex: string }> {
+    const salt = saltHex ? Buffer.from(saltHex, 'hex') : crypto.randomBytes(16);
+    return new Promise((resolve, reject) => {
+      crypto.scrypt(password, salt, 64, { N: 16384, r: 8, p: 1 }, (err, derived) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve({ saltHex: salt.toString('hex'), hashHex: derived.toString('hex') });
+      });
+    });
+  }
+
+  function safeCompareSecret(input: string, expected: string): boolean {
+    const a = crypto.createHash('sha256').update(input, 'utf8').digest();
+    const b = crypto.createHash('sha256').update(expected, 'utf8').digest();
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  function purgeExpiredAdminSessions(): void {
+    const now = Date.now();
+    for (const [tok, sess] of adminSessions.entries()) {
+      if (sess.expiresAt <= now) {
+        adminSessions.delete(tok);
+      }
+    }
+  }
+
+  function createAdminSession(label: string, method: 'env_passcode' | 'setup_password'): AdminSessionRecord {
+    purgeExpiredAdminSessions();
+    if (adminSessions.size >= MAX_ADMIN_SESSIONS) {
+      const oldestKey = adminSessions.keys().next().value;
+      if (oldestKey) adminSessions.delete(oldestKey);
+    }
+    const token = `${ADMIN_SESSION_PREFIX}${crypto.randomBytes(24).toString('hex')}`;
+    const now = Date.now();
+    const record: AdminSessionRecord = {
+      token,
+      id: `adm_${crypto.randomBytes(6).toString('hex')}`,
+      label: label.slice(0, 80),
+      method,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: now + ADMIN_SESSION_TTL_MS,
+    };
+    adminSessions.set(token, record);
+    return record;
+  }
+
+  interface VerifiedAdminCaller {
+    id: string;
+    label: string;
+    authType: 'backend_session' | 'firebase_admin';
+    uid?: string;
+  }
+
+  async function verifyAdminAccess(req: Request, res: Response): Promise<VerifiedAdminCaller | null> {
+    purgeExpiredAdminSessions();
+    const header = req.headers.authorization;
+    if (!header || !header.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Admin authentication required.' });
+      return null;
+    }
+    const token = header.slice('Bearer '.length).trim();
+    if (!token) {
+      res.status(401).json({ error: 'Missing admin token.' });
+      return null;
+    }
+
+    if (token.startsWith(ADMIN_SESSION_PREFIX)) {
+      const session = adminSessions.get(token);
+      if (!session || session.expiresAt <= Date.now()) {
+        if (session) adminSessions.delete(token);
+        recordSecurityEvent({
+          event: 'admin.login_failed',
+          req,
+          detail: 'Expired or invalid backend admin session token',
+        });
+        res.status(401).json({ error: 'Admin session expired. Please sign in again.' });
+        return null;
+      }
+      return {
+        id: session.id,
+        label: session.label,
+        authType: 'backend_session',
+      };
+    }
+
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return null;
+    if (!isCallerAdmin(caller)) {
+      recordSecurityEvent({
+        event: 'admin.login_failed',
+        req,
+        uid: caller.uid,
+        detail: 'Non-admin Firebase account attempted /api/admin access',
+      });
+      res.status(403).json({ error: 'Verified administrator account required.' });
+      return null;
+    }
+    return {
+      id: caller.uid,
+      label: caller.email,
+      authType: 'firebase_admin',
+      uid: caller.uid,
+    };
+  }
+
+  const adminSetupSchema = z.object({
+    label: z.string().trim().min(2).max(80).default('Backend Admin'),
+    password: z.string().min(10).max(128),
+  });
+
+  const adminLoginSchema = z.object({
+    password: z.string().min(1).max(128),
+  });
+
+  app.get('/api/admin/auth/status', (_req: Request, res: Response) => {
+    const envPasscodeConfigured = Boolean(ADMIN_PASSCODE);
+    const hasClaimedCredential = Boolean(claimedAdminCredential);
+    res.json({
+      envPasscodeConfigured,
+      hasClaimedCredential,
+      setupRequired: !envPasscodeConfigured && !hasClaimedCredential,
+      firebaseAdminReady: Boolean(adminApp),
+      adminEmailCount: ADMIN_EMAILS.size,
+      persistentSecretConfigured: envPasscodeConfigured,
+    });
+  });
+
+  app.post('/api/admin/auth/setup', async (req: Request, res: Response) => {
+    if (ADMIN_PASSCODE) {
+      res.status(409).json({
+        error: 'ADMIN_PASSCODE is already configured in the server environment. Sign in with that passcode instead.',
+      });
+      return;
+    }
+    if (claimedAdminCredential) {
+      res.status(409).json({
+        error: 'Backend admin password has already been initialized. Please sign in.',
+      });
+      return;
+    }
+
+    const parsed = adminSetupSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Choose an admin label and a password of at least 10 characters.' });
+      return;
+    }
+
+    try {
+      const { saltHex, hashHex } = await hashAdminPassword(parsed.data.password);
+      // Re-check atomically after async scrypt
+      if (ADMIN_PASSCODE || claimedAdminCredential) {
+        res.status(409).json({ error: 'Backend admin setup is already locked.' });
+        return;
+      }
+      claimedAdminCredential = {
+        label: parsed.data.label,
+        saltHex,
+        hashHex,
+        createdAt: new Date().toISOString(),
+      };
+      const session = createAdminSession(parsed.data.label, 'setup_password');
+      recordSecurityEvent({
+        event: 'admin.setup_completed',
+        req,
+        detail: `First-run backend admin password claimed (${parsed.data.label})`,
+      });
+      res.status(201).json({
+        ok: true,
+        token: session.token,
+        session: {
+          id: session.id,
+          label: session.label,
+          method: session.method,
+          createdAt: session.createdAt,
+          expiresAt: new Date(session.expiresAt).toISOString(),
+        },
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to initialize backend admin credentials.' });
+    }
+  });
+
+  app.post('/api/admin/auth/login', async (req: Request, res: Response) => {
+    const parsed = adminLoginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Enter your backend admin password.' });
+      return;
+    }
+
+    if (ADMIN_PASSCODE) {
+      const matched = safeCompareSecret(parsed.data.password, ADMIN_PASSCODE);
+      if (!matched) {
+        recordSecurityEvent({
+          event: 'admin.login_failed',
+          req,
+          detail: 'Invalid ADMIN_PASSCODE attempt',
+        });
+        res.status(401).json({ error: 'Invalid admin password.' });
+        return;
+      }
+      const session = createAdminSession('Environment Admin', 'env_passcode');
+      recordSecurityEvent({
+        event: 'admin.login_success',
+        req,
+        detail: 'Signed in via ADMIN_PASSCODE',
+      });
+      res.json({
+        ok: true,
+        token: session.token,
+        session: {
+          id: session.id,
+          label: session.label,
+          method: session.method,
+          createdAt: session.createdAt,
+          expiresAt: new Date(session.expiresAt).toISOString(),
+        },
+      });
+      return;
+    }
+
+    if (!claimedAdminCredential) {
+      res.status(409).json({
+        error: 'Backend admin password has not been set up yet. Complete first-run setup first.',
+      });
+      return;
+    }
+
+    try {
+      const { hashHex } = await hashAdminPassword(parsed.data.password, claimedAdminCredential.saltHex);
+      const valid = safeEqualHex(hashHex, claimedAdminCredential.hashHex);
+      if (!valid) {
+        recordSecurityEvent({
+          event: 'admin.login_failed',
+          req,
+          detail: 'Invalid backend admin password attempt',
+        });
+        res.status(401).json({ error: 'Invalid admin password.' });
+        return;
+      }
+      const session = createAdminSession(claimedAdminCredential.label, 'setup_password');
+      recordSecurityEvent({
+        event: 'admin.login_success',
+        req,
+        detail: `Signed in as ${claimedAdminCredential.label}`,
+      });
+      res.json({
+        ok: true,
+        token: session.token,
+        session: {
+          id: session.id,
+          label: session.label,
+          method: session.method,
+          createdAt: session.createdAt,
+          expiresAt: new Date(session.expiresAt).toISOString(),
+        },
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to verify admin credentials.' });
+    }
+  });
+
+  app.post('/api/admin/auth/logout', (req: Request, res: Response) => {
+    const header = req.headers.authorization;
+    if (header && header.startsWith('Bearer ')) {
+      const token = header.slice('Bearer '.length).trim();
+      if (token.startsWith(ADMIN_SESSION_PREFIX) && adminSessions.delete(token)) {
+        recordSecurityEvent({
+          event: 'admin.logout',
+          req,
+          detail: 'Backend admin session signed out',
+        });
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/overview', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const whopActive = whopEnabled && !whopAuthFailed;
+    const checkoutMode = whopActive ? 'whop' : stripeClient ? 'stripe' : 'sandbox';
+    const mem = process.memoryUsage();
+    res.json({
+      admin,
+      readiness: {
+        status: 'ok',
+        checkoutMode,
+        whopConfigured: whopActive,
+        stripeConfigured: Boolean(stripeClient),
+        whopWebhookConfigured: Boolean(WHOP_WEBHOOK_SECRET),
+        stripeWebhookConfigured: Boolean(stripeClient && STRIPE_WEBHOOK_SECRET),
+        plaidConfigured: isPlaidConfigured(),
+        plaidEnv: getPlaidEnv(),
+        firebaseAdminReady: Boolean(adminApp),
+        adminPasscodeConfigured: Boolean(ADMIN_PASSCODE),
+        isProduction: IS_PROD,
+        nodeVersion: process.version,
+        uptimeSeconds: Math.floor(process.uptime()),
+        heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+        rssMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+      },
+      counts: {
+        securityEvents: getRecentSecurityEvents(250).length,
+        webhookEvents: webhookEventLog.length,
+        activeSseClients: webhookSseClients.size,
+        activeAdminSessions: adminSessions.size,
+        hwidResetPending: hwidResetRequests.filter((r) => r.status === 'pending').length,
+        hwidResetTotal: hwidResetRequests.length,
+        pendingBankOrders: getAllBankOrders().filter((o) => o.status === 'pending' || o.status === 'posted').length,
+        settledBankOrders: getAllBankOrders().filter((o) => o.status === 'settled').length,
+      },
+      fetchedAt: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/admin/security-audit', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    res.json({
+      events: getRecentSecurityEvents(200),
+      fetchedAt: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/admin/webhooks', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    res.json({
+      webhookConfigured: Boolean(WHOP_WEBHOOK_SECRET),
+      environment: WHOP_ENVIRONMENT,
+      events: webhookEventLog.slice(0, 150),
+      fetchedAt: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/admin/hwid-resets', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    res.json({
+      requests: hwidResetRequests.slice(0, 100),
+      fetchedAt: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/admin/hwid-resets/:id/decision', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const parsed = hwidResetDecisionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid approval decision payload.' });
+      return;
+    }
+    const reqId = String(req.params.id || '').trim();
+    const target = hwidResetRequests.find((r) => r.id === reqId);
+    if (!target) {
+      res.status(404).json({ error: 'Reset approval request not found.' });
+      return;
+    }
+    if (target.status !== 'pending') {
+      res.status(409).json({ error: `This request has already been ${target.status}.` });
+      return;
+    }
+    target.status = parsed.data.decision;
+    target.reviewerEmail = admin.label;
+    if (parsed.data.reviewNote?.trim()) {
+      target.reviewNote = parsed.data.reviewNote.trim().slice(0, 240);
+    }
+    target.reviewedAt = new Date().toISOString();
+
+    recordSecurityEvent({
+      event:
+        parsed.data.decision === 'approved'
+          ? 'license.hwid_reset_approved'
+          : 'license.hwid_reset_denied',
+      req,
+      uid: target.uid,
+      detail: `Admin (${admin.label}) ${parsed.data.decision} HWID reset ${target.id}`,
+    });
+
+    res.json({ ok: true, request: target });
+  });
+
+  // Admin Quick-Action: Generate an HMAC-signed license key directly from the Admin Console
+  app.post('/api/admin/licenses/generate', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const parsed = adminGenerateLicenseSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please choose a valid software product and plan type.' });
+      return;
+    }
+    const product = ALL_PRODUCTS.find((p) => p.id === parsed.data.productId);
+    if (!product) {
+      res.status(404).json({ error: 'Software product not found in catalog.' });
+      return;
+    }
+    const ownerEmail = parsed.data.ownerEmail || 'member@maximefx.com';
+    const orderId = makeSafeId('admord');
+    const seatLimit =
+      parsed.data.seatLimit ??
+      (parsed.data.planType === 'lifetime' ? 3 : parsed.data.planType === 'monthly' ? 2 : 1);
+    const issued = issueSignedLicensePayload({
+      uid: `admin:${ownerEmail.toLowerCase()}`,
+      orderId,
+      productId: product.id,
+      productName: product.name,
+      planType: parsed.data.planType,
+      seatLimit,
+      expiresAt: parsed.data.planType === 'lifetime' ? 'Perpetual' : addDaysIso(30),
+    });
+
+    recordSecurityEvent({
+      event: 'admin.license_generated',
+      req,
+      detail: `${admin.label} issued ${parsed.data.planType} license for ${product.id} (${ownerEmail})`,
+    });
+
+    res.json({ ok: true, license: issued, ownerEmail, generatedAt: new Date().toISOString() });
+  });
+
+  // Admin view of server-authoritative Plaid ACH & manual bank transfer orders (no encrypted tokens returned)
+  app.get('/api/admin/payments/orders', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    res.json({
+      orders: getAllBankOrders(),
+      plaidConfigured: isPlaidConfigured(),
+      plaidEnv: getPlaidEnv(),
+      fetchedAt: new Date().toISOString(),
+    });
+  });
+
+  // Safe runtime diagnostic probe for Plaid credentials (never prints or returns secret values)
+  app.get('/api/admin/payments/plaid-health', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const env = getPlaidEnv();
+    const client = getPlaidClient();
+    if (!client) {
+      res.json({
+        configured: false,
+        ok: false,
+        environment: env,
+        error: 'PLAID_CLIENT_ID and/or PLAID_SECRET are missing or placeholder values.',
+      });
+      return;
+    }
+    try {
+      const resp = await client.link.createToken({
+        client_name: 'MaximeFX Trading',
+        language: 'en',
+        country_codes: ['US'],
+        products: ['transfer'],
+        user: { client_user_id: 'maximefx-health-probe' },
+      });
+      res.json({
+        configured: true,
+        ok: Boolean(resp.link_token),
+        environment: env,
+        expiration: resp.expiration,
+      });
+    } catch (err) {
+      const safeErr = formatPlaidError(err, 'Plaid Link token probe failed.');
+      console.error('[Plaid health probe failed]', env, safeErr.errorCode || safeErr.status, safeErr.message);
+      res.status(502).json({
+        configured: true,
+        ok: false,
+        environment: env,
+        ...safeErr,
+      });
+    }
+  });
+
+  // Admin confirmation of a received manual bank wire/ACH transfer to release license keys
+  app.post('/api/admin/manual-bank/:orderId/confirm', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const orderId = String(req.params.orderId || '').trim();
+    const order = bankOrdersById.get(orderId);
+    if (!order || order.paymentMethod !== 'manual_bank') {
+      res.status(404).json({ error: 'Manual bank transfer order not found.' });
+      return;
+    }
+    if (order.status === 'settled' && order.licensesReleased) {
+      res.json({ ok: true, order, alreadySettled: true });
+      return;
+    }
+    order.status = 'settled';
+    const updated = releaseLicensesForBankOrder(order);
+    recordSecurityEvent({
+      event: 'admin.manual_bank_confirmed',
+      req,
+      uid: updated.uid,
+      detail: `${admin.label} confirmed manual bank transfer ${updated.receiptRef}`,
+    });
+    res.json({ ok: true, order: updated });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Plaid Link + Transfer (ACH Debit) & Manual Bank Transfer Routes
+  // ---------------------------------------------------------------------------
+
+  app.post('/api/payments/plaid/link-token', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+    const client = getPlaidClient();
+    const env = getPlaidEnv();
+    if (!client) {
+      res.status(503).json({
+        error:
+          'Plaid Sandbox is not configured yet. Set PLAID_CLIENT_ID and PLAID_SECRET in server environment secrets.',
+      });
+      return;
+    }
+    const parsed = plaidLinkTokenSchema.safeParse(req.body || {});
+    const legalName = parsed.success && parsed.data.legalName ? parsed.data.legalName : undefined;
+    const webhookUrl = resolvePlaidWebhookUrl(process.env.APP_URL || process.env.URL);
+
+    try {
+      const linkResp = await client.link.createToken({
+        client_name: 'MaximeFX Trading',
+        language: 'en',
+        country_codes: ['US'],
+        products: ['transfer'],
+        user: {
+          client_user_id: caller.uid.slice(0, 128),
+          email_address: caller.email,
+          ...(legalName ? { legal_name: legalName } : {}),
+        },
+        ...(webhookUrl ? { webhook: webhookUrl } : {}),
+      });
+      recordSecurityEvent({
+        event: 'plaid.link_created',
+        req,
+        uid: caller.uid,
+        detail: `Plaid Link token (${env})`,
+      });
+      res.json({
+        link_token: linkResp.link_token,
+        expiration: linkResp.expiration,
+        environment: env,
+      });
+    } catch (err) {
+      const safeErr = formatPlaidError(err, 'Unable to initialize Plaid Link token right now.');
+      console.error('[Plaid link-token error]', env, safeErr.errorCode || safeErr.status, safeErr.message);
+      res.status(502).json({
+        error: safeErr.errorCode ? `${safeErr.errorCode}: ${safeErr.message}` : safeErr.message,
+        errorCode: safeErr.errorCode,
+        errorType: safeErr.errorType,
+        requestId: safeErr.requestId,
+      });
+    }
+  });
+
+  app.post('/api/payments/plaid/create-transfer', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+    const client = getPlaidClient();
+    if (!client) {
+      res.status(503).json({
+        error: 'Plaid Sandbox is not configured yet. Add PLAID_CLIENT_ID and PLAID_SECRET on the server.',
+      });
+      return;
+    }
+    const parsed = plaidCreateTransferSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Valid bank account selection, legal name, and explicit ACH debit authorization consent are required.',
+      });
+      return;
+    }
+
+    let summary;
+    try {
+      summary = buildPriceLineItems(parsed.data.items);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid cart items.' });
+      return;
+    }
+
+    const amountStr = (summary.totalCents / 100).toFixed(2);
+    const clientIp = getClientIp(req);
+    const userAgent = String(req.headers['user-agent'] || 'MaximeFX-Web').slice(0, 256);
+    const orderId = makeSafeId('ach');
+    const nowIso = new Date().toISOString();
+
+    const baseConsent = {
+      consentedAt: nowIso,
+      legalName: parsed.data.legalName,
+      email: caller.email,
+      ip: clientIp,
+      userAgent,
+      amountCents: summary.totalCents,
+      accountMask: parsed.data.accountMask,
+      institutionName: parsed.data.institutionName,
+      consentTextVersion: 'nacha-web-v1' as const,
+    };
+
+    try {
+      const exchange = await client.item.exchangePublicToken({
+        public_token: parsed.data.publicToken,
+      });
+      const accessToken = exchange.access_token;
+      if (!accessToken) {
+        res.status(502).json({ error: 'Plaid did not return an account access token.' });
+        return;
+      }
+
+      // Encrypt and store the access token server-side only (never returned to the browser)
+      storeEncryptedAccessToken(orderId, accessToken);
+
+      const authResp = await client.transfer.authorization.create({
+        access_token: accessToken,
+        account_id: parsed.data.accountId,
+        type: 'debit',
+        network: 'ach',
+        ach_class: 'web',
+        amount: amountStr,
+        user: {
+          legal_name: parsed.data.legalName,
+          email_address: caller.email,
+        },
+        device: {
+          ip_address: clientIp !== 'unknown' && net.isIP(clientIp) ? clientIp : '127.0.0.1',
+          user_agent: userAgent,
+        },
+      });
+
+      const decision = String(authResp.authorization?.decision || 'declined');
+      const authId = String(authResp.authorization?.id || '');
+      const rationale = authResp.authorization?.decision_rationale?.description || undefined;
+
+      if (decision !== 'approved' || !authId) {
+        const declinedOrder = saveBankOrder({
+          id: orderId,
+          uid: caller.uid,
+          ownerEmail: caller.email,
+          paymentMethod: 'plaid_ach',
+          status: 'declined',
+          receiptRef: `ACH-${orderId.slice(-8).toUpperCase()}`,
+          items: summary.resolved.map((i) => ({
+            productId: i.productId,
+            productName: i.productName,
+            planType: i.planType,
+            seatLimit: i.seatLimit,
+          })),
+          itemsSummary: summary.resolved
+            .map((i) => `${i.productName} (${i.planType === 'lifetime' ? 'Lifetime' : 'Monthly'})`)
+            .join(', ')
+            .slice(0, 500),
+          totalCents: summary.totalCents,
+          currency: 'USD',
+          institutionName: parsed.data.institutionName,
+          accountMask: parsed.data.accountMask,
+          authorizationId: authId || undefined,
+          authorizationDecision: decision,
+          authorizationRationale: rationale,
+          consent: baseConsent,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          licensesReleased: false,
+        });
+        recordSecurityEvent({
+          event: 'plaid.transfer_declined',
+          req,
+          uid: caller.uid,
+          detail: `ACH authorization ${decision} (${amountStr})`,
+        });
+        res.status(402).json({
+          error:
+            rationale ||
+            'Bank debit authorization was declined. No charge was initiated and no licenses were issued.',
+          order: declinedOrder,
+        });
+        return;
+      }
+
+      recordSecurityEvent({
+        event: 'plaid.transfer_authorized',
+        req,
+        uid: caller.uid,
+        detail: `ACH authorized (${amountStr})`,
+      });
+
+      // Only create the transfer AFTER authorization is explicitly approved.
+      // Goods/licenses are NOT released yet — they wait until verified webhook marks transfer 'settled'.
+      const transferResp = await client.transfer.create({
+        access_token: accessToken,
+        account_id: parsed.data.accountId,
+        authorization_id: authId,
+        description: 'MaximeFX SW',
+        metadata: {
+          order_id: orderId,
+          uid: caller.uid.slice(0, 50),
+        },
+      });
+
+      const transferId = String(transferResp.transfer?.id || '');
+      if (!transferId) {
+        res.status(502).json({ error: 'Plaid did not return a transfer identifier.' });
+        return;
+      }
+
+      storeEncryptedAccessToken(transferId, accessToken);
+
+      const pendingOrder = saveBankOrder({
+        id: orderId,
+        uid: caller.uid,
+        ownerEmail: caller.email,
+        paymentMethod: 'plaid_ach',
+        status: 'pending',
+        receiptRef: `ACH-${transferId.slice(-8).toUpperCase()}`,
+        items: summary.resolved.map((i) => ({
+          productId: i.productId,
+          productName: i.productName,
+          planType: i.planType,
+          seatLimit: i.seatLimit,
+        })),
+        itemsSummary: summary.resolved
+          .map((i) => `${i.productName} (${i.planType === 'lifetime' ? 'Lifetime' : 'Monthly'})`)
+          .join(', ')
+          .slice(0, 500),
+        totalCents: summary.totalCents,
+        currency: 'USD',
+        institutionName: parsed.data.institutionName,
+        accountMask: parsed.data.accountMask,
+        transferId,
+        authorizationId: authId,
+        authorizationDecision: decision,
+        consent: baseConsent,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        licensesReleased: false,
+      });
+
+      recordSecurityEvent({
+        event: 'plaid.transfer_created',
+        req,
+        uid: caller.uid,
+        detail: `ACH transfer pending (${pendingOrder.receiptRef}, $${amountStr})`,
+      });
+
+      res.status(202).json({
+        order: pendingOrder,
+        message:
+          'ACH bank debit initiated and is currently Pending. License keys will be released automatically once your bank settles the transfer.',
+      });
+    } catch (err) {
+      const safeErr = formatPlaidError(err, 'Unable to authorize or create Plaid ACH transfer right now.');
+      console.error('[Plaid create-transfer error]', safeErr.errorCode || safeErr.status, safeErr.message);
+      res.status(502).json({
+        error: safeErr.errorCode ? `${safeErr.errorCode}: ${safeErr.message}` : safeErr.message,
+        errorCode: safeErr.errorCode,
+        errorType: safeErr.errorType,
+        requestId: safeErr.requestId,
+      });
+    }
+  });
+
+  app.get('/api/payments/plaid/orders', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+    const orders = bankOrdersByUid.get(caller.uid) || [];
+    res.json({
+      orders,
+      plaidConfigured: isPlaidConfigured(),
+      plaidEnv: getPlaidEnv(),
+      manualBankEnabled: true,
+    });
+  });
+
+  app.post('/api/payments/plaid/sync-events', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+    if (!getPlaidClient()) {
+      res.status(503).json({ error: 'Plaid is not configured.' });
+      return;
+    }
+    try {
+      const summary = await syncPlaidTransferEventsFromApi();
+      const orders = bankOrdersByUid.get(caller.uid) || [];
+      res.json({ ...summary, orders });
+    } catch (err) {
+      const safeErr = formatPlaidError(err, 'Unable to sync Plaid transfer events.');
+      console.error('[Plaid sync-events error]', safeErr.errorCode || safeErr.status, safeErr.message);
+      res.status(502).json({
+        error: safeErr.errorCode ? `${safeErr.errorCode}: ${safeErr.message}` : safeErr.message,
+      });
+    }
+  });
+
+  // Sandbox-only simulation helper so developers can test Pending -> Posted -> Settled / Failed / Returned
+  app.post('/api/payments/plaid/sandbox-simulate', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+    const client = getPlaidClient();
+    if (getPlaidEnv() !== 'sandbox' || !client) {
+      res.status(403).json({ error: 'Transfer event simulation is only allowed in Plaid Sandbox.' });
+      return;
+    }
+    const parsed = plaidSandboxSimulateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid simulation payload.' });
+      return;
+    }
+    const order = bankOrdersById.get(parsed.data.orderId);
+    if (!order || order.uid !== caller.uid || !order.transferId) {
+      res.status(404).json({ error: 'Matching Plaid transfer order not found.' });
+      return;
+    }
+    try {
+      const webhookUrl = resolvePlaidWebhookUrl(process.env.APP_URL || process.env.URL);
+      await client.sandbox.simulateTransfer({
+        transfer_id: order.transferId,
+        event_type: parsed.data.eventType,
+        ...(webhookUrl ? { webhook: webhookUrl } : {}),
+      });
+      const summary = await syncPlaidTransferEventsFromApi();
+      res.json({
+        ok: true,
+        order: bankOrdersById.get(order.id),
+        ...summary,
+      });
+    } catch (err) {
+      const safeErr = formatPlaidError(
+        err,
+        'Plaid rejected this state transition. In Sandbox, transition pending → posted → settled (or pending → failed / posted → returned).',
+      );
+      console.error('[Plaid sandbox-simulate error]', safeErr.errorCode || safeErr.status, safeErr.message);
+      res.status(502).json({
+        error: safeErr.errorCode ? `${safeErr.errorCode}: ${safeErr.message}` : safeErr.message,
+      });
+    }
+  });
+
+  // Manual bank wire / ACH transfer order creation (goods remain held until Admin verifies receipt)
+  app.post('/api/payments/manual-bank/order', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+    const parsed = manualBankOrderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please provide your legal name and valid cart items.' });
+      return;
+    }
+    let summary;
+    try {
+      summary = buildPriceLineItems(parsed.data.items);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid cart items.' });
+      return;
+    }
+    const orderId = makeSafeId('mbk');
+    const bankRef = `MFX-BANK-${orderId.slice(-6).toUpperCase()}`;
+    const nowIso = new Date().toISOString();
+    const record = saveBankOrder({
+      id: orderId,
+      uid: caller.uid,
+      ownerEmail: caller.email,
+      paymentMethod: 'manual_bank',
+      status: 'pending',
+      receiptRef: bankRef,
+      bankInstructionsRef: bankRef,
+      items: summary.resolved.map((i) => ({
+        productId: i.productId,
+        productName: i.productName,
+        planType: i.planType,
+        seatLimit: i.seatLimit,
+      })),
+      itemsSummary: summary.resolved
+        .map((i) => `${i.productName} (${i.planType === 'lifetime' ? 'Lifetime' : 'Monthly'})`)
+        .join(', ')
+        .slice(0, 500),
+      totalCents: summary.totalCents,
+      currency: 'USD',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      licensesReleased: false,
+    });
+    res.status(202).json({
+      order: record,
+      instructions: {
+        reference: bankRef,
+        beneficiary: 'MaximeFX Trading Systems LLC',
+        amountUsd: `$${(summary.totalCents / 100).toFixed(2)}`,
+        note: 'Include the reference code in your wire or ACH memo. License keys are released once an administrator confirms receipt.',
+      },
+    });
+  });
+
   app.get('/api/payments/fulfillments', async (req: Request, res: Response) => {
     const caller = await verifyBearerUser(req, res);
     if (!caller) return;
@@ -2961,8 +4483,10 @@ async function startServer() {
       return;
     }
 
-    // Priority 1: Whop.com hosted Checkout Configurations API
-    if (whopEnabled && !whopAuthFailed) {
+    const preferredProvider = parsed.data.provider || 'auto';
+
+    // Priority 1: Whop.com hosted Checkout Configurations API (skipped when user explicitly chooses Stripe)
+    if (preferredProvider !== 'stripe' && whopEnabled && !whopAuthFailed) {
       try {
         const origin = getValidatedOrigin(req);
         const refId = makeSafeId('whop');
@@ -3081,6 +4605,12 @@ async function startServer() {
           res.status(502).json({ error: 'Stripe Checkout session URL was not returned.' });
           return;
         }
+        recordSecurityEvent({
+          event: 'stripe.checkout_created',
+          req,
+          uid: caller.uid,
+          detail: `Stripe Checkout session ($${(summary.totalCents / 100).toFixed(2)})`,
+        });
         res.json({ mode: 'stripe', url: session.url, sessionId: session.id });
         return;
       } catch (err) {
@@ -3350,7 +4880,7 @@ async function startServer() {
     try {
       const session = await stripeClient.checkout.sessions.retrieve(sessionId);
       if (session.payment_status !== 'paid') {
-        res.status(402).json({ error: 'Payment session is not completed.' });
+        res.status(202).json({ pending: true });
         return;
       }
       const ownerUid = String(session.metadata?.uid || session.client_reference_id || '').trim();
@@ -3686,8 +5216,22 @@ async function startServer() {
     });
   });
 
+  // Guarantee unmatched /api/* routes return JSON 404 instead of falling through to SPA index.html
+  app.all(/^\/api(?:\/|$)/, (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  return app;
+}
+
+export async function startServer() {
+  const app = createApiApp();
+
   if (!IS_PROD) {
-    const { createServer: createViteServer } = await import('vite');
+    const viteModuleId = 'vite';
+    const { createServer: createViteServer } = (await import(
+      /* @vite-ignore */ viteModuleId
+    )) as typeof import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -3711,7 +5255,22 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start MaximeFX server:', err);
-  process.exit(1);
-});
+const isDirectExecution = (() => {
+  if (process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME) {
+    return false;
+  }
+  try {
+    const entry = process.argv[1];
+    if (!entry || typeof import.meta?.url !== 'string') return false;
+    return path.resolve(entry) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+})();
+
+if (isDirectExecution) {
+  startServer().catch((err) => {
+    console.error('Failed to start MaximeFX server:', err);
+    process.exit(1);
+  });
+}

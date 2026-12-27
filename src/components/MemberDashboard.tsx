@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   Activity,
+  AlertTriangle,
   Calculator,
   Check,
   Copy,
@@ -57,6 +58,10 @@ import {
   type AuditExportFormat,
 } from '../lib/csvExport';
 import { copyTextSafe } from '../lib/safeUtils';
+import {
+  dispatchLifecycleEventToEndpoints,
+  maskLicenseKeyForWebhook,
+} from '../lib/webhookDispatcher';
 import type {
   CartItem,
   DashboardTab,
@@ -77,6 +82,7 @@ import { WhopAccountConnector } from './WhopAccountConnector';
 import { WebhookInspectorPanel } from './WebhookInspectorPanel';
 import { WebhookEndpointsPanel } from './WebhookEndpointsPanel';
 import { SystemBenchmarkWidget } from './SystemBenchmarkWidget';
+import { GettingStartedChecklist } from './GettingStartedChecklist';
 
 interface MemberDashboardProps {
   user: User;
@@ -356,6 +362,14 @@ export function MemberDashboard({
         licenseKey: next.licenseKey,
         keySignature: next.keySignature,
       });
+      void dispatchLifecycleEventToEndpoints(user.uid, 'license.rotated', {
+        license_id: lic.id,
+        product_id: lic.productId,
+        product_name: lic.productName,
+        license_key_masked: maskLicenseKeyForWebhook(next.licenseKey),
+        previous_key_masked: maskLicenseKeyForWebhook(lic.licenseKey),
+        status: 'active',
+      });
       await onRefreshData();
       showNotice('ok', `Issued a new key for ${lic.productName}. Previous workstation bindings were cleared.`);
     } catch {
@@ -369,6 +383,13 @@ export function MemberDashboard({
     setBusyId(`rev-${lic.id}`);
     try {
       await revokeLicenseRecord(lic.id);
+      void dispatchLifecycleEventToEndpoints(user.uid, 'license.revoked', {
+        license_id: lic.id,
+        product_id: lic.productId,
+        product_name: lic.productName,
+        license_key_masked: maskLicenseKeyForWebhook(lic.licenseKey),
+        status: 'revoked',
+      });
       await onRefreshData();
       showNotice('ok', `Revoked license key for ${lic.productName}.`);
     } catch {
@@ -547,6 +568,14 @@ export function MemberDashboard({
                 </button>
               </div>
             </div>
+
+            <GettingStartedChecklist
+              uid={user.uid}
+              emailVerified={user.emailVerified}
+              licenses={licenses}
+              alerts={alerts}
+              onNavigateTab={setTab}
+            />
 
             <div className="grid grid-cols-2 lg:grid-cols-4 border-y border-white/[0.08] divide-y lg:divide-y-0 lg:divide-x divide-white/[0.08]">
               <div className="py-5 pr-4">
@@ -1068,6 +1097,49 @@ export function MemberDashboard({
                 onNotify={showNotice}
               />
             )}
+
+            {(() => {
+              const EXPIRY_MS = 14 * 24 * 60 * 60 * 1000;
+              const nowMs = Date.now();
+              const expiringSoon = activeLicenses.filter((lic) => {
+                if (lic.planType === 'lifetime' || !lic.expiresAt) return false;
+                const expMs = Date.parse(lic.expiresAt);
+                return Number.isFinite(expMs) && expMs - nowMs <= EXPIRY_MS;
+              });
+              if (expiringSoon.length === 0) return null;
+              const hasExpired = expiringSoon.some((lic) => Date.parse(lic.expiresAt) <= nowMs);
+              return (
+                <div
+                  className={`px-4 py-3 rounded-md border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+                    hasExpired
+                      ? 'border-[#E05260]/35 bg-[#E05260]/10 text-[#F4B6BD]'
+                      : 'border-[#D99B26]/35 bg-[#D99B26]/10 text-[#E8C068]'
+                  }`}
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5 min-w-0">
+                      <p className="font-medium text-[#F3F5F8]">
+                        {expiringSoon.length} active license{expiringSoon.length === 1 ? '' : 's'}{' '}
+                        {hasExpired ? 'expired or expiring within 14 days' : 'expiring within 14 days'}
+                      </p>
+                      <p className="opacity-90 truncate">
+                        {expiringSoon
+                          .map((l) => `${l.productName} (${formatFirestoreDate(l.expiresAt)})`)
+                          .join(' · ')}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setTab('billing')}
+                    className="self-start sm:self-center px-3 py-1.5 text-xs font-medium text-[#0B0E14] bg-[#F3F5F8] hover:bg-white rounded whitespace-nowrap shrink-0"
+                  >
+                    Open Billing
+                  </button>
+                </div>
+              );
+            })()}
 
             <SystemBenchmarkWidget uid={user.uid} onNotify={showNotice} />
 

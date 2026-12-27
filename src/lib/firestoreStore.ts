@@ -985,4 +985,65 @@ export async function deleteMemberWebhookEndpoint(endpointId: string): Promise<v
   }
 }
 
+/* -------------------------------------------------------------------------- */
+/* Admin Console Firestore Queries (Verified Admin Only via firestore.rules)  */
+/* -------------------------------------------------------------------------- */
+
+export interface AdminWorkspaceSnapshot {
+  users: UserProfileRecord[];
+  orders: OrderRecord[];
+  licenses: LicenseRecord[];
+  resetRequests: HwidResetRequestRecord[];
+  fetchedAt: string;
+}
+
+export async function loadAdminWorkspaceSnapshot(): Promise<AdminWorkspaceSnapshot> {
+  try {
+    const [usersSnap, ordersSnap, licensesSnap, resetsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'users'), limit(50))),
+      getDocs(query(collection(db, 'orders'), limit(50))),
+      getDocs(query(collection(db, 'licenses'), limit(60))),
+      getDocs(query(collection(db, 'hwidResetRequests'), limit(50))),
+    ]);
+
+    const users = usersSnap.docs
+      .map((d) => d.data() as UserProfileRecord)
+      .sort((a, b) => Date.parse(toIsoString(b.createdAt)) - Date.parse(toIsoString(a.createdAt)));
+
+    const orders = ordersSnap.docs
+      .map((d) => ({ ...(d.data() as OrderRecord), id: (d.data() as OrderRecord).id || d.id }))
+      .sort((a, b) => Date.parse(toIsoString(b.createdAt)) - Date.parse(toIsoString(a.createdAt)));
+
+    const licenses = licensesSnap.docs
+      .map((d) => ({ ...(d.data() as LicenseRecord), id: (d.data() as LicenseRecord).id || d.id }))
+      .sort((a, b) => Date.parse(toIsoString(b.createdAt)) - Date.parse(toIsoString(a.createdAt)));
+
+    const resetRequests = resetsSnap.docs
+      .map((d) => mapResetRequestDoc(d.id, d.data() as FirestoreResetRequestDoc))
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+    return {
+      users,
+      orders,
+      licenses,
+      resetRequests,
+      fetchedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'admin_workspace');
+  }
+}
+
+export async function adminRevokeLicense(licenseId: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'licenses', licenseId), {
+      status: 'revoked',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `licenses/${licenseId}`);
+  }
+}
+
+
 

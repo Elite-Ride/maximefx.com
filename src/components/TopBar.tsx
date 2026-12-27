@@ -19,13 +19,13 @@ interface TopBarProps {
   onOpenCart: () => void;
   user: User | null;
   onSignIn: () => void;
-  onOpenWebhooks?: () => void;
   alerts?: PriceAlertRecord[];
   orders?: OrderRecord[];
   licenses?: LicenseRecord[];
   resetRequests?: HwidResetRequestRecord[];
   isAdmin?: boolean;
   onNavigateDashboardTab?: (tab: DashboardTab) => void;
+  onOpenAdmin?: () => void;
 }
 
 export function TopBar({
@@ -35,13 +35,13 @@ export function TopBar({
   onOpenCart,
   user,
   onSignIn,
-  onOpenWebhooks,
   alerts = [],
   orders = [],
   licenses = [],
   resetRequests = [],
   isAdmin = false,
   onNavigateDashboardTab,
+  onOpenAdmin,
 }: TopBarProps) {
   const { locale, setLocale, t } = useI18n();
   const [langOpen, setLangOpen] = useState(false);
@@ -146,13 +146,15 @@ export function TopBar({
           >
             {t.nav.cart} ({cartCount})
           </button>
-          {onOpenWebhooks && (
+          {isAdmin && onOpenAdmin && (
             <button
               type="button"
-              onClick={onOpenWebhooks}
-              className="hover:text-[#14B87A] transition-colors whitespace-nowrap shrink-0"
+              onClick={onOpenAdmin}
+              className={`transition-colors whitespace-nowrap shrink-0 ${
+                view === 'admin' ? 'text-[#14B87A]' : 'hover:text-[#14B87A]'
+              }`}
             >
-              Webhooks
+              Admin
             </button>
           )}
         </nav>
@@ -311,16 +313,16 @@ export function TopBar({
               <span>{t.nav.cart}</span>
               <span className="font-mono text-xs text-[#14B87A]">({cartCount})</span>
             </button>
-            {onOpenWebhooks && (
+            {onOpenAdmin && (
               <button
                 type="button"
                 onClick={() => {
                   setMobileMenuOpen(false);
-                  onOpenWebhooks();
+                  onOpenAdmin();
                 }}
-                className="w-full text-left px-3 py-2.5 rounded-md hover:bg-white/[0.06] text-[#14B87A]"
+                className="w-full text-left px-3 py-2.5 rounded-md hover:bg-white/[0.06] text-[#D6DCE6]"
               >
-                Webhook Inspector
+                Admin Console
               </button>
             )}
           </div>

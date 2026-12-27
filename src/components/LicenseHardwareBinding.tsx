@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Code2,
   Copy,
   Cpu,
   Download,
@@ -37,6 +38,10 @@ import {
   parseBindingEntry,
 } from '../lib/machineId';
 import { copyTextSafe } from '../lib/safeUtils';
+import {
+  dispatchLifecycleEventToEndpoints,
+  maskLicenseKeyForWebhook,
+} from '../lib/webhookDispatcher';
 import type { LicenseRecord } from '../types';
 import { HwidResetConfirmModal } from './HwidResetConfirmModal';
 
@@ -134,6 +139,14 @@ export function LicenseHardwareBinding({
         keySignature: license.keySignature,
         planType: license.planType,
       }).catch(() => undefined);
+      void dispatchLifecycleEventToEndpoints(user.uid, 'license.hwid_reset', {
+        license_id: license.id,
+        product_id: license.productId,
+        product_name: license.productName,
+        license_key_masked: maskLicenseKeyForWebhook(license.licenseKey),
+        used_approval: res.usedApproval,
+        cooldown_hours: 24,
+      });
       setResetModalOpen(false);
       setNowMs(Date.now());
       await Promise.all([onRefreshData(), onRefreshResets ? onRefreshResets() : Promise.resolve()]);
@@ -283,6 +296,14 @@ export function LicenseHardwareBinding({
       }
 
       await updateLicenseActivations(license, [...license.activations, bound.bindingEntry]);
+      void dispatchLifecycleEventToEndpoints(user.uid, 'license.hwid_bound', {
+        license_id: license.id,
+        product_id: license.productId,
+        product_name: license.productName,
+        license_key_masked: maskLicenseKeyForWebhook(license.licenseKey),
+        workstation: label,
+        hwid_tag: bound.hwidTag,
+      });
       setDeviceLabel('');
       setHardwareId('');
       setDetectedSummary(null);
@@ -389,6 +410,105 @@ export function LicenseHardwareBinding({
     onNotify('ok', `Downloaded hardware binding certificate for ${license.productName}.`);
   };
 
+  const handleDownloadMqlVerifier = () => {
+    const safeProductSlug = license.productId
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 32) || 'PRODUCT';
+    const boundTags = license.activations
+      .map((entry) => parseBindingEntry(entry).hwidTag)
+      .filter((tag): tag is string => Boolean(tag))
+      .map((tag) => tag.replace(/[^A-Za-z0-9_-]/g, ''));
+    const maskedKey =
+      license.licenseKey.split('-').length >= 2
+        ? `${license.licenseKey.split('-')[0]}-XXXX-XXXX-${license.licenseKey.split('-').slice(-1)[0]}`
+        : 'MFX-XXXX';
+    const safeName = license.productName.replace(/[\r\n"]/g, '');
+    const safeId = license.id.replace(/[^A-Za-z0-9_-]/g, '');
+    const safePlan = license.planType.replace(/[^A-Za-z0-9_-]/g, '');
+
+    const tagArrayLines =
+      boundTags.length > 0
+        ? boundTags.map((tag) => `   "${tag}"`).join(',\n')
+        : '   "" // Bind a machine ID in MaximeFX Member Dashboard first';
+
+    const mqhSource = `//+------------------------------------------------------------------+
+//| MaximeFX_HWID_Guard_${safeProductSlug}.mqh
+//| Generated for MT4 / MT5 Expert Advisors & Custom Indicators
+//| Product:    ${safeName} (${license.productId})
+//| License ID: ${safeId}
+//| Key Mask:   ${maskedKey} (${safePlan})
+//| Generated:  ${new Date().toISOString()}
+//+------------------------------------------------------------------+
+#property strict
+
+input string InpMaximeFX_MachineId = ""; // Enter your bound HWID tag from the dashboard
+
+const string MFX_LICENSE_ID   = "${safeId}";
+const string MFX_PRODUCT_ID   = "${license.productId}";
+const int    MFX_SEAT_LIMIT   = ${Math.max(1, Number(license.seatLimit) || 1)};
+const string MFX_BOUND_HWIDS[] = {
+${tagArrayLines}
+};
+
+//+------------------------------------------------------------------+
+//| Normalizes user-supplied HWID input (uppercased, trimmed)        |
+//+------------------------------------------------------------------+
+string MfxNormalizeHwid(string raw)
+{
+   string s = raw;
+   StringTrimLeft(s);
+   StringTrimRight(s);
+   StringToUpper(s);
+   return s;
+}
+
+//+------------------------------------------------------------------+
+//| Checks whether the supplied HWID matches a bound license seat    |
+//| Call MfxVerifyLicenseBinding() inside OnInit() and return        |
+//| INIT_FAILED if it returns false.                                 |
+//+------------------------------------------------------------------+
+bool MfxVerifyLicenseBinding(string suppliedHwid = "")
+{
+   string candidate = MfxNormalizeHwid(suppliedHwid == "" ? InpMaximeFX_MachineId : suppliedHwid);
+   if(StringLen(candidate) < 6)
+   {
+      Print("[MaximeFX] Missing HWID. Paste your bound Machine ID into InpMaximeFX_MachineId.");
+      return false;
+   }
+
+   int total = ArraySize(MFX_BOUND_HWIDS);
+   for(int i = 0; i < total; i++)
+   {
+      string expected = MfxNormalizeHwid(MFX_BOUND_HWIDS[i]);
+      if(StringLen(expected) > 0 && candidate == expected)
+      {
+         Print("[MaximeFX] License verified: ", MFX_PRODUCT_ID, " (", MFX_LICENSE_ID, ") on ", expected);
+         return true;
+      }
+   }
+
+   Print("[MaximeFX] Unauthorized machine ID: ", candidate, ". Bind this workstation in your Member Dashboard.");
+   return false;
+}
+// Example usage inside OnInit():
+//   if(!MfxVerifyLicenseBinding()) return(INIT_FAILED);
+//+------------------------------------------------------------------+
+`;
+
+    const blob = new Blob([mqhSource], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `MaximeFX_HWID_Guard_${safeProductSlug}.mqh`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    onNotify('ok', `Downloaded MaximeFX_HWID_Guard_${safeProductSlug}.mqh for MT4/MT5.`);
+  };
+
   return (
     <div className="pt-4 border-t border-white/[0.06] space-y-4">
       {/* Seat Allocation Header + Meter */}
@@ -423,6 +543,14 @@ export function LicenseHardwareBinding({
           >
             <Download className="w-3 h-3 text-[#14B87A]" />
             Certificate
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadMqlVerifier}
+            className="px-2.5 py-1.5 text-[11px] font-medium text-[#D6DCE6] bg-[#0B0E14] border border-white/[0.1] rounded hover:bg-[#192130] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <Code2 className="w-3 h-3 text-[#14B87A]" />
+            MQL4/5 Verifier
           </button>
           <button
             type="button"

@@ -16,6 +16,7 @@ export interface SecurityAuditEntry {
     | 'webhook.refund'
     | 'webhook.endpoint_tested'
     | 'webhook.endpoint_secret_viewed'
+    | 'webhook.lifecycle_dispatched'
     | 'license.rotated'
     | 'license.downloaded'
     | 'license.hwid_bound'
@@ -24,6 +25,19 @@ export interface SecurityAuditEntry {
     | 'license.hwid_reset_requested'
     | 'license.hwid_reset_approved'
     | 'license.hwid_reset_denied'
+    | 'admin.setup_completed'
+    | 'admin.login_success'
+    | 'admin.login_failed'
+    | 'admin.logout'
+    | 'admin.license_generated'
+    | 'admin.manual_bank_confirmed'
+    | 'stripe.checkout_created'
+    | 'plaid.link_created'
+    | 'plaid.transfer_authorized'
+    | 'plaid.transfer_created'
+    | 'plaid.transfer_declined'
+    | 'plaid.webhook_verified'
+    | 'plaid.webhook_invalid'
     | 'csrf.origin_blocked';
   ip: string;
   route: string;
@@ -38,12 +52,27 @@ const failureTracker = new Map<string, number[]>();
 const FAILURE_WINDOW_MS = 10 * 60 * 1000;
 const FAILURE_ALERT_THRESHOLD = 5;
 
+function sanitizeIp(raw: string): string {
+  const cleaned = raw.trim().replace(/^::ffff:/i, '');
+  if (!cleaned || cleaned.length > 64) return 'unknown';
+  if (!/^[0-9a-fA-F:.]+$/.test(cleaned)) return 'unknown';
+  return cleaned;
+}
+
 export function getClientIp(req: Request): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    return forwarded.split(',')[0].trim().slice(0, 64);
+  // On Netlify, prefer the platform-verified edge IP header.
+  if (process.env.NETLIFY) {
+    const netlifyIp = req.headers['x-nf-client-connection-ip'];
+    if (typeof netlifyIp === 'string' && netlifyIp.trim()) {
+      return sanitizeIp(netlifyIp);
+    }
   }
-  return (req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
+  // Rely on Express req.ip (respects `trust proxy`), avoiding untrusted leading X-Forwarded-For spoofing.
+  if (req.ip) {
+    return sanitizeIp(req.ip);
+  }
+  const remote = req.socket?.remoteAddress;
+  return remote ? sanitizeIp(remote) : 'unknown';
 }
 
 function maskIpForLog(ip: string): string {
@@ -126,45 +155,102 @@ export function getSecurityEventsForUser(uid: string, limit = 100): SecurityAudi
 
 interface RateBucket {
   timestamps: number[];
+  blockedUntil?: number;
 }
 
-export function createRateLimiter(options: {
+export interface RateLimiterOptions {
   name: string;
   windowMs: number;
   maxRequests: number;
   message?: string;
-}) {
+  /** Optional cooldown block applied once maxRequests is reached. */
+  blockDurationMs?: number;
+  /** When true, only error responses (HTTP >= 400) count toward the limit (ideal for login brute-force). */
+  skipSuccessfulRequests?: boolean;
+  /** Optional custom bucket key suffix (defaults to sanitized client IP). */
+  keyGenerator?: (req: Request) => string;
+}
+
+function setRateHeaders(
+  res: Response,
+  limit: number,
+  remaining: number,
+  resetSec: number,
+): void {
+  const safeRemaining = Math.max(0, remaining);
+  const safeReset = Math.max(1, resetSec);
+  res.setHeader('RateLimit-Limit', String(limit));
+  res.setHeader('RateLimit-Remaining', String(safeRemaining));
+  res.setHeader('RateLimit-Reset', String(safeReset));
+  res.setHeader('X-RateLimit-Limit', String(limit));
+  res.setHeader('X-RateLimit-Remaining', String(safeRemaining));
+  res.setHeader('X-RateLimit-Reset', String(safeReset));
+}
+
+export function createRateLimiter(options: RateLimiterOptions) {
   const buckets = new Map<string, RateBucket>();
   const MAX_BUCKETS = 10000;
 
-  return (req: Request, res: Response, next: NextFunction): void => {
-    const now = Date.now();
-    const ip = getClientIp(req);
-    const key = `${options.name}:${ip}`;
-
-    if (buckets.size >= MAX_BUCKETS) {
-      for (const [k, b] of buckets.entries()) {
-        if (b.timestamps.every((t) => now - t >= options.windowMs)) {
-          buckets.delete(k);
-        }
-      }
-      if (buckets.size >= MAX_BUCKETS) {
-        const oldest = buckets.keys().next().value;
-        if (oldest) buckets.delete(oldest);
+  const pruneBuckets = (now: number): void => {
+    if (buckets.size < MAX_BUCKETS) return;
+    // Evict expired, unblocked entries first so active lockouts cannot be flushed out.
+    for (const [k, b] of buckets.entries()) {
+      const stillBlocked = Boolean(b.blockedUntil && b.blockedUntil > now);
+      if (!stillBlocked && b.timestamps.every((t) => now - t >= options.windowMs)) {
+        buckets.delete(k);
       }
     }
+    if (buckets.size >= MAX_BUCKETS) {
+      for (const [k, b] of buckets.entries()) {
+        if (!b.blockedUntil || b.blockedUntil <= now) {
+          buckets.delete(k);
+          if (buckets.size < MAX_BUCKETS) break;
+        }
+      }
+    }
+  };
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const now = Date.now();
+    const clientKey = options.keyGenerator ? options.keyGenerator(req) : getClientIp(req);
+    const key = `${options.name}:${clientKey.slice(0, 128)}`;
+
+    pruneBuckets(now);
 
     const existing = buckets.get(key);
+    if (existing?.blockedUntil && existing.blockedUntil > now) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.blockedUntil - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      setRateHeaders(res, options.maxRequests, 0, retryAfterSec);
+      recordSecurityEvent({
+        event: 'rate_limit.blocked',
+        req,
+        detail: `${options.name} lockout (${retryAfterSec}s remaining)`,
+      });
+      res.status(429).json({
+        error:
+          options.message ||
+          `Too many requests. Please wait ${retryAfterSec} seconds and try again.`,
+        retryAfterSeconds: retryAfterSec,
+      });
+      return;
+    }
+
     const active = existing
       ? existing.timestamps.filter((t) => now - t < options.windowMs)
       : [];
 
     if (active.length >= options.maxRequests) {
       const oldestInWindow = active[0] || now;
-      const retryAfterSec = Math.max(1, Math.ceil((options.windowMs - (now - oldestInWindow)) / 1000));
+      const blockMs = options.blockDurationMs
+        ? Math.max(options.blockDurationMs, options.windowMs - (now - oldestInWindow))
+        : options.windowMs - (now - oldestInWindow);
+      const retryAfterSec = Math.max(1, Math.ceil(blockMs / 1000));
+      if (options.blockDurationMs) {
+        buckets.set(key, { timestamps: active, blockedUntil: now + blockMs });
+      }
       res.setHeader('Retry-After', String(retryAfterSec));
-      res.setHeader('X-RateLimit-Limit', String(options.maxRequests));
-      res.setHeader('X-RateLimit-Remaining', '0');
+      setRateHeaders(res, options.maxRequests, 0, retryAfterSec);
       recordSecurityEvent({
         event: 'rate_limit.blocked',
         req,
@@ -174,14 +260,39 @@ export function createRateLimiter(options: {
         error:
           options.message ||
           `Too many requests. Please wait ${retryAfterSec} seconds and try again.`,
+        retryAfterSeconds: retryAfterSec,
       });
+      return;
+    }
+
+    if (options.skipSuccessfulRequests) {
+      // Only record failed responses (4xx/5xx) so valid sign-ins never trigger lockouts.
+      const windowResetSec = Math.max(1, Math.ceil(options.windowMs / 1000));
+      setRateHeaders(res, options.maxRequests, options.maxRequests - active.length, windowResetSec);
+      res.on('finish', () => {
+        if (res.statusCode < 400) return;
+        const finishNow = Date.now();
+        const current = buckets.get(key);
+        const currentActive = current
+          ? current.timestamps.filter((t) => finishNow - t < options.windowMs)
+          : [];
+        currentActive.push(finishNow);
+        const shouldBlock =
+          options.blockDurationMs && currentActive.length >= options.maxRequests;
+        buckets.set(key, {
+          timestamps: currentActive,
+          ...(shouldBlock ? { blockedUntil: finishNow + (options.blockDurationMs || 0) } : {}),
+        });
+      });
+      next();
       return;
     }
 
     active.push(now);
     buckets.set(key, { timestamps: active });
-    res.setHeader('X-RateLimit-Limit', String(options.maxRequests));
-    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, options.maxRequests - active.length)));
+    const oldest = active[0] || now;
+    const resetSec = Math.max(1, Math.ceil((options.windowMs - (now - oldest)) / 1000));
+    setRateHeaders(res, options.maxRequests, options.maxRequests - active.length, resetSec);
     next();
   };
 }
@@ -205,6 +316,7 @@ export function applySecurityHeaders(req: Request, res: Response, next: NextFunc
 
   // Prevent intermediate proxies or browsers from caching authenticated/payment API data
   if (
+    req.path.startsWith('/api/admin/') ||
     req.path.startsWith('/api/auth/') ||
     req.path.startsWith('/api/checkout/') ||
     req.path.startsWith('/api/licenses/') ||

@@ -182,7 +182,7 @@ export interface WebhookTestDeliveryResult {
   deliveredAt: string;
 }
 
-export type AppView = 'store' | 'dashboard';
+export type AppView = 'store' | 'dashboard' | 'admin';
 export type DashboardTab =
   | 'overview'
   | 'software'

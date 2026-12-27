@@ -2,6 +2,27 @@
   command = "npm run build"
   publish = "dist"
 
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+  included_files = ["firebase-applet-config.json", "src/shared/dadforexIndicators.json"]
+
+# Option A (active): route all /api/* requests to the bundled Netlify Function (must stay ABOVE /*)
+[[redirects]]
+  from = "/api/*"
+  to = "/.netlify/functions/api/:splat"
+  status = 200
+  force = true
+
+# Option B (alternative): if you host server.ts on Cloud Run instead of Netlify Functions,
+# comment out Option A above and uncomment this block with your real Cloud Run URL:
+# [[redirects]]
+#   from = "/api/*"
+#   to = "https://your-app.run.app/api/:splat"
+#   status = 200
+#   force = true
+
+# This catch-all must come after the /api rule
 [[redirects]]
   from = "/*"
   to = "/index.html"

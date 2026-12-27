@@ -17,8 +17,10 @@ import {
   testFirestoreConnection,
 } from './lib/firebase';
 import {
+  logoutBackendAdmin,
   verifyStripeCheckout,
   verifyWhopCheckout,
+  type AdminSessionInfo,
   type HwidResetRequestRecord,
 } from './lib/api';
 import {
@@ -51,6 +53,10 @@ import { MarketOverviewSection } from './components/MarketOverviewSection';
 import { IndicatorsLibrarySection } from './components/IndicatorsLibrarySection';
 import { CartCheckoutDrawer } from './components/CartCheckoutDrawer';
 import { AuthModal, type AuthModalMode, type AuthModalReason } from './components/AuthModal';
+import {
+  dispatchLifecycleEventToEndpoints,
+  maskLicenseKeyForWebhook,
+} from './lib/webhookDispatcher';
 import { useI18n } from './lib/i18n';
 
 const ProductDetailModal = lazy(() =>
@@ -61,6 +67,12 @@ const MemberDashboard = lazy(() =>
 );
 const DiagnosticsPanel = lazy(() =>
   import('./components/DiagnosticsPanel').then((m) => ({ default: m.DiagnosticsPanel })),
+);
+const AdminLoginPortal = lazy(() =>
+  import('./components/AdminLoginPortal').then((m) => ({ default: m.AdminLoginPortal })),
+);
+const AdminConsole = lazy(() =>
+  import('./components/AdminConsole').then((m) => ({ default: m.AdminConsole })),
 );
 
 const HERO_IMAGE = '/src/assets/images/hero_trading_desk_1798012499070.jpg';
@@ -85,6 +97,8 @@ export default function App() {
   const [alerts, setAlerts] = useState<PriceAlertRecord[]>([]);
   const [resetRequests, setResetRequests] = useState<HwidResetRequestRecord[]>([]);
   const [isAdminUser, setIsAdminUser] = useState(false);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminSession, setAdminSession] = useState<AdminSessionInfo | null>(null);
   const [loadingMember, setLoadingMember] = useState(false);
 
   const [categoryFilter, setCategoryFilter] = useState<'all' | AssetCategory>('all');
@@ -172,6 +186,15 @@ export default function App() {
 
   useEffect(() => {
     const syncAuthRoute = () => {
+      const p =
+        typeof window !== 'undefined'
+          ? window.location.pathname.toLowerCase().replace(/\/+$/, '')
+          : '';
+      if (p === '/admin' || p === '/backend' || p === '/admin/login') {
+        setAuthModalOpen(false);
+        setView('admin');
+        return;
+      }
       const routeMode = getRouteAuthMode();
       if (!routeMode) return;
       const params = new URLSearchParams(window.location.search);
@@ -201,6 +224,34 @@ export default function App() {
     window.addEventListener('popstate', syncAuthRoute);
     return () => window.removeEventListener('popstate', syncAuthRoute);
   }, [authReady, user, getRouteAuthMode, clearAuthRoute]);
+
+  const openAdminPortal = useCallback(() => {
+    if (typeof window !== 'undefined' && window.location.pathname !== '/admin') {
+      window.history.pushState({}, document.title, '/admin');
+    }
+    setView('admin');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const exitAdminPortal = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
+      if (p === '/admin' || p === '/backend' || p === '/admin/login') {
+        window.history.pushState({}, document.title, '/');
+      }
+    }
+    setView('store');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleAdminSignOut = useCallback(() => {
+    if (adminToken) {
+      void logoutBackendAdmin(adminToken);
+    }
+    setAdminToken(null);
+    setAdminSession(null);
+    showToast('Signed out of backend admin session.');
+  }, [adminToken, showToast]);
 
   const refreshMemberData = useCallback(async (activeUser: User) => {
     setLoadingMember(true);
@@ -280,6 +331,26 @@ export default function App() {
               order: result.order,
               licenses: result.licenses,
             });
+            void dispatchLifecycleEventToEndpoints(user.uid, 'order.paid', {
+              order_id: result.order.id,
+              receipt_ref: result.order.receiptRef,
+              amount_cents: result.order.totalCents,
+              currency: result.order.currency,
+              payment_method: result.order.paymentMethod,
+              status: 'paid',
+            });
+            for (const lic of result.licenses) {
+              void dispatchLifecycleEventToEndpoints(user.uid, 'license.issued', {
+                license_id: lic.id,
+                order_id: result.order.id,
+                product_id: lic.productId,
+                product_name: lic.productName,
+                plan_type: lic.planType,
+                license_key_masked: maskLicenseKeyForWebhook(lic.licenseKey),
+                seat_limit: lic.seatLimit,
+                status: 'active',
+              });
+            }
             setCart([]);
             setView('dashboard');
             showToast('Whop.com payment confirmed and license keys generated.');
@@ -304,6 +375,26 @@ export default function App() {
             order: result.order,
             licenses: result.licenses,
           });
+          void dispatchLifecycleEventToEndpoints(user.uid, 'order.paid', {
+            order_id: result.order.id,
+            receipt_ref: result.order.receiptRef,
+            amount_cents: result.order.totalCents,
+            currency: result.order.currency,
+            payment_method: result.order.paymentMethod,
+            status: 'paid',
+          });
+          for (const lic of result.licenses) {
+            void dispatchLifecycleEventToEndpoints(user.uid, 'license.issued', {
+              license_id: lic.id,
+              order_id: result.order.id,
+              product_id: lic.productId,
+              product_name: lic.productName,
+              plan_type: lic.planType,
+              license_key_masked: maskLicenseKeyForWebhook(lic.licenseKey),
+              seat_limit: lic.seatLimit,
+              status: 'active',
+            });
+          }
           await refreshMemberData(user);
           setCart([]);
           setView('dashboard');
@@ -534,15 +625,7 @@ export default function App() {
             if (signedIn) setView('dashboard');
           }
         }}
-        onOpenWebhooks={async () => {
-          setDashboardTab('webhooks');
-          if (user) {
-            setView('dashboard');
-          } else {
-            const signedIn = await handleSignIn();
-            if (signedIn) setView('dashboard');
-          }
-        }}
+        onOpenAdmin={openAdminPortal}
       />
 
       {user && !user.emailVerified && !authModalOpen && (
@@ -612,7 +695,51 @@ export default function App() {
         </div>
       )}
 
-      {view === 'dashboard' && user ? (
+      {view === 'admin' ? (
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center py-24 text-sm text-[#8E98A8]">
+              Loading admin console...
+            </div>
+          }
+        >
+          {adminToken || isAdminUser ? (
+            <AdminConsole
+              user={user}
+              isFirebaseAdmin={isAdminUser}
+              adminToken={adminToken}
+              adminSession={adminSession}
+              onSignOutBackend={() => {
+                if (adminToken) {
+                  handleAdminSignOut();
+                } else {
+                  void handleSignOut();
+                  exitAdminPortal();
+                }
+              }}
+              onConnectFirebaseAdmin={() => {
+                void openAuthModal('login', false, 'account');
+              }}
+              onBackToStore={exitAdminPortal}
+              onNotify={showToast}
+            />
+          ) : (
+            <AdminLoginPortal
+              user={user}
+              isFirebaseAdmin={isAdminUser}
+              onBackendSession={(token, session) => {
+                setAdminToken(token);
+                setAdminSession(session);
+                showToast(`Signed in to backend console as ${session.label}.`);
+              }}
+              onFirebaseAdminReady={() => {
+                showToast('Checking administrator account permissions...');
+              }}
+              onBackToStore={exitAdminPortal}
+            />
+          )}
+        </Suspense>
+      ) : view === 'dashboard' && user ? (
         <Suspense
           fallback={
             <div className="flex-1 flex items-center justify-center py-24 text-sm text-[#8E98A8]">
@@ -1075,18 +1202,10 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={async () => {
-                setDashboardTab('webhooks');
-                if (user) {
-                  setView('dashboard');
-                } else {
-                  const signedIn = await handleSignIn();
-                  if (signedIn) setView('dashboard');
-                }
-              }}
-              className="hover:text-[#F3F5F8] transition-colors whitespace-nowrap"
+              onClick={openAdminPortal}
+              className="hover:text-[#14B87A] transition-colors whitespace-nowrap"
             >
-              Webhook Inspector
+              Admin Portal
             </button>
             <button
               type="button"

@@ -12,6 +12,16 @@ import type {
 } from '../types';
 import type { PlatformKey } from '../shared/catalog';
 
+const API_BASE = String(import.meta.env.VITE_API_BASE_URL || '')
+  .trim()
+  .replace(/\/+$/, '');
+
+export function apiUrl(path: string): string {
+  if (!API_BASE) return path;
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return `${API_BASE}${normalizedPath}`;
+}
+
 async function authHeaders(forceRefresh = false): Promise<HeadersInit> {
   await auth.authStateReady();
   const token = await auth.currentUser?.getIdToken(forceRefresh);
@@ -19,20 +29,22 @@ async function authHeaders(forceRefresh = false): Promise<HeadersInit> {
     throw new Error('Please sign in to complete this action.');
   }
   return {
+    Accept: 'application/json',
     'Content-Type': 'application/json',
     Authorization: `Bearer ${token}`,
   };
 }
 
 async function fetchAuthed(url: string, init: RequestInit = {}): Promise<Response> {
+  const targetUrl = apiUrl(url);
   const firstHeaders = await authHeaders(false);
-  const res = await fetch(url, {
+  const res = await fetch(targetUrl, {
     ...init,
     headers: { ...firstHeaders, ...(init.headers || {}) },
   });
   if (res.status === 401 && auth.currentUser) {
     const refreshedHeaders = await authHeaders(true);
-    return fetch(url, {
+    return fetch(targetUrl, {
       ...init,
       headers: { ...refreshedHeaders, ...(init.headers || {}) },
     });
@@ -45,7 +57,7 @@ export async function fetchMarketQuotes(category = 'all'): Promise<{
   updatedAt: string;
   quotes: MarketQuote[];
 }> {
-  const res = await fetch(`/api/market/quotes?category=${encodeURIComponent(category)}`);
+  const res = await fetch(apiUrl(`/api/market/quotes?category=${encodeURIComponent(category)}`));
   if (!res.ok) {
     throw new Error('Could not load market quotes.');
   }
@@ -57,7 +69,7 @@ export async function fetchMarketChart(
   range: ChartTimeframe,
 ): Promise<MarketChartResponse> {
   const res = await fetch(
-    `/api/market/chart?symbol=${encodeURIComponent(symbol)}&range=${encodeURIComponent(range)}`,
+    apiUrl(`/api/market/chart?symbol=${encodeURIComponent(symbol)}&range=${encodeURIComponent(range)}`),
   );
   if (!res.ok) {
     throw new Error('Could not load chart series.');
@@ -72,11 +84,16 @@ export async function fetchCheckoutConfig(): Promise<{
   whopApiBase?: string;
   whopWebhookConfigured: boolean;
   stripeConfigured: boolean;
+  stripeWebhookConfigured?: boolean;
+  plaidConfigured?: boolean;
+  plaidEnv?: 'sandbox' | 'production';
+  manualBankEnabled?: boolean;
   webhookConfigured: boolean;
   webhookEndpoint: string;
   currency: string;
+  apiReachable?: boolean;
 }> {
-  const res = await fetch('/api/checkout/config');
+  const res = await fetch(apiUrl('/api/checkout/config'));
   if (!res.ok) {
     return {
       mode: 'sandbox',
@@ -84,12 +101,32 @@ export async function fetchCheckoutConfig(): Promise<{
       whopEnvironment: 'sandbox',
       whopWebhookConfigured: false,
       stripeConfigured: false,
+      stripeWebhookConfigured: false,
+      plaidConfigured: false,
+      plaidEnv: 'sandbox',
+      manualBankEnabled: true,
       webhookConfigured: false,
       webhookEndpoint: '/api/webhooks/whop',
       currency: 'USD',
+      apiReachable: false,
     };
   }
-  return parseJsonSafe(res, 'Unable to load checkout configuration.');
+  const data = await parseJsonSafe<{
+    mode: 'whop' | 'stripe' | 'sandbox';
+    whopConfigured: boolean;
+    whopEnvironment?: 'sandbox' | 'production';
+    whopApiBase?: string;
+    whopWebhookConfigured: boolean;
+    stripeConfigured: boolean;
+    stripeWebhookConfigured?: boolean;
+    plaidConfigured?: boolean;
+    plaidEnv?: 'sandbox' | 'production';
+    manualBankEnabled?: boolean;
+    webhookConfigured: boolean;
+    webhookEndpoint: string;
+    currency: string;
+  }>(res, 'Unable to load checkout configuration.');
+  return { ...data, apiReachable: true };
 }
 
 export interface WebhookInspectorEvent {
@@ -143,7 +180,7 @@ export async function subscribeWhopWebhookStream(params: {
 }): Promise<void> {
   const headers = await authHeaders(false);
   const res = await fetch(
-    `/api/webhooks/whop/stream?scope=${encodeURIComponent(params.scope)}`,
+    apiUrl(`/api/webhooks/whop/stream?scope=${encodeURIComponent(params.scope)}`),
     {
       method: 'GET',
       headers: {
@@ -155,6 +192,10 @@ export async function subscribeWhopWebhookStream(params: {
   );
   if (!res.ok || !res.body) {
     throw new Error('Unable to open live webhook stream.');
+  }
+  const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('text/event-stream')) {
+    throw new Error('Live webhook stream unavailable (backend server not connected on this host).');
   }
 
   const reader = res.body.getReader();
@@ -292,6 +333,39 @@ export async function sendTestWebhookEvent(params: {
     responseSnippet: data.responseSnippet || '',
     error: data.error,
     deliveredAt: data.deliveredAt || new Date().toISOString(),
+  };
+}
+
+export interface WebhookDispatchResult {
+  endpointId: string;
+  ok: boolean;
+  statusCode: number;
+  latencyMs: number;
+  deliveryId: string;
+  deliveredAt: string;
+  error?: string;
+}
+
+export async function dispatchWebhookEvent(params: {
+  eventType: WebhookLifecycleEvent;
+  data: Record<string, unknown>;
+  endpoints: Array<{ endpointId: string; url: string; secretVersion: number }>;
+}): Promise<{ eventType: WebhookLifecycleEvent; results: WebhookDispatchResult[] }> {
+  const res = await fetchAuthed('/api/webhooks/endpoints/dispatch', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<{
+    eventType?: WebhookLifecycleEvent;
+    results?: WebhookDispatchResult[];
+    error?: string;
+  }>(res, 'Unable to dispatch lifecycle webhook event.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to dispatch lifecycle webhook event.');
+  }
+  return {
+    eventType: data.eventType || params.eventType,
+    results: Array.isArray(data.results) ? data.results : [],
   };
 }
 
@@ -589,6 +663,7 @@ export async function fetchPaymentFulfillments(): Promise<{
 
 export async function createCheckoutSession(params: {
   items: CartItem[];
+  provider?: 'auto' | 'stripe' | 'whop';
 }): Promise<
   | { mode: 'whop' | 'stripe'; url: string; sessionId: string }
   | {
@@ -607,8 +682,13 @@ export async function createCheckoutSession(params: {
 > {
   const res = await fetchAuthed('/api/checkout/create-session', {
     method: 'POST',
-    body: JSON.stringify({ items: params.items }),
+    body: JSON.stringify({ items: params.items, provider: params.provider || 'auto' }),
   });
+  if (res.status === 404) {
+    throw new Error(
+      'Checkout API returned HTTP 404. Static hosts (like Netlify) do not run server.ts — host the backend server and set VITE_API_BASE_URL or proxy /api/* to it.',
+    );
+  }
   const data = await parseJsonSafe<{ error?: string }>(res, 'Could not start checkout.');
   if (!res.ok) {
     throw new Error(data?.error || 'Could not start checkout.');
@@ -799,3 +879,520 @@ export async function downloadIndicatorPackage(params: {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
+
+/* -------------------------------------------------------------------------- */
+/* Admin Backend Login & Operations Console API                               */
+/* -------------------------------------------------------------------------- */
+
+export interface AdminAuthStatus {
+  envPasscodeConfigured: boolean;
+  hasClaimedCredential: boolean;
+  setupRequired: boolean;
+  firebaseAdminReady: boolean;
+  adminEmailCount: number;
+  persistentSecretConfigured: boolean;
+}
+
+export interface AdminSessionInfo {
+  id: string;
+  label: string;
+  method: 'env_passcode' | 'setup_password';
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface AdminOverviewSnapshot {
+  admin: {
+    id: string;
+    label: string;
+    authType: 'backend_session' | 'firebase_admin';
+    uid?: string;
+  };
+  readiness: {
+    status: string;
+    checkoutMode: 'whop' | 'stripe' | 'sandbox';
+    whopConfigured: boolean;
+    stripeConfigured: boolean;
+    whopWebhookConfigured: boolean;
+    stripeWebhookConfigured: boolean;
+    plaidConfigured?: boolean;
+    plaidEnv?: 'sandbox' | 'production';
+    firebaseAdminReady: boolean;
+    adminPasscodeConfigured: boolean;
+    isProduction: boolean;
+    nodeVersion: string;
+    uptimeSeconds: number;
+    heapUsedMb: number;
+    rssMb: number;
+  };
+  counts: {
+    securityEvents: number;
+    webhookEvents: number;
+    activeSseClients: number;
+    activeAdminSessions: number;
+    hwidResetPending: number;
+    hwidResetTotal: number;
+    pendingBankOrders?: number;
+    settledBankOrders?: number;
+  };
+  fetchedAt: string;
+}
+
+async function fetchAdminAuthed(
+  path: string,
+  adminToken: string | null,
+  init: RequestInit = {},
+): Promise<Response> {
+  if (adminToken) {
+    return fetch(apiUrl(path), {
+      ...init,
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+        ...(init.headers || {}),
+      },
+    });
+  }
+  return fetchAuthed(path, init);
+}
+
+export async function fetchAdminAuthStatus(): Promise<AdminAuthStatus> {
+  const res = await fetch(apiUrl('/api/admin/auth/status'));
+  const data = await parseJsonSafe<Partial<AdminAuthStatus> & { error?: string }>(
+    res,
+    'Unable to reach backend admin authentication status.',
+  );
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to check backend admin status.');
+  }
+  return {
+    envPasscodeConfigured: Boolean(data.envPasscodeConfigured),
+    hasClaimedCredential: Boolean(data.hasClaimedCredential),
+    setupRequired: Boolean(data.setupRequired),
+    firebaseAdminReady: Boolean(data.firebaseAdminReady),
+    adminEmailCount: Number(data.adminEmailCount) || 1,
+    persistentSecretConfigured: Boolean(data.persistentSecretConfigured),
+  };
+}
+
+export async function setupBackendAdmin(params: {
+  label: string;
+  password: string;
+}): Promise<{ token: string; session: AdminSessionInfo }> {
+  const res = await fetch(apiUrl('/api/admin/auth/setup'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<{
+    token?: string;
+    session?: AdminSessionInfo;
+    error?: string;
+  }>(res, 'Unable to initialize backend admin credentials.');
+  if (!res.ok || !data.token || !data.session) {
+    throw new Error(data.error || 'Unable to initialize backend admin credentials.');
+  }
+  return { token: data.token, session: data.session };
+}
+
+export async function loginBackendAdmin(password: string): Promise<{
+  token: string;
+  session: AdminSessionInfo;
+}> {
+  const res = await fetch(apiUrl('/api/admin/auth/login'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  const data = await parseJsonSafe<{
+    token?: string;
+    session?: AdminSessionInfo;
+    error?: string;
+  }>(res, 'Admin sign-in failed.');
+  if (!res.ok || !data.token || !data.session) {
+    throw new Error(data.error || 'Invalid admin password.');
+  }
+  return { token: data.token, session: data.session };
+}
+
+export async function logoutBackendAdmin(adminToken: string): Promise<void> {
+  await fetch(apiUrl('/api/admin/auth/logout'), {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  }).catch(() => undefined);
+}
+
+export async function fetchAdminOverview(
+  adminToken: string | null,
+): Promise<AdminOverviewSnapshot> {
+  const res = await fetchAdminAuthed('/api/admin/overview', adminToken);
+  const data = await parseJsonSafe<Partial<AdminOverviewSnapshot> & { error?: string }>(
+    res,
+    'Unable to load backend admin overview.',
+  );
+  if (!res.ok || !data.readiness || !data.counts || !data.admin) {
+    throw new Error(data.error || 'Unable to load backend admin overview.');
+  }
+  return data as AdminOverviewSnapshot;
+}
+
+export async function fetchAdminSecurityAudit(
+  adminToken: string | null,
+): Promise<{ events: MemberAuditEvent[]; fetchedAt: string }> {
+  const res = await fetchAdminAuthed('/api/admin/security-audit', adminToken);
+  const data = await parseJsonSafe<{
+    events?: MemberAuditEvent[];
+    fetchedAt?: string;
+    error?: string;
+  }>(res, 'Unable to load security audit log.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to load security audit log.');
+  }
+  return {
+    events: Array.isArray(data.events) ? data.events : [],
+    fetchedAt: data.fetchedAt || new Date().toISOString(),
+  };
+}
+
+export async function fetchAdminWebhooks(adminToken: string | null): Promise<{
+  webhookConfigured: boolean;
+  environment: 'sandbox' | 'production';
+  events: WebhookInspectorEvent[];
+  fetchedAt: string;
+}> {
+  const res = await fetchAdminAuthed('/api/admin/webhooks', adminToken);
+  const data = await parseJsonSafe<{
+    webhookConfigured?: boolean;
+    environment?: 'sandbox' | 'production';
+    events?: WebhookInspectorEvent[];
+    fetchedAt?: string;
+    error?: string;
+  }>(res, 'Unable to load workspace webhook log.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to load workspace webhook log.');
+  }
+  return {
+    webhookConfigured: Boolean(data.webhookConfigured),
+    environment: data.environment === 'production' ? 'production' : 'sandbox',
+    events: Array.isArray(data.events) ? data.events : [],
+    fetchedAt: data.fetchedAt || new Date().toISOString(),
+  };
+}
+
+export async function fetchAdminHwidResets(
+  adminToken: string | null,
+): Promise<{ requests: HwidResetRequestRecord[]; fetchedAt: string }> {
+  const res = await fetchAdminAuthed('/api/admin/hwid-resets', adminToken);
+  const data = await parseJsonSafe<{
+    requests?: HwidResetRequestRecord[];
+    fetchedAt?: string;
+    error?: string;
+  }>(res, 'Unable to load server HWID reset queue.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to load server HWID reset queue.');
+  }
+  return {
+    requests: Array.isArray(data.requests) ? data.requests : [],
+    fetchedAt: data.fetchedAt || new Date().toISOString(),
+  };
+}
+
+export async function decideAdminHwidReset(
+  adminToken: string | null,
+  requestId: string,
+  decision: 'approved' | 'denied',
+  reviewNote?: string,
+): Promise<{ ok: boolean; request: HwidResetRequestRecord }> {
+  const res = await fetchAdminAuthed(
+    `/api/admin/hwid-resets/${encodeURIComponent(requestId)}/decision`,
+    adminToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({ decision, reviewNote }),
+    },
+  );
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    request?: HwidResetRequestRecord;
+    error?: string;
+  }>(res, 'Unable to process reset approval decision.');
+  if (!res.ok || !data.request) {
+    throw new Error(data.error || 'Unable to process reset approval decision.');
+  }
+  return { ok: true, request: data.request };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Plaid Link + Transfer (ACH Debit) & Manual Bank Transfer API               */
+/* -------------------------------------------------------------------------- */
+
+export type BankOrderStatus =
+  | 'pending'
+  | 'posted'
+  | 'settled'
+  | 'failed'
+  | 'returned'
+  | 'declined';
+
+export interface BankOrderRecord {
+  id: string;
+  uid: string;
+  ownerEmail: string;
+  paymentMethod: 'plaid_ach' | 'manual_bank';
+  status: BankOrderStatus;
+  receiptRef: string;
+  items: { productId: string; productName: string; planType: 'lifetime' | 'monthly'; seatLimit: number }[];
+  itemsSummary: string;
+  totalCents: number;
+  currency: 'USD';
+  institutionName?: string;
+  accountMask?: string;
+  transferId?: string;
+  authorizationId?: string;
+  authorizationDecision?: string;
+  authorizationRationale?: string;
+  failureReason?: string;
+  bankInstructionsRef?: string;
+  consent?: {
+    consentedAt: string;
+    legalName: string;
+    email: string;
+    amountCents: number;
+    accountMask: string;
+    institutionName: string;
+    consentTextVersion: string;
+  };
+  createdAt: string;
+  updatedAt: string;
+  settledAt?: string;
+  licensesReleased: boolean;
+  releasedLicenses?: IssuedLicensePayload[];
+}
+
+export async function createPlaidLinkToken(legalName?: string): Promise<{
+  link_token: string;
+  expiration?: string;
+  environment: 'sandbox' | 'production';
+}> {
+  const res = await fetchAuthed('/api/payments/plaid/link-token', {
+    method: 'POST',
+    body: JSON.stringify(legalName ? { legalName } : {}),
+  });
+  const data = await parseJsonSafe<{
+    link_token?: string;
+    expiration?: string;
+    environment?: 'sandbox' | 'production';
+    error?: string;
+  }>(res, 'Unable to initialize Plaid Link.');
+  if (!res.ok || !data.link_token) {
+    throw new Error(data.error || 'Unable to initialize Plaid Link.');
+  }
+  return {
+    link_token: data.link_token,
+    expiration: data.expiration,
+    environment: data.environment === 'production' ? 'production' : 'sandbox',
+  };
+}
+
+export async function submitPlaidTransfer(params: {
+  publicToken: string;
+  accountId: string;
+  accountMask: string;
+  institutionName: string;
+  legalName: string;
+  consentAccepted: true;
+  items: CartItem[];
+}): Promise<{ order: BankOrderRecord; message: string }> {
+  const res = await fetchAuthed('/api/payments/plaid/create-transfer', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<{
+    order?: BankOrderRecord;
+    message?: string;
+    error?: string;
+  }>(res, 'Unable to authorize bank debit transfer.');
+  if (!res.ok || !data.order) {
+    throw new Error(data.error || 'Unable to authorize bank debit transfer.');
+  }
+  return {
+    order: data.order,
+    message: data.message || 'ACH transfer submitted.',
+  };
+}
+
+export async function fetchMyBankOrders(): Promise<{
+  orders: BankOrderRecord[];
+  plaidConfigured: boolean;
+  plaidEnv: 'sandbox' | 'production';
+  manualBankEnabled: boolean;
+}> {
+  const res = await fetchAuthed('/api/payments/plaid/orders');
+  const data = await parseJsonSafe<{
+    orders?: BankOrderRecord[];
+    plaidConfigured?: boolean;
+    plaidEnv?: 'sandbox' | 'production';
+    manualBankEnabled?: boolean;
+    error?: string;
+  }>(res, 'Unable to load bank transfer orders.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to load bank transfer orders.');
+  }
+  return {
+    orders: Array.isArray(data.orders) ? data.orders : [],
+    plaidConfigured: Boolean(data.plaidConfigured),
+    plaidEnv: data.plaidEnv === 'production' ? 'production' : 'sandbox',
+    manualBankEnabled: data.manualBankEnabled !== false,
+  };
+}
+
+export async function syncPlaidEvents(): Promise<{
+  synced: number;
+  updatedOrders: number;
+  orders: BankOrderRecord[];
+}> {
+  const res = await fetchAuthed('/api/payments/plaid/sync-events', { method: 'POST' });
+  const data = await parseJsonSafe<{
+    synced?: number;
+    updatedOrders?: number;
+    orders?: BankOrderRecord[];
+    error?: string;
+  }>(res, 'Unable to sync Plaid transfer status.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to sync Plaid transfer status.');
+  }
+  return {
+    synced: data.synced ?? 0,
+    updatedOrders: data.updatedOrders ?? 0,
+    orders: Array.isArray(data.orders) ? data.orders : [],
+  };
+}
+
+export async function simulatePlaidSandboxEvent(
+  orderId: string,
+  eventType: 'posted' | 'settled' | 'failed' | 'returned',
+): Promise<{ ok: boolean; order: BankOrderRecord }> {
+  const res = await fetchAuthed('/api/payments/plaid/sandbox-simulate', {
+    method: 'POST',
+    body: JSON.stringify({ orderId, eventType }),
+  });
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    order?: BankOrderRecord;
+    error?: string;
+  }>(res, 'Unable to simulate Plaid transfer transition.');
+  if (!res.ok || !data.order) {
+    throw new Error(data.error || 'Unable to simulate Plaid transfer transition.');
+  }
+  return { ok: true, order: data.order };
+}
+
+export async function createManualBankOrder(params: {
+  legalName: string;
+  items: CartItem[];
+}): Promise<{
+  order: BankOrderRecord;
+  instructions: {
+    reference: string;
+    beneficiary: string;
+    amountUsd: string;
+    note: string;
+  };
+}> {
+  const res = await fetchAuthed('/api/payments/manual-bank/order', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<{
+    order?: BankOrderRecord;
+    instructions?: {
+      reference: string;
+      beneficiary: string;
+      amountUsd: string;
+      note: string;
+    };
+    error?: string;
+  }>(res, 'Unable to create manual bank transfer order.');
+  if (!res.ok || !data.order || !data.instructions) {
+    throw new Error(data.error || 'Unable to create manual bank transfer order.');
+  }
+  return { order: data.order, instructions: data.instructions };
+}
+
+export async function generateAdminLicense(
+  adminToken: string | null,
+  params: {
+    productId: string;
+    planType: 'starter_trial' | 'monthly' | 'lifetime';
+    ownerEmail?: string;
+    seatLimit?: number;
+  },
+): Promise<{ ok: boolean; license: IssuedLicensePayload; ownerEmail: string; generatedAt: string }> {
+  const res = await fetchAdminAuthed('/api/admin/licenses/generate', adminToken, {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    license?: IssuedLicensePayload;
+    ownerEmail?: string;
+    generatedAt?: string;
+    error?: string;
+  }>(res, 'Unable to generate license key.');
+  if (!res.ok || !data.license) {
+    throw new Error(data.error || 'Unable to generate license key.');
+  }
+  return {
+    ok: true,
+    license: data.license,
+    ownerEmail: data.ownerEmail || params.ownerEmail || 'member@maximefx.com',
+    generatedAt: data.generatedAt || new Date().toISOString(),
+  };
+}
+
+export async function fetchAdminBankOrders(adminToken: string | null): Promise<{
+  orders: BankOrderRecord[];
+  plaidConfigured: boolean;
+  plaidEnv: 'sandbox' | 'production';
+  fetchedAt: string;
+}> {
+  const res = await fetchAdminAuthed('/api/admin/payments/orders', adminToken);
+  const data = await parseJsonSafe<{
+    orders?: BankOrderRecord[];
+    plaidConfigured?: boolean;
+    plaidEnv?: 'sandbox' | 'production';
+    fetchedAt?: string;
+    error?: string;
+  }>(res, 'Unable to load bank transfer orders.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to load bank transfer orders.');
+  }
+  return {
+    orders: Array.isArray(data.orders) ? data.orders : [],
+    plaidConfigured: Boolean(data.plaidConfigured),
+    plaidEnv: data.plaidEnv === 'production' ? 'production' : 'sandbox',
+    fetchedAt: data.fetchedAt || new Date().toISOString(),
+  };
+}
+
+export async function confirmAdminManualBankOrder(
+  adminToken: string | null,
+  orderId: string,
+): Promise<{ ok: boolean; order: BankOrderRecord }> {
+  const res = await fetchAdminAuthed(
+    `/api/admin/manual-bank/${encodeURIComponent(orderId)}/confirm`,
+    adminToken,
+    { method: 'POST' },
+  );
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    order?: BankOrderRecord;
+    error?: string;
+  }>(res, 'Unable to confirm manual bank transfer.');
+  if (!res.ok || !data.order) {
+    throw new Error(data.error || 'Unable to confirm manual bank transfer.');
+  }
+  return { ok: true, order: data.order };
+}
+

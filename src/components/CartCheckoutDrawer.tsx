@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { Check, Copy, Lock, ShieldCheck, Trash2, X } from 'lucide-react';
+import { Building2, Check, Copy, CreditCard, Landmark, Lock, ShieldCheck, Trash2, X } from 'lucide-react';
 import {
   formatCurrencyCents,
   type PlatformKey,
@@ -9,12 +9,19 @@ import { findAnyProductById } from '../shared/indicators';
 import {
   confirmSandboxCheckout,
   createCheckoutSession,
+  createManualBankOrder,
   fetchCheckoutConfig,
+  type BankOrderRecord,
 } from '../lib/api';
 import { auth, isRunningInIframe } from '../lib/firebase';
 import { persistCompletedPurchase } from '../lib/firestoreStore';
 import { copyTextSafe } from '../lib/safeUtils';
+import {
+  dispatchLifecycleEventToEndpoints,
+  maskLicenseKeyForWebhook,
+} from '../lib/webhookDispatcher';
 import type { CartItem, IssuedLicensePayload } from '../types';
+import { PlaidAchCheckout } from './PlaidAchCheckout';
 
 interface CartCheckoutDrawerProps {
   open: boolean;
@@ -46,10 +53,20 @@ export function CartCheckoutDrawer({
   onPurchaseComplete,
 }: CartCheckoutDrawerProps) {
   const [step, setStep] = useState<'cart' | 'payment' | '3ds' | 'confirmed'>('cart');
+  const [selectedMethod, setSelectedMethod] = useState<'card' | 'plaid_ach' | 'manual_bank'>('card');
   const [gatewayMode, setGatewayMode] = useState<'whop' | 'stripe' | 'sandbox'>('sandbox');
+  const [stripeConfigured, setStripeConfigured] = useState(false);
+  const [plaidConfigured, setPlaidConfigured] = useState(false);
+  const [plaidEnv, setPlaidEnv] = useState<'sandbox' | 'production'>('sandbox');
+  const [apiOffline, setApiOffline] = useState(false);
   const [whopEnvironment, setWhopEnvironment] = useState<'sandbox' | 'production'>('sandbox');
   const [checkoutToken, setCheckoutToken] = useState<string>('');
   const [hostedCheckoutUrl, setHostedCheckoutUrl] = useState<string | null>(null);
+  const [manualLegalName, setManualLegalName] = useState('');
+  const [manualOrderResult, setManualOrderResult] = useState<{
+    order: BankOrderRecord;
+    instructions: { reference: string; beneficiary: string; amountUsd: string; note: string };
+  } | null>(null);
   const [billingName, setBillingName] = useState('');
   const [cardNumber, setCardNumber] = useState('');
   const [expiry, setExpiry] = useState('');
@@ -81,18 +98,27 @@ export function CartCheckoutDrawer({
     fetchCheckoutConfig()
       .then((cfg) => {
         if (cancelled) return;
+        setApiOffline(cfg.apiReachable === false);
         setGatewayMode(cfg.mode);
+        setStripeConfigured(Boolean(cfg.stripeConfigured));
+        setPlaidConfigured(Boolean(cfg.plaidConfigured));
+        if (cfg.plaidEnv) setPlaidEnv(cfg.plaidEnv);
         if (cfg.whopEnvironment) {
           setWhopEnvironment(cfg.whopEnvironment);
         }
       })
       .catch(() => {
         if (cancelled) return;
+        setApiOffline(true);
         setGatewayMode('sandbox');
+        setStripeConfigured(false);
+        setPlaidConfigured(false);
+        setPlaidEnv('sandbox');
         setWhopEnvironment('sandbox');
       });
     if (user?.displayName) {
       setBillingName((prev) => prev || user.displayName || '');
+      setManualLegalName((prev) => prev || user.displayName || '');
     }
     setErrorMsg(null);
     return () => {
@@ -129,11 +155,20 @@ export function CartCheckoutDrawer({
     setStep('cart');
     setErrorMsg(null);
     setHostedCheckoutUrl(null);
+    setManualOrderResult(null);
     setCardNumber('');
     setCvc('');
     setThreeDsPassword('');
     setFutureDeclineWarning(false);
     onClose();
+  };
+
+  const ensureSignedInBool = async (): Promise<boolean> => {
+    let activeUser = user || auth.currentUser;
+    if (!activeUser) {
+      activeUser = await onSignIn();
+    }
+    return Boolean(activeUser);
   };
 
   const handleProceed = async () => {
@@ -146,7 +181,10 @@ export function CartCheckoutDrawer({
     }
     setSubmitting(true);
     try {
-      const session = await createCheckoutSession({ items });
+      const session = await createCheckoutSession({
+        items,
+        provider: stripeConfigured ? 'stripe' : 'auto',
+      });
       if (session.mode !== 'sandbox') {
         if (isRunningInIframe()) {
           setHostedCheckoutUrl(session.url);
@@ -159,6 +197,29 @@ export function CartCheckoutDrawer({
       setStep('payment');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to start checkout.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCreateManualBankOrder = async () => {
+    setErrorMsg(null);
+    if (manualLegalName.trim().length < 2) {
+      setErrorMsg('Please enter your full legal name or company name for wire reference tracking.');
+      return;
+    }
+    const ok = await ensureSignedInBool();
+    if (!ok) return;
+    setSubmitting(true);
+    try {
+      const created = await createManualBankOrder({
+        legalName: manualLegalName.trim(),
+        items,
+      });
+      setManualOrderResult(created);
+      onClearCart();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to create manual bank transfer order.');
     } finally {
       setSubmitting(false);
     }
@@ -205,6 +266,26 @@ export function CartCheckoutDrawer({
         order: confirmed.order,
         licenses: confirmed.licenses,
       });
+      void dispatchLifecycleEventToEndpoints(activeUser.uid, 'order.paid', {
+        order_id: confirmed.order.id,
+        receipt_ref: confirmed.order.receiptRef,
+        amount_cents: confirmed.order.totalCents,
+        currency: confirmed.order.currency,
+        payment_method: confirmed.order.paymentMethod,
+        status: 'paid',
+      });
+      for (const lic of confirmed.licenses) {
+        void dispatchLifecycleEventToEndpoints(activeUser.uid, 'license.issued', {
+          license_id: lic.id,
+          order_id: confirmed.order.id,
+          product_id: lic.productId,
+          product_name: lic.productName,
+          plan_type: lic.planType,
+          license_key_masked: maskLicenseKeyForWebhook(lic.licenseKey),
+          seat_limit: lic.seatLimit,
+          status: 'active',
+        });
+      }
       setConfirmedReceipt({
         receiptRef: confirmed.order.receiptRef,
         totalCents: confirmed.order.totalCents,
@@ -345,6 +426,12 @@ export function CartCheckoutDrawer({
         </div>
 
         <div className="flex-1 overflow-y-auto px-6 py-5">
+          {apiOffline && !errorMsg && (
+            <div className="mb-4 px-3.5 py-2.5 text-xs text-[#F1C468] border border-[#D99B26]/35 bg-[#D99B26]/10 rounded-md leading-relaxed">
+              Backend API is unavailable on this static host (<span className="font-mono">/api/checkout/config</span> unreachable). Open the live Development preview URL, or host <span className="font-mono">server.ts</span> and set <span className="font-mono">VITE_API_BASE_URL</span> / proxy <span className="font-mono">/api/*</span>.
+            </div>
+          )}
+
           {errorMsg && (
             <div className="mb-4 px-3.5 py-2.5 text-xs text-[#E05260] border border-[#E05260]/30 bg-[#E05260]/10 rounded-md leading-relaxed">
               {errorMsg}
@@ -370,7 +457,7 @@ export function CartCheckoutDrawer({
 
           {step === 'cart' && (
             <>
-              {detailed.length === 0 ? (
+              {detailed.length === 0 && !manualOrderResult ? (
                 <div className="h-full flex flex-col items-center justify-center text-center py-16">
                   <p className="text-sm font-medium text-[#F3F5F8]">Your cart is empty</p>
                   <p className="text-xs text-[#8E98A8] mt-1.5 max-w-[240px] leading-relaxed">
@@ -385,32 +472,191 @@ export function CartCheckoutDrawer({
                   </button>
                 </div>
               ) : (
-                <div className="divide-y divide-white/[0.08]">
-                  {detailed.map(({ item, idx, product, unitCents }) => (
-                    <div key={`${item.productId}-${idx}`} className="py-4 flex items-start justify-between gap-4">
-                      <div>
-                        <p className="text-sm font-semibold text-[#F3F5F8]">{product.name}</p>
-                        <p className="text-xs text-[#8E98A8] mt-1">
-                          {item.planType === 'lifetime' ? 'Lifetime License' : 'Monthly Plan'}
-                          <span aria-hidden="true"> · </span>
-                          {PLATFORM_LABELS[item.platform]}
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-3 shrink-0">
-                        <span className="font-mono tabular-nums text-sm text-[#F3F5F8]">
-                          {formatCurrencyCents(unitCents)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => onRemoveItem(idx)}
-                          aria-label={`Remove ${product.name}`}
-                          className="p-1 text-[#8E98A8] hover:text-[#E05260] transition-colors"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
+                <div className="space-y-5">
+                  {detailed.length > 0 && (
+                    <div className="divide-y divide-white/[0.08]">
+                      {detailed.map(({ item, idx, product, unitCents }) => (
+                        <div key={`${item.productId}-${idx}`} className="py-4 flex items-start justify-between gap-4">
+                          <div>
+                            <p className="text-sm font-semibold text-[#F3F5F8]">{product.name}</p>
+                            <p className="text-xs text-[#8E98A8] mt-1">
+                              {item.planType === 'lifetime' ? 'Lifetime License' : 'Monthly Plan'}
+                              <span aria-hidden="true"> · </span>
+                              {PLATFORM_LABELS[item.platform]}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-3 shrink-0">
+                            <span className="font-mono tabular-nums text-sm text-[#F3F5F8]">
+                              {formatCurrencyCents(unitCents)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onRemoveItem(idx)}
+                              aria-label={`Remove ${product.name}`}
+                              className="p-1 text-[#8E98A8] hover:text-[#E05260] transition-colors"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
                     </div>
-                  ))}
+                  )}
+
+                  {/* Payment Method Selector */}
+                  <div className="pt-4 border-t border-white/[0.08] space-y-2.5">
+                    <p className="text-[11px] font-medium uppercase tracking-wider text-[#8E98A8]">
+                      Payment Method
+                    </p>
+                    <div className="grid grid-cols-1 gap-2">
+                      {(
+                        [
+                          {
+                            id: 'card',
+                            label: 'Credit / Debit Card (Stripe)',
+                            desc: stripeConfigured
+                              ? 'Instant card checkout confirmed via verified Stripe webhook'
+                              : 'Sandbox card simulator until STRIPE_SECRET_KEY is configured',
+                            icon: CreditCard,
+                          },
+                          {
+                            id: 'plaid_ach',
+                            label: 'Pay by US Bank (Plaid)',
+                            desc: `Plaid Link + ACH debit (${plaidEnv}) · Licenses released after settlement`,
+                            icon: Building2,
+                          },
+                          {
+                            id: 'manual_bank',
+                            label: 'Manual Bank Transfer',
+                            desc: 'Wire or manual ACH with reference code · Released upon receipt',
+                            icon: Landmark,
+                          },
+                        ] as const
+                      ).map((opt) => {
+                        const Icon = opt.icon;
+                        const active = selectedMethod === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedMethod(opt.id);
+                              setErrorMsg(null);
+                              void fetchCheckoutConfig()
+                                .then((cfg) => {
+                                  setApiOffline(cfg.apiReachable === false);
+                                  setGatewayMode(cfg.mode);
+                                  setStripeConfigured(Boolean(cfg.stripeConfigured));
+                                  setPlaidConfigured(Boolean(cfg.plaidConfigured));
+                                  if (cfg.plaidEnv) setPlaidEnv(cfg.plaidEnv);
+                                })
+                                .catch(() => setApiOffline(true));
+                            }}
+                            className={`p-3 rounded-md border text-left transition-colors flex items-start gap-3 ${
+                              active
+                                ? 'border-[#14B87A]/50 bg-[#14B87A]/10'
+                                : 'border-white/[0.08] bg-[#0B0E14] hover:border-white/[0.18]'
+                            }`}
+                          >
+                            <Icon
+                              className={`w-4 h-4 shrink-0 mt-0.5 ${active ? 'text-[#14B87A]' : 'text-[#8E98A8]'}`}
+                            />
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-[#F3F5F8]">{opt.label}</p>
+                              <p className="text-[11px] text-[#8E98A8] mt-0.5 leading-snug">
+                                {opt.desc}
+                              </p>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Embedded Plaid ACH Flow */}
+                  {selectedMethod === 'plaid_ach' && detailed.length > 0 && (
+                    <div className="pt-2">
+                      <PlaidAchCheckout
+                        items={items}
+                        totalCents={subtotalCents}
+                        defaultLegalName={user?.displayName || billingName}
+                        plaidConfigured={plaidConfigured}
+                        plaidEnv={plaidEnv}
+                        onEnsureSignedIn={ensureSignedInBool}
+                        onCartCleared={onClearCart}
+                        onSettled={(ord) => {
+                          if (ord.releasedLicenses && ord.releasedLicenses.length > 0) {
+                            onPurchaseComplete(ord.releasedLicenses);
+                          }
+                        }}
+                      />
+                    </div>
+                  )}
+
+                  {/* Embedded Manual Bank Transfer Flow */}
+                  {selectedMethod === 'manual_bank' && (
+                    <div className="p-4 rounded-md border border-white/[0.08] bg-[#0B0E14] space-y-3">
+                      {!manualOrderResult ? (
+                        <>
+                          <p className="text-xs text-[#A5AEBD] leading-relaxed">
+                            Prefer to send a wire or manual ACH directly from your bank? Generate a pending reference number below. Licenses remain held until an administrator confirms receipt.
+                          </p>
+                          <div>
+                            <label htmlFor="manual-bank-name" className="block text-xs text-[#A5AEBD] mb-1.5">
+                              Sender Legal Name / Company
+                            </label>
+                            <input
+                              id="manual-bank-name"
+                              type="text"
+                              value={manualLegalName}
+                              onChange={(e) => setManualLegalName(e.target.value)}
+                              placeholder="Alex Rivera or Apex Capital LLC"
+                              className="w-full px-3 py-2 text-xs bg-[#111620] border border-white/[0.1] rounded-md text-[#F3F5F8] placeholder:text-[#5A6475]"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            disabled={submitting || detailed.length === 0}
+                            onClick={() => void handleCreateManualBankOrder()}
+                            className="w-full py-2.5 px-4 text-xs font-semibold text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] disabled:opacity-50"
+                          >
+                            {submitting
+                              ? 'Generating wire instructions...'
+                              : `Reserve Order & Get Bank Instructions (${formatCurrencyCents(subtotalCents)})`}
+                          </button>
+                        </>
+                      ) : (
+                        <div className="space-y-2.5 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[#E8C068]">Pending Bank Transfer</span>
+                            <span className="font-mono text-[#F3F5F8]">
+                              {manualOrderResult.instructions.amountUsd}
+                            </span>
+                          </div>
+                          <div className="p-3 rounded bg-[#111620] border border-white/[0.08] space-y-1.5 font-mono text-[11px]">
+                            <div className="flex justify-between gap-2">
+                              <span className="text-[#8E98A8]">Beneficiary</span>
+                              <span className="text-[#F3F5F8]">{manualOrderResult.instructions.beneficiary}</span>
+                            </div>
+                            <div className="flex justify-between items-center gap-2">
+                              <span className="text-[#8E98A8]">Memo Reference</span>
+                              <button
+                                type="button"
+                                onClick={() => void handleCopy(manualOrderResult.instructions.reference)}
+                                className="text-[#14B87A] inline-flex items-center gap-1 hover:underline"
+                              >
+                                {manualOrderResult.instructions.reference}
+                                <Copy className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                          <p className="text-[11px] text-[#8E98A8] leading-relaxed">
+                            {manualOrderResult.instructions.note}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </>
@@ -665,21 +911,29 @@ export function CartCheckoutDrawer({
             </div>
 
             {step === 'cart' ? (
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={handleProceed}
-                className="w-full py-2.5 px-4 text-sm font-medium text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] disabled:opacity-60 transition-colors inline-flex items-center justify-center gap-2"
-              >
-                <Lock className="w-4 h-4" />
-                {submitting
-                  ? 'Preparing checkout...'
-                  : user
-                    ? gatewayMode === 'whop'
-                      ? 'Checkout with Whop.com'
-                      : 'Proceed to Secure Checkout'
-                    : 'Sign In to Checkout'}
-              </button>
+              selectedMethod === 'card' ? (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={handleProceed}
+                  className="w-full py-2.5 px-4 text-sm font-medium text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] disabled:opacity-60 transition-colors inline-flex items-center justify-center gap-2"
+                >
+                  <Lock className="w-4 h-4" />
+                  {submitting
+                    ? 'Preparing checkout...'
+                    : user
+                      ? stripeConfigured
+                        ? 'Pay with Card (Stripe)'
+                        : gatewayMode === 'whop'
+                          ? 'Checkout with Whop.com'
+                          : 'Proceed to Secure Checkout'
+                      : 'Sign In to Checkout'}
+                </button>
+              ) : (
+                <p className="text-[11px] text-center text-[#8E98A8]">
+                  Complete the {selectedMethod === 'plaid_ach' ? 'Plaid US Bank ACH' : 'Manual Bank Transfer'} authorization form above.
+                </p>
+              )
             ) : step === '3ds' ? (
               <div className="space-y-2">
                 <button

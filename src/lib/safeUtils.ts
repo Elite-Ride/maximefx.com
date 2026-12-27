@@ -9,6 +9,11 @@ export async function parseJsonSafe<T = Record<string, unknown>>(
   const text = await res.text();
   if (!text) {
     if (!res.ok) {
+      if (res.status === 404) {
+        throw new Error(
+          `${fallbackMessage} (HTTP 404 — backend server.ts is not running on this URL. Use the live dev preview, publish the app, or set VITE_API_BASE_URL.)`,
+        );
+      }
       throw new Error(`${fallbackMessage} (HTTP ${res.status})`);
     }
     return {} as T;
@@ -16,10 +21,23 @@ export async function parseJsonSafe<T = Record<string, unknown>>(
   try {
     return JSON.parse(text) as T;
   } catch {
-    const snippet = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+    const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+    const trimmed = text.trim();
+    const looksLikeHtml =
+      contentType.includes('text/html') ||
+      /^<!doctype\s+html/i.test(trimmed) ||
+      /^<html[\s>]/i.test(trimmed);
     if (!res.ok) {
+      if (looksLikeHtml && res.status === 404) {
+        throw new Error(
+          `${fallbackMessage} (API endpoint not found — host server.ts and set VITE_API_BASE_URL or proxy /api/*.)`,
+        );
+      }
+      throw new Error(`${fallbackMessage} (HTTP ${res.status})`);
+    }
+    if (looksLikeHtml) {
       throw new Error(
-        snippet ? `${fallbackMessage} (HTTP ${res.status})` : `${fallbackMessage} (HTTP ${res.status})`,
+        `${fallbackMessage} (Received HTML instead of JSON — host server.ts and set VITE_API_BASE_URL or proxy /api/*.)`,
       );
     }
     throw new Error(`${fallbackMessage} (Invalid JSON response)`);
