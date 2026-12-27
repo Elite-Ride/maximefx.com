@@ -6,8 +6,6 @@ import {
   ArrowLeft,
   Building2,
   Check,
-  ChevronDown,
-  ChevronUp,
   Copy,
   Download,
   KeyRound,
@@ -49,6 +47,7 @@ import { maskLicenseKey } from '../lib/csvExport';
 import { copyTextSafe } from '../lib/safeUtils';
 import type { IssuedLicensePayload, MemberAuditEvent } from '../types';
 import { AdminRevenueAnalytics } from './AdminRevenueAnalytics';
+import { AdminWebhookActivityViewer } from './AdminWebhookActivityViewer';
 import { WebhookEndpointsPanel } from './WebhookEndpointsPanel';
 import { WebhookInspectorPanel } from './WebhookInspectorPanel';
 
@@ -121,7 +120,6 @@ export function AdminConsole({
 
   const [auditFilter, setAuditFilter] = useState('all');
   const [memberSearch, setMemberSearch] = useState('');
-  const [expandedWebhookId, setExpandedWebhookId] = useState<string | null>(null);
   const [webhookSubTab, setWebhookSubTab] = useState<'log' | 'endpoints' | 'inspector'>('log');
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -444,7 +442,7 @@ export function AdminConsole({
               <p>{errorMsg}</p>
               {backendOffline && isFirebaseAdmin && (
                 <p className="text-[11px] text-[#D6DCE6]/80">
-                  Firestore members, licenses, orders, and revenue charts remain live below. Open the live Development preview or publish the Node server (<code className="font-mono">npm start</code>) to enable backend admin APIs, Plaid/Stripe checkout, and webhooks.
+                  Firestore members, licenses, orders, and revenue charts remain live below. Ensure Netlify Functions (<code className="font-mono">netlify/functions/api.ts</code>) are deployed or open the live Development preview to enable backend admin APIs, Plaid/Stripe checkout, and webhooks.
                 </p>
               )}
             </div>
@@ -1198,55 +1196,14 @@ export function AdminConsole({
             </div>
 
             {webhookSubTab === 'log' && (
-              <section className="bg-[#111620] border border-white/[0.08] rounded-lg overflow-hidden">
-                <div className="px-4 py-3 border-b border-white/[0.06] flex items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold text-[#F3F5F8]">
-                    Incoming Payment Webhook Events ({webhookEvents.length})
-                  </span>
-                </div>
-                <div className="divide-y divide-white/[0.06] max-h-[560px] overflow-y-auto">
-                  {webhookEvents.length === 0 ? (
-                    <div className="p-8 text-center text-xs text-[#8E98A8]">
-                      No incoming payment webhook events recorded yet.
-                    </div>
-                  ) : (
-                    webhookEvents.map((ev) => {
-                      const open = expandedWebhookId === ev.webhookId;
-                      return (
-                        <div key={ev.webhookId} className="p-4 text-xs space-y-2">
-                          <button
-                            type="button"
-                            onClick={() => setExpandedWebhookId(open ? null : ev.webhookId)}
-                            className="w-full flex items-center justify-between gap-3 text-left"
-                          >
-                            <div className="flex items-center gap-2.5 flex-wrap min-w-0">
-                              <span className="font-mono text-[#14B87A]">{ev.eventType}</span>
-                              <span className="font-mono text-[11px] text-[#A5AEBD]">
-                                {ev.signatureVerified ? 'Verified' : 'Unverified'}
-                              </span>
-                              {ev.simulated && (
-                                <span className="font-mono text-[10px] text-[#D99B26]">SIM</span>
-                              )}
-                              <span className="text-[#8E98A8] truncate">{ev.outcome}</span>
-                            </div>
-                            <div className="flex items-center gap-2 shrink-0 text-[#6E788A]">
-                              <span className="font-mono text-[11px] hidden sm:inline">
-                                {new Date(ev.receivedAt).toLocaleTimeString('en-US')}
-                              </span>
-                              {open ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                            </div>
-                          </button>
-                          {open && (
-                            <pre className="p-3 bg-[#0B0E14] border border-white/[0.06] rounded font-mono text-[11px] text-[#A5AEBD] overflow-x-auto max-h-64">
-                              {JSON.stringify(ev.payload, null, 2)}
-                            </pre>
-                          )}
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </section>
+              <AdminWebhookActivityViewer
+                events={webhookEvents}
+                webhookConfigured={webhookConfigured}
+                environment={webhookEnv}
+                loading={loading}
+                onRefresh={refreshAll}
+                onNotify={onNotify}
+              />
             )}
 
             {webhookSubTab === 'endpoints' &&

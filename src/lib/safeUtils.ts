@@ -11,7 +11,7 @@ export async function parseJsonSafe<T = Record<string, unknown>>(
     if (!res.ok) {
       if (res.status === 404) {
         throw new Error(
-          `${fallbackMessage} (HTTP 404 — backend server.ts is not running on this URL. Use the live dev preview, publish the app, or set VITE_API_BASE_URL.)`,
+          `${fallbackMessage} (HTTP 404 — /api/* backend function is not reachable on this URL. Ensure Netlify Functions are deployed or run npm run dev.)`,
         );
       }
       throw new Error(`${fallbackMessage} (HTTP ${res.status})`);
@@ -30,14 +30,14 @@ export async function parseJsonSafe<T = Record<string, unknown>>(
     if (!res.ok) {
       if (looksLikeHtml && res.status === 404) {
         throw new Error(
-          `${fallbackMessage} (API endpoint not found — host server.ts and set VITE_API_BASE_URL or proxy /api/*.)`,
+          `${fallbackMessage} (API endpoint not found — verify netlify.toml routes /api/* to /.netlify/functions/api/:splat.)`,
         );
       }
       throw new Error(`${fallbackMessage} (HTTP ${res.status})`);
     }
     if (looksLikeHtml) {
       throw new Error(
-        `${fallbackMessage} (Received HTML instead of JSON — host server.ts and set VITE_API_BASE_URL or proxy /api/*.)`,
+        `${fallbackMessage} (Received HTML instead of JSON — verify /api/* is routed to the Netlify Function before the /* SPA fallback.)`,
       );
     }
     throw new Error(`${fallbackMessage} (Invalid JSON response)`);

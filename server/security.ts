@@ -59,6 +59,15 @@ function sanitizeIp(raw: string): string {
   return cleaned;
 }
 
+function isLinkLocalOrLoopback(ip: string): boolean {
+  return (
+    ip.startsWith('169.254.') ||
+    ip.startsWith('127.') ||
+    ip === '::1' ||
+    ip.startsWith('fe80:')
+  );
+}
+
 export function getClientIp(req: Request): string {
   // On Netlify, prefer the platform-verified edge IP header.
   if (process.env.NETLIFY) {
@@ -67,9 +76,25 @@ export function getClientIp(req: Request): string {
       return sanitizeIp(netlifyIp);
     }
   }
-  // Rely on Express req.ip (respects `trust proxy`), avoiding untrusted leading X-Forwarded-For spoofing.
-  if (req.ip) {
-    return sanitizeIp(req.ip);
+  const expressIp = req.ip ? sanitizeIp(req.ip) : 'unknown';
+  // If Express stopped at an internal link-local proxy hop (e.g. 169.254.169.x behind ingress),
+  // walk X-Forwarded-For strictly right-to-left to avoid spoofing while finding the client IP.
+  if (isLinkLocalOrLoopback(expressIp)) {
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      const hops = xff
+        .split(',')
+        .map((part) => sanitizeIp(part))
+        .filter((part) => part !== 'unknown');
+      for (let i = hops.length - 1; i >= 0; i -= 1) {
+        if (!isLinkLocalOrLoopback(hops[i])) {
+          return hops[i];
+        }
+      }
+    }
+  }
+  if (expressIp !== 'unknown') {
+    return expressIp;
   }
   const remote = req.socket?.remoteAddress;
   return remote ? sanitizeIp(remote) : 'unknown';

@@ -12,14 +12,9 @@ import type {
 } from '../types';
 import type { PlatformKey } from '../shared/catalog';
 
-const API_BASE = String(import.meta.env.VITE_API_BASE_URL || '')
-  .trim()
-  .replace(/\/+$/, '');
-
 export function apiUrl(path: string): string {
-  if (!API_BASE) return path;
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
-  return `${API_BASE}${normalizedPath}`;
+  return normalizedPath;
 }
 
 async function authHeaders(forceRefresh = false): Promise<HeadersInit> {
@@ -686,7 +681,7 @@ export async function createCheckoutSession(params: {
   });
   if (res.status === 404) {
     throw new Error(
-      'Checkout API returned HTTP 404. Static hosts (like Netlify) do not run server.ts — host the backend server and set VITE_API_BASE_URL or proxy /api/* to it.',
+      'Checkout API returned HTTP 404. Redeploy with Netlify Functions enabled (netlify/functions/api.ts) so /api/* routes resolve.',
     );
   }
   const data = await parseJsonSafe<{ error?: string }>(res, 'Could not start checkout.');

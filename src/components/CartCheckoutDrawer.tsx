@@ -428,7 +428,7 @@ export function CartCheckoutDrawer({
         <div className="flex-1 overflow-y-auto px-6 py-5">
           {apiOffline && !errorMsg && (
             <div className="mb-4 px-3.5 py-2.5 text-xs text-[#F1C468] border border-[#D99B26]/35 bg-[#D99B26]/10 rounded-md leading-relaxed">
-              Backend API is unavailable on this static host (<span className="font-mono">/api/checkout/config</span> unreachable). Open the live Development preview URL, or host <span className="font-mono">server.ts</span> and set <span className="font-mono">VITE_API_BASE_URL</span> / proxy <span className="font-mono">/api/*</span>.
+              Backend API is unavailable (<span className="font-mono">/api/checkout/config</span> unreachable). Ensure the Netlify Function (<span className="font-mono">netlify/functions/api.ts</span>) is deployed or open the live Development preview URL.
             </div>
           )}
 

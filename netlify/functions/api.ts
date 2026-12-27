@@ -1,5 +1,5 @@
 import serverless from 'serverless-http';
-import { createApiApp } from '../../server.ts';
+import { createApiApp } from '../../server/app.ts';
 
 interface NetlifyEventLike {
   path?: string;
@@ -37,14 +37,14 @@ function normalizeApiPath(rawPath: string | undefined, rawQuery: string | undefi
   return finalQuery ? `${normalizedPath}?${finalQuery}` : normalizedPath;
 }
 
-// Reuse the Express app and serverless wrapper across warm invocations.
+// Reuse the Express app and serverless handler across warm invocations.
 const app = createApiApp();
 
 const serverlessHandler = serverless(app, {
   binary: ['application/zip', 'application/octet-stream', 'application/pdf'],
   request(req: RequestWithRawBody, event: NetlifyEventLike) {
-    // Preserve exact unparsed bytes so Plaid (ES256 request_body_sha256), Stripe, and Whop
-    // webhook signature verification match byte-for-byte in serverless runtimes.
+    // Preserve exact raw bytes so Plaid (ES256 request_body_sha256), Stripe, and Whop
+    // webhook signature verification match byte-for-byte.
     if (event.body != null) {
       req.rawBody = Buffer.isBuffer(event.body)
         ? event.body
