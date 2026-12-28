@@ -9,11 +9,18 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Bell, Check, Copy, RefreshCw, RotateCcw, Shuffle } from 'lucide-react';
+import { Bell, BookmarkPlus, Check, Copy, RefreshCw, RotateCcw, Shuffle, Trash2 } from 'lucide-react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import { MARKET_SYMBOLS } from '../shared/catalog';
+import { auth } from '../lib/firebase';
+import {
+  deleteMemberTradingPreset,
+  loadMemberTradingPresets,
+  saveMemberTradingPreset,
+} from '../lib/firestoreStore';
 import { useI18n } from '../lib/i18n';
 import { copyTextSafe } from '../lib/safeUtils';
-import type { MarketQuote } from '../types';
+import type { MarketQuote, TradingPresetRecord } from '../types';
 
 type CalcMode = 'stocks' | 'forex';
 type Direction = 'long' | 'short';
@@ -166,6 +173,35 @@ export function PositionRiskCalculator({
   const [simTrades, setSimTrades] = useState<20 | 50 | 100>(50);
   const [sizingModel, setSizingModel] = useState<'fractional' | 'fixed'>('fractional');
   const [simSeed, setSimSeed] = useState<number>(1);
+  const [activeUser, setActiveUser] = useState<User | null>(auth.currentUser);
+  const [savedPresets, setSavedPresets] = useState<TradingPresetRecord[]>([]);
+  const [presetName, setPresetName] = useState('');
+  const [presetKind, setPresetKind] = useState<'risk' | 'backtest'>('risk');
+  const [presetBusy, setPresetBusy] = useState(false);
+  const [presetMsg, setPresetMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => setActiveUser(u));
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    if (!activeUser || !activeUser.emailVerified) {
+      setSavedPresets([]);
+      return;
+    }
+    let active = true;
+    void loadMemberTradingPresets(activeUser.uid)
+      .then((list) => {
+        if (active) setSavedPresets(list);
+      })
+      .catch(() => {
+        // Non-fatal if offline
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeUser]);
 
   const symbolList = mode === 'stocks' ? STOCK_SYMBOLS : FOREX_SYMBOLS;
   const activeDef = MARKET_SYMBOLS.find((m) => m.symbol === symbol) || symbolList[0];
@@ -1330,6 +1366,150 @@ export function PositionRiskCalculator({
           </div>
         </div>
       )}
+
+      {/* Firestore-Synced Saved Risk & Backtest Presets */}
+      <div className="mt-6 pt-5 border-t border-white/[0.08] space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h4 className="text-xs font-semibold text-[#F3F5F8] uppercase tracking-wider font-mono">
+              Saved Presets &amp; Backtest Snapshots
+            </h4>
+            <p className="text-[11px] text-[#8E98A8] mt-0.5">
+              Save your sizing inputs or drawdown simulation runs to Firestore for cross-device access.
+            </p>
+          </div>
+          {presetMsg && <span className="text-[11px] text-[#14B87A]">{presetMsg}</span>}
+        </div>
+
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+          <input
+            type="text"
+            maxLength={80}
+            value={presetName}
+            onChange={(e) => setPresetName(e.target.value)}
+            placeholder={presetKind === 'backtest' ? 'e.g., EURUSD 2R Drawdown Run' : 'e.g., NVDA Swing 1% Risk'}
+            className="flex-1 px-3 py-1.5 text-xs bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8] placeholder:text-[#5A6475]"
+          />
+          <select
+            value={presetKind}
+            onChange={(e) => setPresetKind(e.target.value as 'risk' | 'backtest')}
+            aria-label="Preset type"
+            className="px-2.5 py-1.5 text-xs bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8]"
+          >
+            <option value="risk">Risk Setup</option>
+            <option value="backtest">Backtest Snapshot</option>
+          </select>
+          <button
+            type="button"
+            disabled={presetBusy || !calc.valid}
+            onClick={async () => {
+              setPresetMsg(null);
+              if (!activeUser || !activeUser.emailVerified) {
+                if (onRequireSignIn) await onRequireSignIn();
+                else setPresetMsg('Sign in with a verified email to save presets.');
+                return;
+              }
+              if (!calc.valid) return;
+              const name = presetName.trim() || `${activeDef.displaySymbol} ${direction.toUpperCase()} (${calc.riskPct}%)`;
+              setPresetBusy(true);
+              try {
+                const summary =
+                  presetKind === 'backtest' && simulation
+                    ? `${simTrades} trades @ ${simWinRate}% win · Net ${simulation.netReturnPct >= 0 ? '+' : ''}${simulation.netReturnPct.toFixed(1)}% · Max DD -${simulation.maxDrawdownPct.toFixed(1)}%`
+                    : `1:${calc.rrRatio.toFixed(2)} R:R · Risk ${formatMoney(calc.actualRisk)} (${calc.riskPct}%)`;
+                const created = await saveMemberTradingPreset({
+                  ownerId: activeUser.uid,
+                  name,
+                  kind: presetKind,
+                  symbol: activeDef.symbol,
+                  mode,
+                  direction,
+                  balance: calc.balance,
+                  riskPct: calc.riskPct,
+                  entry: calc.entry,
+                  stop: calc.stop,
+                  target: calc.target,
+                  leverage: mode === 'forex' ? leverage : undefined,
+                  commission: mode === 'stocks' ? Math.max(0, Number(commissionInput) || 0) : undefined,
+                  summary,
+                });
+                setSavedPresets((prev) => [created, ...prev]);
+                setPresetName('');
+                setPresetMsg(`Saved "${created.name}" to your account.`);
+              } catch (err) {
+                setPresetMsg(err instanceof Error ? err.message : 'Unable to save preset.');
+              } finally {
+                setPresetBusy(false);
+              }
+            }}
+            className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#06140E] bg-[#14B87A] hover:bg-[#10A36C] rounded disabled:opacity-50 cursor-pointer whitespace-nowrap"
+          >
+            <BookmarkPlus className="w-3.5 h-3.5" />
+            {presetBusy ? 'Saving...' : 'Save Preset'}
+          </button>
+        </div>
+
+        {savedPresets.length > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-1">
+            {savedPresets.slice(0, 9).map((preset) => (
+              <div
+                key={preset.id}
+                className="flex items-start justify-between gap-2 p-2.5 bg-[#0B0E14] border border-white/[0.08] rounded text-xs"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode(preset.mode);
+                    setSymbol(preset.symbol);
+                    setDirection(preset.direction);
+                    setBalanceInput(String(preset.balance));
+                    setRiskPctInput(String(preset.riskPct));
+                    setEntryInput(String(preset.entry));
+                    setStopInput(String(preset.stop));
+                    setTargetInput(String(preset.target));
+                    if (preset.leverage) setLeverage(preset.leverage);
+                    if (preset.commission !== undefined) setCommissionInput(String(preset.commission));
+                    setPresetMsg(`Loaded "${preset.name}".`);
+                  }}
+                  className="text-left min-w-0 flex-1 cursor-pointer hover:opacity-90"
+                >
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-medium text-[#F3F5F8] truncate">{preset.name}</span>
+                    <span
+                      className={`font-mono uppercase text-[9px] px-1 py-0.5 border ${
+                        preset.kind === 'backtest'
+                          ? 'border-[#60A5FA]/35 text-[#60A5FA]'
+                          : 'border-[#14B87A]/35 text-[#14B87A]'
+                      }`}
+                    >
+                      {preset.kind}
+                    </span>
+                  </div>
+                  <p className="font-mono text-[10px] text-[#8E98A8] mt-0.5 truncate">
+                    {preset.symbol} · {preset.direction.toUpperCase()} · {preset.summary || `${preset.riskPct}% risk`}
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  aria-label={`Delete preset ${preset.name}`}
+                  onClick={async () => {
+                    try {
+                      await deleteMemberTradingPreset(preset.id);
+                      setSavedPresets((prev) => prev.filter((p) => p.id !== preset.id));
+                      setPresetMsg(`Deleted "${preset.name}".`);
+                    } catch {
+                      setPresetMsg('Unable to delete preset.');
+                    }
+                  }}
+                  className="p-1 text-[#6E788A] hover:text-[#E05260] shrink-0 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

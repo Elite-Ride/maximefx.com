@@ -59,14 +59,22 @@ export interface ServerBankOrderRecord {
 
 function cleanSecret(raw: string | undefined): string {
   if (!raw) return '';
-  let val = raw.replace(/\\r|\\n/g, '').trim();
-  val = val.replace(/^[A-Z0-9_]+=\s*/, '').trim();
-  if (
-    (val.startsWith('"') && val.endsWith('"')) ||
-    (val.startsWith("'") && val.endsWith("'"))
-  ) {
-    val = val.slice(1, -1).trim();
+  // Remove literal escaped line breaks, actual control/zero-width chars, and trim outer whitespace
+  let val = raw
+    .replace(/\\r|\\n/g, '')
+    .replace(/[\u200B-\u200D\uFEFF\r\n\t]/g, '')
+    .trim();
+
+  // Strip accidental full .env line prefix (e.g. PLAID_CLIENT_ID="...")
+  val = val.replace(/^PLAID_(?:CLIENT_ID|SECRET|ENV)\s*=\s*/i, '').trim();
+
+  // Repeatedly strip outer ASCII/smart quotes and backticks, then re-trim spaces
+  let prev = '';
+  while (val !== prev) {
+    prev = val;
+    val = val.replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '').trim();
   }
+
   if (/^(MY_|YOUR_|CHANGE_ME|REPLACE_|PLACEHOLDER|TODO)/i.test(val)) return '';
   return val;
 }
@@ -76,12 +84,60 @@ export function getPlaidEnv(): 'sandbox' | 'production' {
   return raw === 'production' ? 'production' : 'sandbox';
 }
 
+export interface PlaidCredentialDiagnostics {
+  env: 'sandbox' | 'production';
+  clientIdExists: boolean;
+  clientIdLength: number;
+  secretExists: boolean;
+  secretLength: number;
+  configured: boolean;
+  missing: ('PLAID_CLIENT_ID' | 'PLAID_SECRET')[];
+  missingError: string | null;
+}
+
 function getPlaidCredentials(): { clientId: string; secret: string; env: 'sandbox' | 'production' } {
+  // Always read fresh from process.env inside the function (never cached at module top level)
   return {
     clientId: cleanSecret(process.env.PLAID_CLIENT_ID),
     secret: cleanSecret(process.env.PLAID_SECRET),
     env: getPlaidEnv(),
   };
+}
+
+export function getPlaidCredentialDiagnostics(): PlaidCredentialDiagnostics {
+  const { clientId, secret, env } = getPlaidCredentials();
+  const missing: ('PLAID_CLIENT_ID' | 'PLAID_SECRET')[] = [];
+  if (!clientId) missing.push('PLAID_CLIENT_ID');
+  if (!secret) missing.push('PLAID_SECRET');
+  const missingError =
+    missing.length === 2
+      ? 'Plaid is not configured: PLAID_CLIENT_ID and PLAID_SECRET are missing or empty in server environment variables.'
+      : missing.length === 1
+        ? `Plaid is not configured: ${missing[0]} is missing or empty in server environment variables.`
+        : null;
+  return {
+    env,
+    clientIdExists: clientId.length > 0,
+    clientIdLength: clientId.length,
+    secretExists: secret.length > 0,
+    secretLength: secret.length,
+    configured: missing.length === 0,
+    missing,
+    missingError,
+  };
+}
+
+export function logPlaidCredentialDiagnostics(
+  context: string,
+  diag: PlaidCredentialDiagnostics,
+): void {
+  // Never log credential values — only whether each exists and its trimmed length.
+  console.log('[Plaid credentials]', {
+    context,
+    env: diag.env,
+    PLAID_CLIENT_ID: { exists: diag.clientIdExists, length: diag.clientIdLength },
+    PLAID_SECRET: { exists: diag.secretExists, length: diag.secretLength },
+  });
 }
 
 export function isPlaidConfigured(): boolean {
@@ -92,13 +148,7 @@ export function isPlaidConfigured(): boolean {
 let cachedClient: PlaidClient | null = null;
 let cachedClientFingerprint = '';
 
-export function getPlaidClient(): PlaidClient | null {
-  const { clientId, secret, env } = getPlaidCredentials();
-  if (!clientId || !secret) {
-    cachedClient = null;
-    cachedClientFingerprint = '';
-    return null;
-  }
+function buildPlaidClient(clientId: string, secret: string, env: 'sandbox' | 'production'): PlaidClient {
   const fingerprint = crypto
     .createHash('sha256')
     .update(`${env}:${clientId}:${secret}`)
@@ -110,9 +160,89 @@ export function getPlaidClient(): PlaidClient | null {
     environment: env === 'production' ? PlaidEnvironment.Production : PlaidEnvironment.Sandbox,
     clientId,
     secret,
+    headers: {
+      'PLAID-CLIENT-ID': clientId,
+      'PLAID-SECRET': secret,
+    },
   });
   cachedClientFingerprint = fingerprint;
   return cachedClient;
+}
+
+export function getPlaidClient(): PlaidClient | null {
+  const { clientId, secret, env } = getPlaidCredentials();
+  if (!clientId || !secret) {
+    cachedClient = null;
+    cachedClientFingerprint = '';
+    return null;
+  }
+  return buildPlaidClient(clientId, secret, env);
+}
+
+export type PlaidRequestContext =
+  | {
+      ok: false;
+      env: 'sandbox' | 'production';
+      diagnostics: PlaidCredentialDiagnostics;
+      error: string;
+    }
+  | {
+      ok: true;
+      env: 'sandbox' | 'production';
+      diagnostics: PlaidCredentialDiagnostics;
+      client: PlaidClient;
+      requestOptions: {
+        clientId: string;
+        headers: Record<string, string>;
+      };
+    };
+
+export function getPlaidRequestContext(context: string): PlaidRequestContext {
+  const { clientId, secret, env } = getPlaidCredentials();
+  const missing: ('PLAID_CLIENT_ID' | 'PLAID_SECRET')[] = [];
+  if (!clientId) missing.push('PLAID_CLIENT_ID');
+  if (!secret) missing.push('PLAID_SECRET');
+  const diagnostics: PlaidCredentialDiagnostics = {
+    env,
+    clientIdExists: clientId.length > 0,
+    clientIdLength: clientId.length,
+    secretExists: secret.length > 0,
+    secretLength: secret.length,
+    configured: missing.length === 0,
+    missing,
+    missingError:
+      missing.length === 2
+        ? 'Plaid is not configured: PLAID_CLIENT_ID and PLAID_SECRET are missing or empty in server environment variables.'
+        : missing.length === 1
+          ? `Plaid is not configured: ${missing[0]} is missing or empty in server environment variables.`
+          : null,
+  };
+  logPlaidCredentialDiagnostics(context, diagnostics);
+
+  if (missing.length > 0) {
+    cachedClient = null;
+    cachedClientFingerprint = '';
+    return {
+      ok: false,
+      env,
+      diagnostics,
+      error: diagnostics.missingError || 'Plaid credentials are missing.',
+    };
+  }
+
+  return {
+    ok: true,
+    env,
+    diagnostics,
+    client: buildPlaidClient(clientId, secret, env),
+    requestOptions: {
+      clientId,
+      headers: {
+        'PLAID-CLIENT-ID': clientId,
+        'PLAID-SECRET': secret,
+      },
+    },
+  };
 }
 
 function redactSecrets(text: string): string {
@@ -225,9 +355,9 @@ export async function verifyPlaidWebhookSignature(
   rawBody: Buffer,
   plaidVerificationHeader: string | undefined,
 ): Promise<{ valid: boolean; reason?: string; keyId?: string }> {
-  const client = getPlaidClient();
-  if (!client) {
-    return { valid: false, reason: 'Plaid client is not configured.' };
+  const plaidCtx = getPlaidRequestContext('webhook.getVerificationKey');
+  if (!plaidCtx.ok) {
+    return { valid: false, reason: plaidCtx.error };
   }
   if (!plaidVerificationHeader || typeof plaidVerificationHeader !== 'string') {
     return { valid: false, reason: 'Missing Plaid-Verification header.' };
@@ -248,7 +378,10 @@ export async function verifyPlaidWebhookSignature(
   let jwkEntry = jwkCache.get(kid);
   if (!jwkEntry || Date.now() - jwkEntry.cachedAt > JWK_CACHE_TTL_MS) {
     try {
-      const resp = await client.webhook.getVerificationKey({ key_id: kid });
+      const resp = await plaidCtx.client.webhook.getVerificationKey(
+        { key_id: kid },
+        plaidCtx.requestOptions,
+      );
       const fetchedKey = resp.key as unknown as JWK | undefined;
       if (!fetchedKey || fetchedKey.kty !== 'EC') {
         return { valid: false, reason: 'Plaid verification key lookup returned invalid JWK.', keyId: kid };
@@ -296,18 +429,38 @@ export const bankOrdersByUid = new Map<string, ServerBankOrderRecord[]>();
 
 // Cursor for /transfer/event/sync
 let transferEventCursor = 0;
+let bankOrderPersistenceListener: ((record: ServerBankOrderRecord) => void) | null = null;
+let cursorPersistenceListener: ((cursor: number) => void) | null = null;
+
+export function setBankOrderPersistenceListeners(hooks: {
+  onSaveOrder?: ((record: ServerBankOrderRecord) => void) | null;
+  onCursorUpdate?: ((cursor: number) => void) | null;
+}): void {
+  if ('onSaveOrder' in hooks) bankOrderPersistenceListener = hooks.onSaveOrder ?? null;
+  if ('onCursorUpdate' in hooks) cursorPersistenceListener = hooks.onCursorUpdate ?? null;
+}
 
 export function getTransferEventCursor(): number {
   return transferEventCursor;
 }
 
-export function setTransferEventCursor(nextCursor: number): void {
+export function setTransferEventCursor(nextCursor: number, skipPersist = false): void {
   if (Number.isFinite(nextCursor) && nextCursor > transferEventCursor) {
     transferEventCursor = Math.floor(nextCursor);
+    if (!skipPersist && cursorPersistenceListener) {
+      try {
+        cursorPersistenceListener(transferEventCursor);
+      } catch {
+        // ignore persistence callback errors
+      }
+    }
   }
 }
 
-export function saveBankOrder(record: ServerBankOrderRecord): ServerBankOrderRecord {
+export function saveBankOrder(
+  record: ServerBankOrderRecord,
+  skipPersist = false,
+): ServerBankOrderRecord {
   bankOrdersById.set(record.id, record);
   if (record.transferId) {
     bankOrdersByTransferId.set(record.transferId, record);
@@ -317,6 +470,13 @@ export function saveBankOrder(record: ServerBankOrderRecord): ServerBankOrderRec
   filtered.unshift(record);
   if (filtered.length > 100) filtered.length = 100;
   bankOrdersByUid.set(record.uid, filtered);
+  if (!skipPersist && bankOrderPersistenceListener) {
+    try {
+      bankOrderPersistenceListener(record);
+    } catch {
+      // ignore persistence callback errors
+    }
+  }
   return record;
 }
 

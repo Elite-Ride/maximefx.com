@@ -86,7 +86,27 @@
         },
         "paymentStatus": {
           "type": "string",
-          "enum": ["paid"]
+          "enum": ["paid", "refunded"]
+        },
+        "refundedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "refundReason": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "refundedBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "gatewayRefundId": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
         },
         "receiptRef": {
           "type": "string",
@@ -507,6 +527,141 @@
         }
       },
       "required": ["id", "ownerId", "url", "events", "active", "secretVersion", "createdAt", "updatedAt"]
+    },
+    "webhookLog": {
+      "title": "Server Webhook Log",
+      "description": "Server-persisted Whop, Stripe, and Plaid webhook activity log (written exclusively by Admin SDK).",
+      "type": "object",
+      "properties": {
+        "webhookId": { "type": "string", "maxLength": 128 },
+        "provider": { "type": "string", "enum": ["whop", "stripe", "plaid", "other"] },
+        "uid": { "type": "string", "maxLength": 128 },
+        "eventType": { "type": "string", "maxLength": 120 },
+        "outcome": { "type": "string", "maxLength": 500 },
+        "signatureVerified": { "type": "boolean" },
+        "receivedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["webhookId", "provider", "uid", "eventType", "signatureVerified", "receivedAt"]
+    },
+    "bankOrder": {
+      "title": "Server Bank Order",
+      "description": "Server-persisted Plaid ACH and manual bank transfer order ledger (written exclusively by Admin SDK).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "paymentMethod": { "type": "string", "enum": ["plaid_ach", "manual_bank"] },
+        "status": { "type": "string", "enum": ["pending", "posted", "settled", "failed", "returned", "declined"] },
+        "totalCents": { "type": "number" },
+        "licensesReleased": { "type": "boolean" }
+      },
+      "required": ["id", "uid", "paymentMethod", "status", "totalCents", "licensesReleased"]
+    },
+    "paymentFulfillment": {
+      "title": "Server Payment Fulfillment",
+      "description": "Server-persisted idempotent payment fulfillment and refund tracker (written exclusively by Admin SDK).",
+      "type": "object",
+      "properties": {
+        "externalRef": { "type": "string", "maxLength": 160 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "eventType": { "type": "string", "maxLength": 120 },
+        "fulfilledAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["externalRef", "ownerId", "orderId", "eventType", "fulfilledAt"]
+    },
+    "securityAuditLog": {
+      "title": "Server Security Audit Log",
+      "description": "Server-persisted admin security audit trail (written exclusively by Admin SDK).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "timestamp": { "type": "string", "maxLength": 40 },
+        "event": { "type": "string", "maxLength": 64 },
+        "ip": { "type": "string", "maxLength": 64 },
+        "route": { "type": "string", "maxLength": 120 }
+      },
+      "required": ["id", "timestamp", "event", "ip", "route"]
+    },
+    "promoCode": {
+      "title": "Server Promo Code",
+      "description": "Server-managed checkout discount code (written exclusively by Admin SDK; validated server-side).",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 2, "maxLength": 24, "pattern": "^[A-Z0-9_-]+$" },
+        "discountType": { "type": "string", "enum": ["percent", "fixed_cents"] },
+        "value": { "type": "number" },
+        "label": { "type": "string", "maxLength": 80 },
+        "active": { "type": "boolean" },
+        "maxRedemptions": { "type": "number" },
+        "redemptionCount": { "type": "number" },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["code", "discountType", "value", "label", "active", "redemptionCount", "createdAt"]
+    },
+    "supportTicket": {
+      "title": "Support Ticket",
+      "description": "Member-submitted support request with admin reply workflow.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerEmail": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "subject": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "category": { "type": "string", "enum": ["billing", "license", "technical", "mt4_setup", "other"] },
+        "priority": { "type": "string", "enum": ["normal", "high"] },
+        "status": { "type": "string", "enum": ["open", "replied", "resolved"] },
+        "message": { "type": "string", "minLength": 10, "maxLength": 2000 },
+        "adminReply": { "type": "string", "maxLength": 2000 },
+        "repliedBy": { "type": "string", "maxLength": 254 },
+        "repliedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "ownerEmail", "subject", "category", "priority", "status", "message", "createdAt", "updatedAt"]
+    },
+    "tradingPreset": {
+      "title": "Trading Preset",
+      "description": "Saved member risk calculator setup or backtest run snapshot.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "kind": { "type": "string", "enum": ["risk", "backtest"] },
+        "symbol": { "type": "string", "minLength": 1, "maxLength": 20, "pattern": "^[A-Z0-9]+$" },
+        "mode": { "type": "string", "enum": ["stocks", "forex"] },
+        "direction": { "type": "string", "enum": ["long", "short"] },
+        "balance": { "type": "number" },
+        "riskPct": { "type": "number" },
+        "entry": { "type": "number" },
+        "stop": { "type": "number" },
+        "target": { "type": "number" },
+        "leverage": { "type": "number" },
+        "commission": { "type": "number" },
+        "summary": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "name", "kind", "symbol", "mode", "direction", "balance", "riskPct", "entry", "stop", "target", "createdAt", "updatedAt"]
+    },
+    "announcementBanner": {
+      "title": "Site Announcement Banner",
+      "description": "Publicly readable storefront promotional banner managed by admins.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "enum": ["announcement"] },
+        "enabled": { "type": "boolean" },
+        "message": { "type": "string", "maxLength": 220 },
+        "promoCode": { "type": "string", "maxLength": 24 },
+        "ctaLabel": { "type": "string", "maxLength": 40 },
+        "ctaTarget": { "type": "string", "enum": ["software", "pricing-comparison", "indicators", "faq"] },
+        "tone": { "type": "string", "enum": ["emerald", "amber", "neutral"] },
+        "updatedBy": { "type": "string", "maxLength": 254 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "enabled", "message", "tone", "updatedBy", "updatedAt"]
     }
   },
   "firestore": {
@@ -516,7 +671,7 @@
     },
     "/orders/{orderId}": {
       "schema": { "$ref": "#/entities/order" },
-      "description": "Immutable completed software purchase records scoped to ownerId."
+      "description": "Completed software purchase records scoped to ownerId; admins may record refunds."
     },
     "/licenses/{licenseId}": {
       "schema": { "$ref": "#/entities/license" },
@@ -545,6 +700,46 @@
     "/webhookEndpoints/{endpointId}": {
       "schema": { "$ref": "#/entities/webhookEndpoint" },
       "description": "Member-configured HTTPS webhook endpoints for order and license lifecycle events."
+    },
+    "/webhookLogs/{logId}": {
+      "schema": { "$ref": "#/entities/webhookLog" },
+      "description": "Server-only writable webhook activity logs (Whop, Stripe, Plaid); admin read-only."
+    },
+    "/processedWebhooks/{eventKey}": {
+      "schema": { "$ref": "#/entities/webhookLog" },
+      "description": "Server-only webhook idempotency ledger (completely blocked from client SDK)."
+    },
+    "/bankOrders/{orderId}": {
+      "schema": { "$ref": "#/entities/bankOrder" },
+      "description": "Server-only writable Plaid ACH and manual bank order records; admin read-only."
+    },
+    "/paymentFulfillments/{externalRef}": {
+      "schema": { "$ref": "#/entities/paymentFulfillment" },
+      "description": "Server-only writable idempotent payment fulfillments and refund tracking; admin read-only."
+    },
+    "/securityAuditLogs/{entryId}": {
+      "schema": { "$ref": "#/entities/securityAuditLog" },
+      "description": "Server-only writable security audit trail; admin read-only."
+    },
+    "/serverMeta/{metaId}": {
+      "schema": { "$ref": "#/entities/adminRecord" },
+      "description": "Server-only internal metadata such as Plaid sync cursors (completely blocked from client SDK)."
+    },
+    "/promoCodes/{code}": {
+      "schema": { "$ref": "#/entities/promoCode" },
+      "description": "Server-only writable checkout discount codes; admin read-only."
+    },
+    "/supportTickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/supportTicket" },
+      "description": "Member-created support tickets managed by admins."
+    },
+    "/tradingPresets/{presetId}": {
+      "schema": { "$ref": "#/entities/tradingPreset" },
+      "description": "Saved member risk calculator setups and backtest snapshots."
+    },
+    "/siteConfig/{configId}": {
+      "schema": { "$ref": "#/entities/announcementBanner" },
+      "description": "Publicly readable storefront configuration (announcement banner) writable only by admins."
     }
   }
 }

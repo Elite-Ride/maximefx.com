@@ -40,6 +40,7 @@ import {
   getRecentSecurityEvents,
   getSecurityEventsForUser,
   recordSecurityEvent,
+  setSecurityAuditPersistenceListener,
 } from './security.ts';
 import {
   bankOrdersById,
@@ -47,18 +48,50 @@ import {
   bankOrdersByUid,
   formatPlaidError,
   getAllBankOrders,
-  getPlaidClient,
   getPlaidEnv,
+  getPlaidRequestContext,
   getTransferEventCursor,
   isPlaidConfigured,
   resolvePlaidWebhookUrl,
   saveBankOrder,
+  setBankOrderPersistenceListeners,
   setTransferEventCursor,
   storeEncryptedAccessToken,
   verifyPlaidWebhookSignature,
   type BankOrderStatus,
   type ServerBankOrderRecord,
 } from './plaidService.ts';
+import {
+  deletePromoCodeDoc,
+  getBankOrderByTransferIdDoc,
+  getBankOrderDoc,
+  getFulfillmentByOrderIdDoc,
+  getFulfillmentDoc,
+  getPersistenceStatus,
+  getPlaidCursorDoc,
+  getPromoCodeDoc,
+  hasProcessedWebhookDoc,
+  incrementPromoRedemptionDoc,
+  initServerFirestore,
+  listAllFulfillmentDocs,
+  listBankOrderDocs,
+  listFulfillmentsForUserDocs,
+  listPromoCodeDocs,
+  listRefundedRefsForUserDoc,
+  listSecurityAuditDocs,
+  listWebhookLogDocs,
+  markProcessedWebhookDoc,
+  recordRefundedPaymentDoc,
+  saveBankOrderDoc,
+  saveFulfillmentDoc,
+  savePromoCodeDoc,
+  saveSecurityAuditDoc,
+  saveWebhookLogDoc,
+  setPlaidCursorDoc,
+  updateLicenseStatusDoc,
+  updateOrderRefundInFirestore,
+  type PersistedPromoCode,
+} from './firestoreRepo.ts';
 
 const ADMIN_EMAILS = new Set(['maxblanc4577@gmail.com']);
 const consumedSandboxCheckouts = new Map<
@@ -233,6 +266,16 @@ function tryParseServiceAccountJson(raw: string): Record<string, unknown> | null
   return null;
 }
 
+function normalizePrivateKey(raw: unknown): string {
+  return String(raw || '')
+    .replace(/^["']|["']$/g, '')
+    .replace(/\\\\n/g, '\n')
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\r\n/g, '\n')
+    .trim();
+}
+
 function readFirebaseServiceAccountFromEnv(): FirebaseServiceAccountEnv | null {
   const rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
   if (rawJson) {
@@ -240,9 +283,7 @@ function readFirebaseServiceAccountFromEnv(): FirebaseServiceAccountEnv | null {
     if (parsed) {
       const projectId = normalizeSecret(String(parsed.project_id || parsed.projectId || ''));
       const clientEmail = normalizeSecret(String(parsed.client_email || parsed.clientEmail || ''));
-      const privateKey = String(parsed.private_key || parsed.privateKey || '')
-        .replace(/\\n/g, '\n')
-        .trim();
+      const privateKey = normalizePrivateKey(parsed.private_key || parsed.privateKey);
       if (projectId && clientEmail && privateKey.includes('BEGIN PRIVATE KEY')) {
         return { projectId, clientEmail, privateKey };
       }
@@ -258,10 +299,7 @@ function readFirebaseServiceAccountFromEnv(): FirebaseServiceAccountEnv | null {
 
   const projectId = normalizeSecret(process.env.FIREBASE_PROJECT_ID);
   const clientEmail = normalizeSecret(process.env.FIREBASE_CLIENT_EMAIL);
-  const privateKey = String(process.env.FIREBASE_PRIVATE_KEY || '')
-    .replace(/^["']|["']$/g, '')
-    .replace(/\\n/g, '\n')
-    .trim();
+  const privateKey = normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY);
   if (projectId && clientEmail && privateKey.includes('BEGIN PRIVATE KEY')) {
     return { projectId, clientEmail, privateKey };
   }
@@ -278,27 +316,83 @@ const clientConfigProjectId =
 const fallbackProjectId =
   normalizeSecret(process.env.FIREBASE_PROJECT_ID) || clientConfigProjectId;
 const adminProjectId = serviceAccountCreds?.projectId || fallbackProjectId;
+const firebaseProjectMatchesClient = Boolean(
+  adminProjectId && clientConfigProjectId && adminProjectId === clientConfigProjectId,
+);
 
-if (adminProjectId && clientConfigProjectId && adminProjectId !== clientConfigProjectId) {
-  console.warn(
-    `[Firebase Admin] Project mismatch: server verifier uses "${adminProjectId}" while client config uses "${clientConfigProjectId}". ID token verification will fail until they match.`,
-  );
-}
+let firebaseVerifierMode: 'service_account' | 'project_id' | 'unconfigured' = 'unconfigured';
 
-const adminApp = getApps().length
-  ? getApp()
-  : serviceAccountCreds
-    ? initializeAdminApp({
+const adminApp = (() => {
+  if (getApps().length > 0) {
+    firebaseVerifierMode = serviceAccountCreds ? 'service_account' : 'project_id';
+    return getApp();
+  }
+  if (serviceAccountCreds) {
+    try {
+      const app = initializeAdminApp({
         credential: cert({
           projectId: serviceAccountCreds.projectId,
           clientEmail: serviceAccountCreds.clientEmail,
           privateKey: serviceAccountCreds.privateKey,
         }),
         projectId: serviceAccountCreds.projectId,
-      })
-    : adminProjectId
-      ? initializeAdminApp({ projectId: adminProjectId })
-      : null;
+      });
+      firebaseVerifierMode = 'service_account';
+      return app;
+    } catch {
+      console.warn(
+        '[Firebase Admin] Service account credential rejected; falling back to projectId ID-token verifier.',
+      );
+    }
+  }
+  const safeProjectId = clientConfigProjectId || adminProjectId;
+  if (safeProjectId) {
+    firebaseVerifierMode = 'project_id';
+    return initializeAdminApp({ projectId: safeProjectId });
+  }
+  return null;
+})();
+
+// Guarantee ID-token verification always validates against the app's configured client Firebase project
+// even if a separate service-account env var targets another project.
+const tokenVerifierApp = (() => {
+  if (!clientConfigProjectId) return adminApp;
+  if (adminApp && adminProjectId === clientConfigProjectId) return adminApp;
+  const existing = getApps().find((a) => a.name === 'maximefx-token-verifier');
+  if (existing) return existing;
+  console.warn(
+    `[Firebase Admin] Service account project (${adminProjectId || 'unset'}) differs from client config (${clientConfigProjectId}); verifying ID tokens against ${clientConfigProjectId}.`,
+  );
+  return initializeAdminApp({ projectId: clientConfigProjectId }, 'maximefx-token-verifier');
+})();
+
+const clientFirestoreDatabaseId =
+  firebaseClientConfig &&
+  typeof firebaseClientConfig.firestoreDatabaseId === 'string' &&
+  firebaseClientConfig.firestoreDatabaseId !== 'remixed-firestore-database-id'
+    ? firebaseClientConfig.firestoreDatabaseId
+    : '(default)';
+
+// Durable Firestore repository activates strictly when a matching service account is present.
+initServerFirestore({
+  adminApp,
+  databaseId: clientFirestoreDatabaseId,
+  hasServiceAccount: Boolean(serviceAccountCreds && firebaseVerifierMode === 'service_account'),
+  projectMatchesClient: firebaseProjectMatchesClient,
+});
+
+setSecurityAuditPersistenceListener((entry) => {
+  void saveSecurityAuditDoc(entry);
+});
+
+setBankOrderPersistenceListeners({
+  onSaveOrder: (record) => {
+    void saveBankOrderDoc(record);
+  },
+  onCursorUpdate: (cursor) => {
+    void setPlaidCursorDoc(cursor);
+  },
+});
 
 interface IndicatorAllowlistEntry {
   id: string;
@@ -368,12 +462,12 @@ async function verifyBearerUser(req: Request, res: Response): Promise<VerifiedCa
     res.status(401).json({ error: 'Missing authentication token.' });
     return null;
   }
-  if (!adminApp) {
+  if (!tokenVerifierApp) {
     res.status(503).json({ error: 'Authentication verifier is not configured.' });
     return null;
   }
   try {
-    const decoded = await getAdminAuth(adminApp).verifyIdToken(token);
+    const decoded = await getAdminAuth(tokenVerifierApp).verifyIdToken(token);
     return {
       uid: decoded.uid,
       email: decoded.email || 'member@maximefx.com',
@@ -384,6 +478,11 @@ async function verifyBearerUser(req: Request, res: Response): Promise<VerifiedCa
       typeof err === 'object' && err !== null && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
         ? (err as { code: string }).code.slice(0, 48)
         : 'unknown';
+    const verifierProjectId = String(tokenVerifierApp.options.projectId || 'unknown');
+    // Log strictly the safe error code, project ID, and route path (never tokens, keys, or secrets).
+    console.warn(
+      `[Firebase Auth] verifyIdToken failed (code=${errCode}, project=${verifierProjectId}, route=${req.path})`,
+    );
     recordSecurityEvent({
       event: 'auth.failed',
       req,
@@ -394,6 +493,7 @@ async function verifyBearerUser(req: Request, res: Response): Promise<VerifiedCa
         errCode === 'auth/id-token-expired'
           ? 'Your session has expired. Please sign in again.'
           : 'Invalid or expired authentication session.',
+      code: errCode,
     });
     return null;
   }
@@ -531,11 +631,18 @@ interface FulfillmentRecord {
     totalCents: number;
     currency: 'USD';
     paymentMethod: 'whop' | 'stripe' | 'sandbox_card';
-    paymentStatus: 'paid';
+    paymentStatus: 'paid' | 'refunded';
     receiptRef: string;
     billingName: string;
     last4: string;
+    refundedAt?: string;
+    refundReason?: string;
+    refundedBy?: string;
   };
+  refundedAt?: string;
+  refundReason?: string;
+  refundedBy?: string;
+  gatewayRefundId?: string;
   licenses: FulfilledLicenseItem[];
 }
 
@@ -594,6 +701,7 @@ function appendWebhookLog(entry: WebhookEventLogEntry) {
   if (webhookEventLog.length > MAX_WEBHOOK_LOGS) {
     webhookEventLog.length = MAX_WEBHOOK_LOGS;
   }
+  void saveWebhookLogDoc(entry);
   broadcastWebhookEvent(entry);
 }
 
@@ -630,14 +738,32 @@ function recordFulfillment(uid: string, record: FulfillmentRecord): FulfillmentR
   currentList.unshift(record);
   // Keep latest 50 per user in memory
   fulfillmentsByUid.set(uid, currentList.slice(0, 50));
+  void saveFulfillmentDoc(record);
   return record;
 }
 
-function recordRefund(uid: string, paymentRef: string) {
+function recordRefund(uid: string, paymentRef: string, meta?: { reason?: string; refundedBy?: string; gatewayRefundId?: string; orderId?: string }) {
   const existing = refundedPaymentRefs.get(uid) || [];
   if (!existing.includes(paymentRef)) {
     refundedPaymentRefs.set(uid, [paymentRef, ...existing].slice(0, 50));
   }
+  const existingFulfillment = fulfillmentsByRef.get(paymentRef);
+  if (existingFulfillment) {
+    const nowIso = new Date().toISOString();
+    existingFulfillment.order.paymentStatus = 'refunded';
+    existingFulfillment.refundedAt = nowIso;
+    existingFulfillment.refundReason = meta?.reason || 'Refunded';
+    existingFulfillment.refundedBy = meta?.refundedBy || 'system';
+    if (meta?.gatewayRefundId) existingFulfillment.gatewayRefundId = meta.gatewayRefundId;
+  }
+  void recordRefundedPaymentDoc({
+    uid,
+    paymentRef,
+    reason: meta?.reason,
+    refundedBy: meta?.refundedBy,
+    gatewayRefundId: meta?.gatewayRefundId,
+    orderId: meta?.orderId,
+  });
 }
 
 function issueSignedLicensePayload(opts: {
@@ -985,6 +1111,22 @@ const metadataItemsSchema = z
 const createCheckoutSchema = z.object({
   items: z.array(cartItemSchema).min(1).max(10),
   provider: z.enum(['auto', 'stripe', 'whop']).optional(),
+  promoCode: z.string().trim().max(32).optional(),
+});
+
+const validatePromoSchema = z.object({
+  code: z.string().trim().min(2).max(32),
+  items: z.array(cartItemSchema).min(1).max(10),
+});
+
+const adminCreatePromoSchema = z.object({
+  code: z.string().trim().min(2).max(24).regex(/^[A-Za-z0-9_-]+$/),
+  discountType: z.enum(['percent', 'fixed_cents']),
+  discountValue: z.number().int().min(1).max(100000),
+  label: z.string().trim().max(80).optional(),
+  maxRedemptions: z.number().int().min(1).max(100000).optional(),
+  expiresAt: z.string().max(40).optional(),
+  active: z.boolean().optional(),
 });
 
 const plaidLinkTokenSchema = z.object({
@@ -999,11 +1141,13 @@ const plaidCreateTransferSchema = z.object({
   legalName: z.string().trim().min(2).max(120),
   consentAccepted: z.literal(true),
   items: z.array(cartItemSchema).min(1).max(10),
+  promoCode: z.string().trim().max(32).optional(),
 });
 
 const manualBankOrderSchema = z.object({
   legalName: z.string().trim().min(2).max(120),
   items: z.array(cartItemSchema).min(1).max(10),
+  promoCode: z.string().trim().max(32).optional(),
 });
 
 const plaidSandboxSimulateSchema = z.object({
@@ -1120,6 +1264,63 @@ function parseMetadataItems(raw: string | undefined): { productId: string; planT
   } catch {
     return null;
   }
+}
+
+const promoCodesByCode = new Map<string, PersistedPromoCode>();
+
+async function lookupPromoCode(rawCode: string): Promise<PersistedPromoCode | null> {
+  const normalized = rawCode.trim().toUpperCase();
+  if (!normalized || !/^[A-Z0-9_-]{2,24}$/.test(normalized)) return null;
+  const persisted = await getPromoCodeDoc(normalized);
+  if (persisted) {
+    promoCodesByCode.set(normalized, persisted);
+    return persisted;
+  }
+  return promoCodesByCode.get(normalized) || null;
+}
+
+async function applyPromoDiscount(
+  rawCode: string | undefined,
+  subtotalCents: number,
+): Promise<{
+  applied: boolean;
+  error?: string;
+  promo?: PersistedPromoCode;
+  discountCents: number;
+  totalCents: number;
+}> {
+  if (!rawCode || !rawCode.trim()) {
+    return { applied: false, discountCents: 0, totalCents: subtotalCents };
+  }
+  const promo = await lookupPromoCode(rawCode);
+  if (!promo || !promo.active) {
+    return { applied: false, error: 'Promo code is invalid or inactive.', discountCents: 0, totalCents: subtotalCents };
+  }
+  if (promo.expiresAt) {
+    const expMs = Date.parse(promo.expiresAt);
+    if (Number.isFinite(expMs) && expMs < Date.now()) {
+      return { applied: false, error: 'This promo code has expired.', discountCents: 0, totalCents: subtotalCents };
+    }
+  }
+  if (typeof promo.maxRedemptions === 'number' && promo.redemptions >= promo.maxRedemptions) {
+    return { applied: false, error: 'This promo code has reached its redemption limit.', discountCents: 0, totalCents: subtotalCents };
+  }
+  let rawDiscount = 0;
+  if (promo.discountType === 'percent') {
+    const pct = Math.min(Math.max(promo.discountValue, 1), 90);
+    rawDiscount = Math.round((subtotalCents * pct) / 100);
+  } else {
+    rawDiscount = Math.max(0, promo.discountValue);
+  }
+  // Enforce $1.00 minimum total so payment gateways never reject $0.00 charges
+  const maxDiscount = Math.max(0, subtotalCents - 100);
+  const discountCents = Math.min(rawDiscount, maxDiscount);
+  return {
+    applied: discountCents > 0,
+    promo,
+    discountCents,
+    totalCents: subtotalCents - discountCents,
+  };
 }
 
 // -----------------------------------------------------------------------------
@@ -1469,7 +1670,7 @@ export function createApiApp(): express.Express {
 
   // Shared raw-body Standard Webhooks verifier handler mounted on both
   // /api/webhooks/whop and the dedicated /api/webhooks/whop/verify endpoint.
-  const whopWebhookHandler = (req: Request, res: Response) => {
+  const whopWebhookHandler = async (req: Request, res: Response) => {
     if (!WHOP_WEBHOOK_SECRET) {
       res.status(503).json({
         error: 'Whop webhook secret is not configured. Set WHOP_WEBHOOK_SECRET (ws_...).',
@@ -1509,7 +1710,8 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    if (processedWebhookEvents.has(webhookId)) {
+    if (processedWebhookEvents.has(webhookId) || (await hasProcessedWebhookDoc(`whop:${webhookId}`))) {
+      processedWebhookEvents.add(webhookId);
       res.json({
         received: true,
         verified: true,
@@ -1540,6 +1742,10 @@ export function createApiApp(): express.Express {
         const first = processedWebhookEvents.values().next().value;
         if (first) processedWebhookEvents.delete(first);
       }
+      void markProcessedWebhookDoc(`whop:${webhookId}`, {
+        provider: 'whop',
+        eventType: result.eventType,
+      });
 
       res.json({
         received: true,
@@ -1573,7 +1779,7 @@ export function createApiApp(): express.Express {
   app.post(
     '/api/webhooks/stripe',
     express.raw({ type: 'application/json', limit: '2mb' }),
-    (req: Request, res: Response) => {
+    async (req: Request, res: Response) => {
       if (!stripeClient || !STRIPE_WEBHOOK_SECRET) {
         res.status(503).json({
           error: 'Stripe webhook secret is not configured. Set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.',
@@ -1617,7 +1823,8 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      if (processedWebhookEvents.has(event.id)) {
+      if (processedWebhookEvents.has(event.id) || (await hasProcessedWebhookDoc(`stripe:${event.id}`))) {
+        processedWebhookEvents.add(event.id);
         res.json({ received: true, duplicate: true });
         return;
       }
@@ -1743,6 +1950,10 @@ export function createApiApp(): express.Express {
           const first = processedWebhookEvents.values().next().value;
           if (first) processedWebhookEvents.delete(first);
         }
+        void markProcessedWebhookDoc(`stripe:${event.id}`, {
+          provider: 'stripe',
+          eventType: event.type,
+        });
 
         res.json({ received: true, eventId: event.id, type: event.type });
       } catch {
@@ -1797,16 +2008,23 @@ export function createApiApp(): express.Express {
     updatedOrders: number;
     cursor: number;
   }> {
-    const client = getPlaidClient();
-    if (!client) {
+    const plaidCtx = getPlaidRequestContext('transfer.event.sync');
+    if (!plaidCtx.ok) {
       return { synced: 0, updatedOrders: 0, cursor: getTransferEventCursor() };
+    }
+    const persistedCursor = await getPlaidCursorDoc();
+    if (persistedCursor !== null && persistedCursor > getTransferEventCursor()) {
+      setTransferEventCursor(persistedCursor, true);
     }
     let afterId = getTransferEventCursor();
     let synced = 0;
     let updatedOrders = 0;
 
     for (let page = 0; page < 5; page += 1) {
-      const resp = await client.transfer.event.sync({ after_id: afterId, count: 100 });
+      const resp = await plaidCtx.client.transfer.event.sync(
+        { after_id: afterId, count: 100 },
+        plaidCtx.requestOptions,
+      );
       const events = Array.isArray(resp.transfer_events) ? resp.transfer_events : [];
       if (events.length === 0) break;
 
@@ -1817,7 +2035,13 @@ export function createApiApp(): express.Express {
           afterId = evId;
         }
         const transferId = typeof ev.transfer_id === 'string' ? ev.transfer_id : '';
-        const order = transferId ? bankOrdersByTransferId.get(transferId) : undefined;
+        let order = transferId ? bankOrdersByTransferId.get(transferId) : undefined;
+        if (!order && transferId) {
+          const docOrder = await getBankOrderByTransferIdDoc(transferId);
+          if (docOrder) {
+            order = saveBankOrder(docOrder, true);
+          }
+        }
         if (!order) continue;
 
         const evType = String(ev.event_type || '').toLowerCase();
@@ -1859,10 +2083,9 @@ export function createApiApp(): express.Express {
     '/api/webhooks/plaid',
     express.raw({ type: 'application/json', limit: '2mb' }),
     async (req: Request, res: Response) => {
-      if (!getPlaidClient()) {
-        res.status(503).json({
-          error: 'Plaid is not configured. Set PLAID_CLIENT_ID and PLAID_SECRET.',
-        });
+      const plaidCtx = getPlaidRequestContext('webhooks.plaid');
+      if (!plaidCtx.ok) {
+        res.status(503).json({ error: plaidCtx.error });
         return;
       }
       const rawBody = getRawRequestBody(req);
@@ -2158,8 +2381,10 @@ export function createApiApp(): express.Express {
       res.status(403).json({ error: 'Admin access required.' });
       return;
     }
+    const persisted = await listSecurityAuditDocs({ limitCount: 50 });
     res.json({
-      events: getRecentSecurityEvents(50),
+      events: persisted && persisted.length > 0 ? persisted : getRecentSecurityEvents(50),
+      persistence: getPersistenceStatus(),
       checkedAt: new Date().toISOString(),
     });
   });
@@ -2167,8 +2392,9 @@ export function createApiApp(): express.Express {
   app.get('/api/licenses/audit-logs', async (req: Request, res: Response) => {
     const caller = await verifyBearerUser(req, res);
     if (!caller) return;
+    const persisted = await listSecurityAuditDocs({ limitCount: 120, uid: caller.uid });
     res.json({
-      events: getSecurityEventsForUser(caller.uid, 120),
+      events: persisted && persisted.length > 0 ? persisted : getSecurityEventsForUser(caller.uid, 120),
       fetchedAt: new Date().toISOString(),
     });
   });
@@ -2184,6 +2410,7 @@ export function createApiApp(): express.Express {
     const webhookSecretConfigured = Boolean(
       WHOP_WEBHOOK_SECRET || (stripeClient && STRIPE_WEBHOOK_SECRET),
     );
+    const persistence = getPersistenceStatus();
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       status: 'ok',
@@ -2191,7 +2418,11 @@ export function createApiApp(): express.Express {
       whopConfigured: whopActive,
       stripeConfigured: Boolean(stripeClient),
       webhookSecretConfigured,
-      firebaseAdminReady: Boolean(adminApp),
+      firebaseAdminReady: Boolean(tokenVerifierApp),
+      firebaseVerifierMode,
+      firebaseProjectMatchesClient,
+      firestorePersistence: persistence.mode,
+      firestoreDegraded: persistence.degraded,
       isProduction: IS_PROD,
       nodeVersion: process.version,
       time: new Date().toISOString(),
@@ -2275,40 +2506,42 @@ export function createApiApp(): express.Express {
 
   // Safe credential health check against the configured Plaid environment (never exposes secrets or link tokens).
   app.get('/api/checkout/plaid-health', async (_req: Request, res: Response) => {
-    const env = getPlaidEnv();
-    const client = getPlaidClient();
-    if (!client) {
-      res.json({
+    const plaidCtx = getPlaidRequestContext('checkout.plaid-health');
+    if (!plaidCtx.ok) {
+      res.status(503).json({
         configured: false,
         ok: false,
-        environment: env,
+        environment: plaidCtx.env,
         status: 0,
-        message: 'PLAID_CLIENT_ID and/or PLAID_SECRET are missing or placeholder values.',
+        message: plaidCtx.error,
       });
       return;
     }
     try {
-      const resp = await client.link.createToken({
-        client_name: 'MaximeFX Trading',
-        language: 'en',
-        country_codes: ['US'],
-        products: ['transfer'],
-        user: { client_user_id: 'maximefx-health-probe' },
-      });
+      const resp = await plaidCtx.client.link.createToken(
+        {
+          client_name: 'MaximeFX Trading',
+          language: 'en',
+          country_codes: ['US'],
+          products: ['transfer'],
+          user: { client_user_id: 'maximefx-health-probe' },
+        },
+        plaidCtx.requestOptions,
+      );
       res.json({
         configured: true,
         ok: Boolean(resp.link_token),
-        environment: env,
+        environment: plaidCtx.env,
         status: 200,
         expiration: resp.expiration,
       });
     } catch (err) {
       const safeErr = formatPlaidError(err, 'Plaid Link token probe failed.');
-      console.error('[Plaid checkout health probe failed]', env, safeErr.errorCode || safeErr.status, safeErr.message);
+      console.error('[Plaid checkout health probe failed]', plaidCtx.env, safeErr.errorCode || safeErr.status, safeErr.message);
       res.status(502).json({
         configured: true,
         ok: false,
-        environment: env,
+        environment: plaidCtx.env,
         ...safeErr,
       });
     }
@@ -2322,16 +2555,23 @@ export function createApiApp(): express.Express {
     const isAdmin = Boolean(caller.emailVerified && ADMIN_EMAILS.has(caller.email.toLowerCase()));
     const requestedScope = String(req.query.scope || '').toLowerCase();
     const scope: 'mine' | 'all' = isAdmin && requestedScope === 'all' ? 'all' : 'mine';
+    const persisted = await listWebhookLogDocs({
+      limitCount: 150,
+      uid: scope === 'all' ? undefined : caller.uid,
+    });
     const events =
-      scope === 'all'
-        ? webhookEventLog
-        : webhookEventLog.filter((entry) => entry.uid === caller.uid);
+      persisted !== null
+        ? persisted
+        : scope === 'all'
+          ? webhookEventLog
+          : webhookEventLog.filter((entry) => entry.uid === caller.uid);
     res.json({
       webhookConfigured: Boolean(WHOP_WEBHOOK_SECRET),
       webhookEndpoint: '/api/webhooks/whop',
       environment: WHOP_ENVIRONMENT,
       isAdmin,
       scope,
+      persistence: getPersistenceStatus(),
       events,
     });
   });
@@ -4015,6 +4255,13 @@ export function createApiApp(): express.Express {
     const whopActive = whopEnabled && !whopAuthFailed;
     const checkoutMode = whopActive ? 'whop' : stripeClient ? 'stripe' : 'sandbox';
     const mem = process.memoryUsage();
+    const persistence = getPersistenceStatus();
+    const [persistedAudits, persistedWebhooks, persistedBankOrders] = await Promise.all([
+      listSecurityAuditDocs({ limitCount: 250 }),
+      listWebhookLogDocs({ limitCount: 200 }),
+      listBankOrderDocs({ limitCount: 200 }),
+    ]);
+    const bankList = persistedBankOrders !== null ? persistedBankOrders : getAllBankOrders();
     res.json({
       admin,
       readiness: {
@@ -4026,7 +4273,11 @@ export function createApiApp(): express.Express {
         stripeWebhookConfigured: Boolean(stripeClient && STRIPE_WEBHOOK_SECRET),
         plaidConfigured: isPlaidConfigured(),
         plaidEnv: getPlaidEnv(),
-        firebaseAdminReady: Boolean(adminApp),
+        firebaseAdminReady: Boolean(tokenVerifierApp),
+        firebaseProjectMatchesClient,
+        firestorePersistence: persistence.mode,
+        firestoreDegraded: persistence.degraded,
+        firestoreDatabaseId: persistence.databaseId,
         adminPasscodeConfigured: Boolean(ADMIN_PASSCODE),
         isProduction: IS_PROD,
         nodeVersion: process.version,
@@ -4035,14 +4286,15 @@ export function createApiApp(): express.Express {
         rssMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
       },
       counts: {
-        securityEvents: getRecentSecurityEvents(250).length,
-        webhookEvents: webhookEventLog.length,
+        securityEvents:
+          persistedAudits !== null ? persistedAudits.length : getRecentSecurityEvents(250).length,
+        webhookEvents: persistedWebhooks !== null ? persistedWebhooks.length : webhookEventLog.length,
         activeSseClients: webhookSseClients.size,
         activeAdminSessions: adminSessions.size,
         hwidResetPending: hwidResetRequests.filter((r) => r.status === 'pending').length,
         hwidResetTotal: hwidResetRequests.length,
-        pendingBankOrders: getAllBankOrders().filter((o) => o.status === 'pending' || o.status === 'posted').length,
-        settledBankOrders: getAllBankOrders().filter((o) => o.status === 'settled').length,
+        pendingBankOrders: bankList.filter((o) => o.status === 'pending' || o.status === 'posted').length,
+        settledBankOrders: bankList.filter((o) => o.status === 'settled').length,
       },
       fetchedAt: new Date().toISOString(),
     });
@@ -4051,8 +4303,10 @@ export function createApiApp(): express.Express {
   app.get('/api/admin/security-audit', async (req: Request, res: Response) => {
     const admin = await verifyAdminAccess(req, res);
     if (!admin) return;
+    const persisted = await listSecurityAuditDocs({ limitCount: 200 });
     res.json({
-      events: getRecentSecurityEvents(200),
+      events: persisted !== null ? persisted : getRecentSecurityEvents(200),
+      persistence: getPersistenceStatus(),
       fetchedAt: new Date().toISOString(),
     });
   });
@@ -4060,11 +4314,87 @@ export function createApiApp(): express.Express {
   app.get('/api/admin/webhooks', async (req: Request, res: Response) => {
     const admin = await verifyAdminAccess(req, res);
     if (!admin) return;
+    const persisted = await listWebhookLogDocs({ limitCount: 150 });
     res.json({
-      webhookConfigured: Boolean(WHOP_WEBHOOK_SECRET),
+      webhookConfigured: Boolean(WHOP_WEBHOOK_SECRET || (stripeClient && STRIPE_WEBHOOK_SECRET)),
       environment: WHOP_ENVIRONMENT,
-      events: webhookEventLog.slice(0, 150),
+      persistence: getPersistenceStatus(),
+      events: persisted !== null ? persisted : webhookEventLog.slice(0, 150),
       fetchedAt: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/admin/webhooks/:webhookId/replay', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const targetId = String(req.params.webhookId || '').trim();
+    if (!targetId || targetId.length > 160) {
+      res.status(400).json({ error: 'Invalid webhook ID.' });
+      return;
+    }
+
+    const persisted = await listWebhookLogDocs({ limitCount: 200 });
+    const sourceList = persisted !== null ? persisted : webhookEventLog;
+    const orig = sourceList.find((ev) => ev.webhookId === targetId);
+    if (!orig) {
+      res.status(404).json({ error: 'Webhook event not found in recent activity logs.' });
+      return;
+    }
+
+    const replayId = `replay_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    let replayOutcome = `Manual replay of ${orig.webhookId}: re-evaluated safely.`;
+    const payloadObj = orig.payload && typeof orig.payload === 'object' ? orig.payload : {};
+    const provider = String(payloadObj.provider || '').toLowerCase();
+
+    // Safe idempotent re-check without duplicating charges or licenses
+    if (orig.paymentId && fulfillmentsByRef.has(orig.paymentId)) {
+      replayOutcome = `Manual replay of ${orig.webhookId}: already fulfilled (${orig.paymentId}); no duplicate license issued.`;
+    } else if (provider === 'plaid' && typeof payloadObj.transfer_id === 'string') {
+      const matchedOrder = Array.from(bankOrdersById.values()).find(
+        (o) => o.transferId === payloadObj.transfer_id,
+      );
+      replayOutcome = matchedOrder
+        ? `Manual replay of ${orig.webhookId}: matched bank order ${matchedOrder.receiptRef} (status: ${matchedOrder.status}).`
+        : `Manual replay of ${orig.webhookId}: logged for Plaid review (no matching local bank order).`;
+    } else if (orig.eventType === 'payment.succeeded' && orig.paymentId) {
+      replayOutcome = `Manual replay of ${orig.webhookId}: verified payload shape and logged re-inspection for ref ${orig.paymentId}.`;
+    }
+
+    const replayEntry: WebhookEventLogEntry = {
+      webhookId: replayId,
+      uid: orig.uid || 'admin_replay',
+      eventType: orig.eventType,
+      billingReason: orig.billingReason || 'manual_replay',
+      paymentId: orig.paymentId || replayId,
+      amountCents: orig.amountCents || 0,
+      currency: orig.currency || 'USD',
+      cardLast4: orig.cardLast4 || 'RPLY',
+      status: orig.status || 'replayed',
+      substatus: 'manual_replay',
+      signatureVerified: orig.signatureVerified,
+      simulated: false,
+      outcome: replayOutcome,
+      receivedAt: new Date().toISOString(),
+      payload: {
+        ...payloadObj,
+        replayedFrom: orig.webhookId,
+        replayedBy: admin.label,
+        replayedAt: new Date().toISOString(),
+      },
+    };
+
+    appendWebhookLog(replayEntry);
+    recordSecurityEvent({
+      event: 'admin.webhook_replayed',
+      ip: req.ip || 'unknown',
+      route: '/api/admin/webhooks/:webhookId/replay',
+      detail: `Replayed ${orig.webhookId} (${orig.eventType}) as ${replayId} by ${admin.label}`,
+    });
+
+    res.json({
+      ok: true,
+      replayedEvent: replayEntry,
+      message: replayOutcome,
     });
   });
 
@@ -4157,11 +4487,407 @@ export function createApiApp(): express.Express {
   app.get('/api/admin/payments/orders', async (req: Request, res: Response) => {
     const admin = await verifyAdminAccess(req, res);
     if (!admin) return;
+    const persisted = await listBankOrderDocs({ limitCount: 200 });
+    const orders = persisted !== null ? persisted : getAllBankOrders();
+    if (persisted) {
+      for (const ord of persisted) saveBankOrder(ord, true);
+    }
     res.json({
-      orders: getAllBankOrders(),
+      orders,
       plaidConfigured: isPlaidConfigured(),
       plaidEnv: getPlaidEnv(),
+      persistence: getPersistenceStatus(),
       fetchedAt: new Date().toISOString(),
+    });
+  });
+
+  // Admin view of server-persisted payment fulfillments & refund state
+  app.get('/api/admin/fulfillments', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const persisted = await listAllFulfillmentDocs(200);
+    const list =
+      persisted !== null
+        ? persisted
+        : Array.from(fulfillmentsByRef.values()).sort(
+            (a, b) => Date.parse(b.fulfilledAt) - Date.parse(a.fulfilledAt),
+          );
+    res.json({
+      fulfillments: list,
+      persistence: getPersistenceStatus(),
+      fetchedAt: new Date().toISOString(),
+    });
+  });
+
+  // Admin Order Refund & License Revocation (executes real Stripe refund when applicable)
+  app.post('/api/admin/orders/:orderId/refund', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const orderId = String(req.params.orderId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(orderId)) {
+      res.status(400).json({ error: 'Invalid order ID.' });
+      return;
+    }
+    const reasonRaw = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    const reason = reasonRaw.slice(0, 240) || 'Admin console refund';
+    const paymentMethodHint =
+      typeof req.body?.paymentMethod === 'string' ? req.body.paymentMethod : '';
+    const ownerUidHint = typeof req.body?.ownerId === 'string' ? req.body.ownerId.trim() : '';
+
+    let fulfillment = Array.from(fulfillmentsByRef.values()).find((f) => f.order.id === orderId) || null;
+    if (!fulfillment) {
+      const persisted = await getFulfillmentByOrderIdDoc(orderId);
+      if (persisted) {
+        fulfillment = persisted;
+        fulfillmentsByRef.set(persisted.externalRef, persisted);
+      }
+    }
+
+    let gatewayRefunded = false;
+    let gatewayRefundId: string | undefined;
+    let gatewayNote = '';
+
+    // Attempt real Stripe refund when this order was processed via Stripe
+    const isStripe =
+      fulfillment?.order.paymentMethod === 'stripe' || paymentMethodHint === 'stripe';
+    if (isStripe && stripeClient && fulfillment?.externalRef) {
+      try {
+        if (fulfillment.externalRef.startsWith('pi_')) {
+          const rf = await stripeClient.refunds.create({
+            payment_intent: fulfillment.externalRef,
+            reason: 'requested_by_customer',
+          });
+          gatewayRefunded = true;
+          gatewayRefundId = rf.id;
+        } else if (fulfillment.externalRef.startsWith('cs_')) {
+          const session = await stripeClient.checkout.sessions.retrieve(fulfillment.externalRef);
+          const piId =
+            typeof session.payment_intent === 'string'
+              ? session.payment_intent
+              : session.payment_intent?.id;
+          if (piId) {
+            const rf = await stripeClient.refunds.create({
+              payment_intent: piId,
+              reason: 'requested_by_customer',
+            });
+            gatewayRefunded = true;
+            gatewayRefundId = rf.id;
+          } else {
+            gatewayNote = 'Stripe session has no captured payment intent to refund automatically.';
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.slice(0, 180) : 'Stripe refund rejected.';
+        res.status(502).json({ error: `Stripe refund failed: ${msg}` });
+        return;
+      }
+    } else if (isStripe && !stripeClient) {
+      gatewayNote = 'Stripe key is not configured on this server; refund recorded locally only.';
+    } else if (fulfillment?.order.paymentMethod === 'whop' || paymentMethodHint === 'whop') {
+      gatewayNote = 'Whop refunds must be finalized in the Whop Dashboard; order marked refunded and licenses revoked here.';
+    } else {
+      gatewayNote = 'Order marked refunded and associated licenses revoked.';
+    }
+
+    const fsResult = await updateOrderRefundInFirestore({
+      orderId,
+      reason,
+      refundedBy: admin.label,
+      gatewayRefundId,
+    });
+
+    const targetUid = fulfillment?.order.ownerId || ownerUidHint || 'unknown';
+    const paymentRef = fulfillment?.externalRef || orderId;
+    recordRefund(targetUid, paymentRef, {
+      reason,
+      refundedBy: admin.label,
+      gatewayRefundId,
+      orderId,
+    });
+
+    recordSecurityEvent({
+      event: 'admin.order_refunded',
+      req,
+      uid: targetUid !== 'unknown' ? targetUid : undefined,
+      detail: `${admin.label} refunded ${orderId} (gateway=${gatewayRefunded}, licensesRevoked=${fsResult.licensesRevoked})`,
+    });
+
+    res.json({
+      ok: true,
+      orderId,
+      gatewayRefunded,
+      gatewayRefundId: gatewayRefundId || null,
+      firestoreUpdated: fsResult.orderUpdated,
+      licensesRevoked: fsResult.licensesRevoked,
+      note: gatewayNote || (gatewayRefunded ? 'Stripe refund completed and licenses revoked.' : ''),
+    });
+  });
+
+  // Admin toggle license status (revoke or reinstate) in Firestore + audit log
+  app.post('/api/admin/licenses/:licenseId/status', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const licenseId = String(req.params.licenseId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(licenseId)) {
+      res.status(400).json({ error: 'Invalid license ID.' });
+      return;
+    }
+    const nextStatus = req.body?.status === 'active' ? 'active' : req.body?.status === 'revoked' ? 'revoked' : null;
+    if (!nextStatus) {
+      res.status(400).json({ error: 'Status must be "active" or "revoked".' });
+      return;
+    }
+    const ownerId = typeof req.body?.ownerId === 'string' ? req.body.ownerId.trim() : undefined;
+    const updatedInFirestore = await updateLicenseStatusDoc(licenseId, nextStatus);
+    recordSecurityEvent({
+      event: nextStatus === 'revoked' ? 'admin.license_revoked' : 'admin.license_reinstated',
+      req,
+      uid: ownerId || undefined,
+      detail: `${admin.label} set license ${licenseId} to ${nextStatus} (serverFs=${updatedInFirestore})`,
+    });
+    res.json({ ok: true, licenseId, status: nextStatus, firestoreUpdated: updatedInFirestore });
+  });
+
+  // Admin Promo Code CRUD
+  app.get('/api/admin/promos', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const persisted = await listPromoCodeDocs(100);
+    if (persisted) {
+      for (const p of persisted) promoCodesByCode.set(p.code.toUpperCase(), p);
+    }
+    const promos =
+      persisted !== null
+        ? persisted
+        : Array.from(promoCodesByCode.values()).sort(
+            (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt),
+          );
+    res.json({ promos, persistence: getPersistenceStatus() });
+  });
+
+  app.post('/api/admin/promos', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const parsed = adminCreatePromoSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid promo code details. Use 2–24 letters, numbers, hyphens, or underscores.' });
+      return;
+    }
+    if (parsed.data.discountType === 'percent' && parsed.data.discountValue > 90) {
+      res.status(400).json({ error: 'Percentage discount cannot exceed 90%.' });
+      return;
+    }
+    const code = parsed.data.code.toUpperCase();
+    const existing = promoCodesByCode.get(code) || (await getPromoCodeDoc(code));
+    const nowIso = new Date().toISOString();
+    const record: PersistedPromoCode = {
+      code,
+      discountType: parsed.data.discountType,
+      discountValue: parsed.data.discountValue,
+      label:
+        parsed.data.label ||
+        (parsed.data.discountType === 'percent'
+          ? `${parsed.data.discountValue}% off`
+          : `$${(parsed.data.discountValue / 100).toFixed(2)} off`),
+      active: parsed.data.active ?? true,
+      maxRedemptions: parsed.data.maxRedemptions,
+      redemptions: existing?.redemptions || 0,
+      expiresAt: parsed.data.expiresAt || undefined,
+      createdBy: admin.label,
+      createdAt: existing?.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    promoCodesByCode.set(code, record);
+    await savePromoCodeDoc(record);
+    res.json({ ok: true, promo: record });
+  });
+
+  app.delete('/api/admin/promos/:code', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const code = String(req.params.code || '').trim().toUpperCase();
+    if (!/^[A-Z0-9_-]{2,24}$/.test(code)) {
+      res.status(400).json({ error: 'Invalid promo code.' });
+      return;
+    }
+    promoCodesByCode.delete(code);
+    await deletePromoCodeDoc(code);
+    res.json({ ok: true, deleted: code });
+  });
+
+  // Live Multi-Provider Health Probe (booleans, safe codes, latency only — never secrets)
+  app.get('/api/admin/payments/providers-health', healthProbeLimit, async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+
+    const probeWhop = async () => {
+      const start = Date.now();
+      if (!whopEnabled) {
+        return {
+          provider: 'whop',
+          configured: false,
+          ok: false,
+          latencyMs: 0,
+          mode: WHOP_ENVIRONMENT,
+          detail: 'WHOP_API_KEY is not configured or invalid format.',
+        };
+      }
+      try {
+        const { res: r, env } = await whopFetch('/products?per=1', { method: 'GET' });
+        return {
+          provider: 'whop',
+          configured: true,
+          ok: r.ok,
+          latencyMs: Date.now() - start,
+          mode: env,
+          detail: r.ok ? 'API reachable and authenticated.' : `HTTP ${r.status} from Whop API.`,
+        };
+      } catch {
+        return {
+          provider: 'whop',
+          configured: true,
+          ok: false,
+          latencyMs: Date.now() - start,
+          mode: WHOP_ENVIRONMENT,
+          detail: 'Network timeout or unreachable Whop API.',
+        };
+      }
+    };
+
+    const probeStripe = async () => {
+      const start = Date.now();
+      if (!stripeClient) {
+        return {
+          provider: 'stripe',
+          configured: false,
+          ok: false,
+          latencyMs: 0,
+          mode: STRIPE_SECRET_KEY.startsWith('sk_live_') ? 'live' : 'test',
+          detail: 'STRIPE_SECRET_KEY is not configured or invalid format.',
+        };
+      }
+      try {
+        await stripeClient.balance.retrieve();
+        return {
+          provider: 'stripe',
+          configured: true,
+          ok: true,
+          latencyMs: Date.now() - start,
+          mode: STRIPE_SECRET_KEY.startsWith('sk_live_') ? 'live' : 'test',
+          detail: STRIPE_WEBHOOK_SECRET
+            ? 'API authenticated and webhook secret set.'
+            : 'API authenticated (STRIPE_WEBHOOK_SECRET not set).',
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.slice(0, 140) : 'Stripe API check failed.';
+        return {
+          provider: 'stripe',
+          configured: true,
+          ok: false,
+          latencyMs: Date.now() - start,
+          mode: STRIPE_SECRET_KEY.startsWith('sk_live_') ? 'live' : 'test',
+          detail: msg,
+        };
+      }
+    };
+
+    const probePlaid = async () => {
+      const start = Date.now();
+      const plaidCtx = getPlaidRequestContext('admin.providers-health');
+      if (!plaidCtx.ok) {
+        return {
+          provider: 'plaid',
+          configured: false,
+          ok: false,
+          latencyMs: 0,
+          mode: plaidCtx.env,
+          detail: plaidCtx.error,
+        };
+      }
+      try {
+        const resp = await plaidCtx.client.link.createToken(
+          {
+            client_name: 'MaximeFX Trading',
+            language: 'en',
+            country_codes: ['US'],
+            products: ['transfer'],
+            user: { client_user_id: 'maximefx-health-probe' },
+          },
+          plaidCtx.requestOptions,
+        );
+        return {
+          provider: 'plaid',
+          configured: true,
+          ok: Boolean(resp.link_token),
+          latencyMs: Date.now() - start,
+          mode: plaidCtx.env,
+          detail: 'Link token probe succeeded.',
+        };
+      } catch (err) {
+        const safeErr = formatPlaidError(err, 'Plaid probe failed.');
+        return {
+          provider: 'plaid',
+          configured: true,
+          ok: false,
+          latencyMs: Date.now() - start,
+          mode: plaidCtx.env,
+          detail: safeErr.errorCode ? `${safeErr.errorCode}: ${safeErr.message}` : safeErr.message,
+        };
+      }
+    };
+
+    const persistence = getPersistenceStatus();
+    const [whop, stripe, plaid] = await Promise.all([probeWhop(), probeStripe(), probePlaid()]);
+    const firebase = {
+      provider: 'firebase',
+      configured: Boolean(tokenVerifierApp),
+      ok: Boolean(tokenVerifierApp) && persistence.mode === 'durable' && !persistence.degraded,
+      latencyMs: 0,
+      mode: persistence.mode,
+      detail:
+        persistence.mode === 'durable'
+          ? persistence.degraded
+            ? 'Service account configured; Firestore temporarily in backoff.'
+            : `Connected to Firestore (${persistence.databaseId}).`
+          : firebaseProjectMatchesClient
+            ? 'Token verifier ready; running server logs in memory fallback.'
+            : 'Token verifier active (project ID mismatch on server env vars).',
+    };
+
+    res.json({
+      providers: [whop, stripe, plaid, firebase],
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  // Public server-authoritative promo validation for checkout drawer
+  app.post('/api/checkout/validate-promo', checkoutRateLimit, async (req: Request, res: Response) => {
+    const parsed = validatePromoSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Enter a valid promo code.' });
+      return;
+    }
+    let summary;
+    try {
+      summary = buildPriceLineItems(parsed.data.items);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid cart items.' });
+      return;
+    }
+    const result = await applyPromoDiscount(parsed.data.code, summary.totalCents);
+    if (!result.applied || !result.promo) {
+      res.status(400).json({ error: result.error || 'Promo code could not be applied.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      code: result.promo.code,
+      label: result.promo.label,
+      discountType: result.promo.discountType,
+      discountValue: result.promo.discountValue,
+      subtotalCents: summary.totalCents,
+      discountCents: result.discountCents,
+      totalCents: result.totalCents,
     });
   });
 
@@ -4169,38 +4895,40 @@ export function createApiApp(): express.Express {
   app.get('/api/admin/payments/plaid-health', async (req: Request, res: Response) => {
     const admin = await verifyAdminAccess(req, res);
     if (!admin) return;
-    const env = getPlaidEnv();
-    const client = getPlaidClient();
-    if (!client) {
-      res.json({
+    const plaidCtx = getPlaidRequestContext('admin.plaid-health');
+    if (!plaidCtx.ok) {
+      res.status(503).json({
         configured: false,
         ok: false,
-        environment: env,
-        error: 'PLAID_CLIENT_ID and/or PLAID_SECRET are missing or placeholder values.',
+        environment: plaidCtx.env,
+        error: plaidCtx.error,
       });
       return;
     }
     try {
-      const resp = await client.link.createToken({
-        client_name: 'MaximeFX Trading',
-        language: 'en',
-        country_codes: ['US'],
-        products: ['transfer'],
-        user: { client_user_id: 'maximefx-health-probe' },
-      });
+      const resp = await plaidCtx.client.link.createToken(
+        {
+          client_name: 'MaximeFX Trading',
+          language: 'en',
+          country_codes: ['US'],
+          products: ['transfer'],
+          user: { client_user_id: 'maximefx-health-probe' },
+        },
+        plaidCtx.requestOptions,
+      );
       res.json({
         configured: true,
         ok: Boolean(resp.link_token),
-        environment: env,
+        environment: plaidCtx.env,
         expiration: resp.expiration,
       });
     } catch (err) {
       const safeErr = formatPlaidError(err, 'Plaid Link token probe failed.');
-      console.error('[Plaid health probe failed]', env, safeErr.errorCode || safeErr.status, safeErr.message);
+      console.error('[Plaid health probe failed]', plaidCtx.env, safeErr.errorCode || safeErr.status, safeErr.message);
       res.status(502).json({
         configured: true,
         ok: false,
-        environment: env,
+        environment: plaidCtx.env,
         ...safeErr,
       });
     }
@@ -4211,7 +4939,11 @@ export function createApiApp(): express.Express {
     const admin = await verifyAdminAccess(req, res);
     if (!admin) return;
     const orderId = String(req.params.orderId || '').trim();
-    const order = bankOrdersById.get(orderId);
+    let order = bankOrdersById.get(orderId);
+    if (!order) {
+      const persisted = await getBankOrderDoc(orderId);
+      if (persisted) order = saveBankOrder(persisted, true);
+    }
     if (!order || order.paymentMethod !== 'manual_bank') {
       res.status(404).json({ error: 'Manual bank transfer order not found.' });
       return;
@@ -4238,12 +4970,10 @@ export function createApiApp(): express.Express {
   app.post('/api/payments/plaid/link-token', async (req: Request, res: Response) => {
     const caller = await verifyBearerUser(req, res);
     if (!caller) return;
-    const client = getPlaidClient();
-    const env = getPlaidEnv();
-    if (!client) {
+    const plaidCtx = getPlaidRequestContext('payments.plaid.link-token');
+    if (!plaidCtx.ok) {
       res.status(503).json({
-        error:
-          'Plaid Sandbox is not configured yet. Set PLAID_CLIENT_ID and PLAID_SECRET in server environment secrets.',
+        error: plaidCtx.error,
       });
       return;
     }
@@ -4252,32 +4982,35 @@ export function createApiApp(): express.Express {
     const webhookUrl = resolvePlaidWebhookUrl(process.env.APP_URL || process.env.URL);
 
     try {
-      const linkResp = await client.link.createToken({
-        client_name: 'MaximeFX Trading',
-        language: 'en',
-        country_codes: ['US'],
-        products: ['transfer'],
-        user: {
-          client_user_id: caller.uid.slice(0, 128),
-          email_address: caller.email,
-          ...(legalName ? { legal_name: legalName } : {}),
+      const linkResp = await plaidCtx.client.link.createToken(
+        {
+          client_name: 'MaximeFX Trading',
+          language: 'en',
+          country_codes: ['US'],
+          products: ['transfer'],
+          user: {
+            client_user_id: caller.uid.slice(0, 128),
+            email_address: caller.email,
+            ...(legalName ? { legal_name: legalName } : {}),
+          },
+          ...(webhookUrl ? { webhook: webhookUrl } : {}),
         },
-        ...(webhookUrl ? { webhook: webhookUrl } : {}),
-      });
+        plaidCtx.requestOptions,
+      );
       recordSecurityEvent({
         event: 'plaid.link_created',
         req,
         uid: caller.uid,
-        detail: `Plaid Link token (${env})`,
+        detail: `Plaid Link token (${plaidCtx.env})`,
       });
       res.json({
         link_token: linkResp.link_token,
         expiration: linkResp.expiration,
-        environment: env,
+        environment: plaidCtx.env,
       });
     } catch (err) {
       const safeErr = formatPlaidError(err, 'Unable to initialize Plaid Link token right now.');
-      console.error('[Plaid link-token error]', env, safeErr.errorCode || safeErr.status, safeErr.message);
+      console.error('[Plaid link-token error]', plaidCtx.env, safeErr.errorCode || safeErr.status, safeErr.message);
       res.status(502).json({
         error: safeErr.errorCode ? `${safeErr.errorCode}: ${safeErr.message}` : safeErr.message,
         errorCode: safeErr.errorCode,
@@ -4290,10 +5023,10 @@ export function createApiApp(): express.Express {
   app.post('/api/payments/plaid/create-transfer', async (req: Request, res: Response) => {
     const caller = await verifyBearerUser(req, res);
     if (!caller) return;
-    const client = getPlaidClient();
-    if (!client) {
+    const plaidCtx = getPlaidRequestContext('payments.plaid.create-transfer');
+    if (!plaidCtx.ok) {
       res.status(503).json({
-        error: 'Plaid Sandbox is not configured yet. Add PLAID_CLIENT_ID and PLAID_SECRET on the server.',
+        error: plaidCtx.error,
       });
       return;
     }
@@ -4311,6 +5044,16 @@ export function createApiApp(): express.Express {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid cart items.' });
       return;
+    }
+    const plaidPromo = await applyPromoDiscount(parsed.data.promoCode, summary.totalCents);
+    if (parsed.data.promoCode && plaidPromo.error) {
+      res.status(400).json({ error: plaidPromo.error });
+      return;
+    }
+    if (plaidPromo.applied && plaidPromo.promo) {
+      summary = { ...summary, totalCents: plaidPromo.totalCents };
+      plaidPromo.promo.redemptions += 1;
+      void incrementPromoRedemptionDoc(plaidPromo.promo.code);
     }
 
     const amountStr = (summary.totalCents / 100).toFixed(2);
@@ -4332,9 +5075,10 @@ export function createApiApp(): express.Express {
     };
 
     try {
-      const exchange = await client.item.exchangePublicToken({
-        public_token: parsed.data.publicToken,
-      });
+      const exchange = await plaidCtx.client.item.exchangePublicToken(
+        { public_token: parsed.data.publicToken },
+        plaidCtx.requestOptions,
+      );
       const accessToken = exchange.access_token;
       if (!accessToken) {
         res.status(502).json({ error: 'Plaid did not return an account access token.' });
@@ -4344,22 +5088,25 @@ export function createApiApp(): express.Express {
       // Encrypt and store the access token server-side only (never returned to the browser)
       storeEncryptedAccessToken(orderId, accessToken);
 
-      const authResp = await client.transfer.authorization.create({
-        access_token: accessToken,
-        account_id: parsed.data.accountId,
-        type: 'debit',
-        network: 'ach',
-        ach_class: 'web',
-        amount: amountStr,
-        user: {
-          legal_name: parsed.data.legalName,
-          email_address: caller.email,
+      const authResp = await plaidCtx.client.transfer.authorization.create(
+        {
+          access_token: accessToken,
+          account_id: parsed.data.accountId,
+          type: 'debit',
+          network: 'ach',
+          ach_class: 'web',
+          amount: amountStr,
+          user: {
+            legal_name: parsed.data.legalName,
+            email_address: caller.email,
+          },
+          device: {
+            ip_address: clientIp !== 'unknown' && net.isIP(clientIp) ? clientIp : '127.0.0.1',
+            user_agent: userAgent,
+          },
         },
-        device: {
-          ip_address: clientIp !== 'unknown' && net.isIP(clientIp) ? clientIp : '127.0.0.1',
-          user_agent: userAgent,
-        },
-      });
+        plaidCtx.requestOptions,
+      );
 
       const decision = String(authResp.authorization?.decision || 'declined');
       const authId = String(authResp.authorization?.id || '');
@@ -4419,16 +5166,19 @@ export function createApiApp(): express.Express {
 
       // Only create the transfer AFTER authorization is explicitly approved.
       // Goods/licenses are NOT released yet — they wait until verified webhook marks transfer 'settled'.
-      const transferResp = await client.transfer.create({
-        access_token: accessToken,
-        account_id: parsed.data.accountId,
-        authorization_id: authId,
-        description: 'MaximeFX SW',
-        metadata: {
-          order_id: orderId,
-          uid: caller.uid.slice(0, 50),
+      const transferResp = await plaidCtx.client.transfer.create(
+        {
+          access_token: accessToken,
+          account_id: parsed.data.accountId,
+          authorization_id: authId,
+          description: 'MaximeFX SW',
+          metadata: {
+            order_id: orderId,
+            uid: caller.uid.slice(0, 50),
+          },
         },
-      });
+        plaidCtx.requestOptions,
+      );
 
       const transferId = String(transferResp.transfer?.id || '');
       if (!transferId) {
@@ -4495,7 +5245,11 @@ export function createApiApp(): express.Express {
   app.get('/api/payments/plaid/orders', async (req: Request, res: Response) => {
     const caller = await verifyBearerUser(req, res);
     if (!caller) return;
-    const orders = bankOrdersByUid.get(caller.uid) || [];
+    const persisted = await listBankOrderDocs({ uid: caller.uid, limitCount: 100 });
+    const orders = persisted !== null ? persisted : bankOrdersByUid.get(caller.uid) || [];
+    if (persisted) {
+      for (const ord of persisted) saveBankOrder(ord, true);
+    }
     res.json({
       orders,
       plaidConfigured: isPlaidConfigured(),
@@ -4507,8 +5261,9 @@ export function createApiApp(): express.Express {
   app.post('/api/payments/plaid/sync-events', async (req: Request, res: Response) => {
     const caller = await verifyBearerUser(req, res);
     if (!caller) return;
-    if (!getPlaidClient()) {
-      res.status(503).json({ error: 'Plaid is not configured.' });
+    const plaidCtx = getPlaidRequestContext('payments.plaid.sync-events');
+    if (!plaidCtx.ok) {
+      res.status(503).json({ error: plaidCtx.error });
       return;
     }
     try {
@@ -4528,8 +5283,12 @@ export function createApiApp(): express.Express {
   app.post('/api/payments/plaid/sandbox-simulate', async (req: Request, res: Response) => {
     const caller = await verifyBearerUser(req, res);
     if (!caller) return;
-    const client = getPlaidClient();
-    if (getPlaidEnv() !== 'sandbox' || !client) {
+    const plaidCtx = getPlaidRequestContext('payments.plaid.sandbox-simulate');
+    if (!plaidCtx.ok) {
+      res.status(503).json({ error: plaidCtx.error });
+      return;
+    }
+    if (plaidCtx.env !== 'sandbox') {
       res.status(403).json({ error: 'Transfer event simulation is only allowed in Plaid Sandbox.' });
       return;
     }
@@ -4545,11 +5304,14 @@ export function createApiApp(): express.Express {
     }
     try {
       const webhookUrl = resolvePlaidWebhookUrl(process.env.APP_URL || process.env.URL);
-      await client.sandbox.simulateTransfer({
-        transfer_id: order.transferId,
-        event_type: parsed.data.eventType,
-        ...(webhookUrl ? { webhook: webhookUrl } : {}),
-      });
+      await plaidCtx.client.sandbox.simulateTransfer(
+        {
+          transfer_id: order.transferId,
+          event_type: parsed.data.eventType,
+          ...(webhookUrl ? { webhook: webhookUrl } : {}),
+        },
+        plaidCtx.requestOptions,
+      );
       const summary = await syncPlaidTransferEventsFromApi();
       res.json({
         ok: true,
@@ -4583,6 +5345,16 @@ export function createApiApp(): express.Express {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid cart items.' });
       return;
+    }
+    const bankPromo = await applyPromoDiscount(parsed.data.promoCode, summary.totalCents);
+    if (parsed.data.promoCode && bankPromo.error) {
+      res.status(400).json({ error: bankPromo.error });
+      return;
+    }
+    if (bankPromo.applied && bankPromo.promo) {
+      summary = { ...summary, totalCents: bankPromo.totalCents };
+      bankPromo.promo.redemptions += 1;
+      void incrementPromoRedemptionDoc(bankPromo.promo.code);
     }
     const orderId = makeSafeId('mbk');
     const bankRef = `MFX-BANK-${orderId.slice(-6).toUpperCase()}`;
@@ -4626,8 +5398,14 @@ export function createApiApp(): express.Express {
     const caller = await verifyBearerUser(req, res);
     if (!caller) return;
 
-    const records = fulfillmentsByUid.get(caller.uid) || [];
-    const refundedRefs = refundedPaymentRefs.get(caller.uid) || [];
+    const [persistedRecords, persistedRefunds] = await Promise.all([
+      listFulfillmentsForUserDocs(caller.uid, 50),
+      listRefundedRefsForUserDoc(caller.uid),
+    ]);
+    const records =
+      persistedRecords !== null ? persistedRecords : fulfillmentsByUid.get(caller.uid) || [];
+    const refundedRefs =
+      persistedRefunds !== null ? persistedRefunds : refundedPaymentRefs.get(caller.uid) || [];
     res.json({
       webhookConfigured: Boolean(
         (whopEnabled && WHOP_WEBHOOK_SECRET) || (stripeClient && STRIPE_WEBHOOK_SECRET),
@@ -4654,6 +5432,18 @@ export function createApiApp(): express.Express {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid product.' });
       return;
+    }
+    const checkoutPromo = await applyPromoDiscount(parsed.data.promoCode, summary.totalCents);
+    if (parsed.data.promoCode && checkoutPromo.error) {
+      res.status(400).json({ error: checkoutPromo.error });
+      return;
+    }
+    const discountCents = checkoutPromo.applied ? checkoutPromo.discountCents : 0;
+    const appliedPromoCode = checkoutPromo.applied && checkoutPromo.promo ? checkoutPromo.promo.code : undefined;
+    if (checkoutPromo.applied && checkoutPromo.promo) {
+      summary = { ...summary, totalCents: checkoutPromo.totalCents };
+      checkoutPromo.promo.redemptions += 1;
+      void incrementPromoRedemptionDoc(checkoutPromo.promo.code);
     }
 
     const preferredProvider = parsed.data.provider || 'auto';
@@ -4746,15 +5536,27 @@ export function createApiApp(): express.Express {
           summary.resolved.map((i) => ({ productId: i.productId, planType: i.planType })),
         );
 
+        const stripeCoupon =
+          discountCents > 0 && appliedPromoCode
+            ? await stripeClient.coupons.create({
+                amount_off: discountCents,
+                currency: 'usd',
+                duration: 'once',
+                name: appliedPromoCode.slice(0, 40),
+              })
+            : null;
+
         const session = await stripeClient.checkout.sessions.create({
           mode: 'payment',
           client_reference_id: caller.uid,
           customer_email: caller.email,
           success_url: `${origin}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
           cancel_url: `${origin}/?checkout=cancelled`,
+          ...(stripeCoupon ? { discounts: [{ coupon: stripeCoupon.id }] } : {}),
           metadata: {
             uid: caller.uid,
             items: metadataItems,
+            ...(appliedPromoCode ? { promoCode: appliedPromoCode, discountCents: String(discountCents) } : {}),
           },
           payment_intent_data: {
             metadata: {
@@ -4937,7 +5739,14 @@ export function createApiApp(): express.Express {
     }
 
     // Check strictly by exact payment reference (never return an unrelated prior order)
-    const cached = fulfillmentsByRef.get(ref);
+    let cached = fulfillmentsByRef.get(ref);
+    if (!cached) {
+      const persisted = await getFulfillmentDoc(ref);
+      if (persisted) {
+        cached = persisted;
+        fulfillmentsByRef.set(ref, persisted);
+      }
+    }
     if (cached) {
       if (cached.order.ownerId !== caller.uid) {
         res.status(403).json({ error: 'Payment does not belong to the signed-in member.' });
@@ -5031,7 +5840,14 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const cached = fulfillmentsByRef.get(sessionId);
+    let cached = fulfillmentsByRef.get(sessionId);
+    if (!cached) {
+      const persisted = await getFulfillmentDoc(sessionId);
+      if (persisted) {
+        cached = persisted;
+        fulfillmentsByRef.set(sessionId, persisted);
+      }
+    }
     if (cached) {
       if (cached.order.ownerId !== caller.uid) {
         res.status(403).json({ error: 'Payment session does not belong to the signed-in member.' });

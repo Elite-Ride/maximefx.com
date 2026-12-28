@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { Building2, Check, Copy, CreditCard, Landmark, Lock, ShieldCheck, Trash2, X } from 'lucide-react';
+import { Building2, Check, Copy, CreditCard, Landmark, Lock, ShieldCheck, Tag, Trash2, X } from 'lucide-react';
 import {
   formatCurrencyCents,
   type PlatformKey,
@@ -11,7 +11,9 @@ import {
   createCheckoutSession,
   createManualBankOrder,
   fetchCheckoutConfig,
+  validateCheckoutPromo,
   type BankOrderRecord,
+  type PromoValidationResult,
 } from '../lib/api';
 import { auth, isRunningInIframe } from '../lib/firebase';
 import { persistCompletedPurchase } from '../lib/firestoreStore';
@@ -84,6 +86,10 @@ export function CartCheckoutDrawer({
     futureDeclineSimulated?: boolean;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [promoInput, setPromoInput] = useState('');
+  const [appliedPromo, setAppliedPromo] = useState<PromoValidationResult | null>(null);
+  const [promoBusy, setPromoBusy] = useState(false);
+  const [promoError, setPromoError] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -92,38 +98,54 @@ export function CartCheckoutDrawer({
     };
   }, []);
 
+  const [configRefreshing, setConfigRefreshing] = useState(false);
+
+  const BANK_RECOVERY_STORAGE_KEY = 'maximefx_pending_bank_order_v1';
+
+  const loadCheckoutConfig = async () => {
+    setConfigRefreshing(true);
+    try {
+      const cfg = await fetchCheckoutConfig();
+      setApiOffline(cfg.apiReachable === false);
+      setGatewayMode(cfg.mode);
+      setStripeConfigured(Boolean(cfg.stripeConfigured));
+      setPlaidConfigured(Boolean(cfg.plaidConfigured));
+      if (cfg.plaidEnv) setPlaidEnv(cfg.plaidEnv);
+      if (cfg.whopEnvironment) setWhopEnvironment(cfg.whopEnvironment);
+    } catch {
+      setApiOffline(true);
+      setGatewayMode('sandbox');
+      setStripeConfigured(false);
+      setPlaidConfigured(false);
+      setPlaidEnv('sandbox');
+      setWhopEnvironment('sandbox');
+    } finally {
+      setConfigRefreshing(false);
+    }
+  };
+
   useEffect(() => {
     if (!open) return;
-    let cancelled = false;
-    fetchCheckoutConfig()
-      .then((cfg) => {
-        if (cancelled) return;
-        setApiOffline(cfg.apiReachable === false);
-        setGatewayMode(cfg.mode);
-        setStripeConfigured(Boolean(cfg.stripeConfigured));
-        setPlaidConfigured(Boolean(cfg.plaidConfigured));
-        if (cfg.plaidEnv) setPlaidEnv(cfg.plaidEnv);
-        if (cfg.whopEnvironment) {
-          setWhopEnvironment(cfg.whopEnvironment);
+    void loadCheckoutConfig();
+    try {
+      const saved = window.sessionStorage.getItem(BANK_RECOVERY_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as {
+          order: BankOrderRecord;
+          instructions: { reference: string; beneficiary: string; amountUsd: string; note: string };
+        };
+        if (parsed?.order?.id && parsed?.instructions?.reference) {
+          setManualOrderResult((prev) => prev || parsed);
         }
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setApiOffline(true);
-        setGatewayMode('sandbox');
-        setStripeConfigured(false);
-        setPlaidConfigured(false);
-        setPlaidEnv('sandbox');
-        setWhopEnvironment('sandbox');
-      });
+      }
+    } catch {
+      // Ignore unavailable/corrupt sessionStorage
+    }
     if (user?.displayName) {
       setBillingName((prev) => prev || user.displayName || '');
       setManualLegalName((prev) => prev || user.displayName || '');
     }
     setErrorMsg(null);
-    return () => {
-      cancelled = true;
-    };
   }, [open, user]);
 
   useEffect(() => {
@@ -150,6 +172,26 @@ export function CartCheckoutDrawer({
     .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
 
   const subtotalCents = detailed.reduce((sum, entry) => sum + entry.unitCents, 0);
+  const effectiveDiscountCents =
+    appliedPromo && appliedPromo.subtotalCents === subtotalCents ? appliedPromo.discountCents : 0;
+  const finalTotalCents = Math.max(0, subtotalCents - effectiveDiscountCents);
+
+  const handleApplyPromo = async () => {
+    setPromoError(null);
+    const cleaned = promoInput.trim().toUpperCase();
+    if (!cleaned) return;
+    setPromoBusy(true);
+    try {
+      const res = await validateCheckoutPromo({ code: cleaned, items });
+      setAppliedPromo(res);
+      setPromoInput(res.code);
+    } catch (err) {
+      setAppliedPromo(null);
+      setPromoError(err instanceof Error ? err.message : 'Invalid promo code.');
+    } finally {
+      setPromoBusy(false);
+    }
+  };
 
   const handleClose = () => {
     setStep('cart');
@@ -184,6 +226,7 @@ export function CartCheckoutDrawer({
       const session = await createCheckoutSession({
         items,
         provider: stripeConfigured ? 'stripe' : 'auto',
+        ...(appliedPromo && effectiveDiscountCents > 0 ? { promoCode: appliedPromo.code } : {}),
       });
       if (session.mode !== 'sandbox') {
         if (isRunningInIframe()) {
@@ -215,8 +258,14 @@ export function CartCheckoutDrawer({
       const created = await createManualBankOrder({
         legalName: manualLegalName.trim(),
         items,
+        ...(appliedPromo && effectiveDiscountCents > 0 ? { promoCode: appliedPromo.code } : {}),
       });
       setManualOrderResult(created);
+      try {
+        window.sessionStorage.setItem(BANK_RECOVERY_STORAGE_KEY, JSON.stringify(created));
+      } catch {
+        // Ignore storage quota errors
+      }
       onClearCart();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to create manual bank transfer order.');
@@ -427,14 +476,86 @@ export function CartCheckoutDrawer({
 
         <div className="flex-1 overflow-y-auto px-6 py-5">
           {apiOffline && !errorMsg && (
-            <div className="mb-4 px-3.5 py-2.5 text-xs text-[#F1C468] border border-[#D99B26]/35 bg-[#D99B26]/10 rounded-md leading-relaxed">
-              Backend API is unavailable (<span className="font-mono">/api/checkout/config</span> unreachable). Ensure the Netlify Function (<span className="font-mono">netlify/functions/api.ts</span>) is deployed or open the live Development preview URL.
+            <div className="mb-4 px-3.5 py-2.5 text-xs text-[#F1C468] border border-[#D99B26]/35 bg-[#D99B26]/10 rounded-md leading-relaxed space-y-2">
+              <p>
+                Checkout service is waking up or temporarily unreachable (<span className="font-mono">/api/checkout/config</span>). If this persists on Netlify, verify your function deployment and retry.
+              </p>
+              <button
+                type="button"
+                disabled={configRefreshing}
+                onClick={() => void loadCheckoutConfig()}
+                className="inline-flex items-center gap-1.5 border border-[#D99B26]/45 bg-[#D99B26]/15 px-2.5 py-1 text-[11px] font-medium text-[#F1C468] hover:bg-[#D99B26]/25 disabled:opacity-50 cursor-pointer rounded"
+              >
+                {configRefreshing ? 'Retrying...' : 'Retry Connection'}
+              </button>
             </div>
           )}
 
           {errorMsg && (
-            <div className="mb-4 px-3.5 py-2.5 text-xs text-[#E05260] border border-[#E05260]/30 bg-[#E05260]/10 rounded-md leading-relaxed">
-              {errorMsg}
+            <div className="mb-4 px-3.5 py-2.5 text-xs text-[#E05260] border border-[#E05260]/30 bg-[#E05260]/10 rounded-md leading-relaxed space-y-2">
+              <p>{errorMsg}</p>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg(null);
+                    void loadCheckoutConfig();
+                  }}
+                  className="border border-[#E05260]/40 bg-[#0B0E14] px-2 py-0.5 text-[11px] text-[#F3F5F8] hover:border-white/30 cursor-pointer rounded"
+                >
+                  Dismiss &amp; Retry
+                </button>
+                {step === 'cart' && selectedMethod !== 'manual_bank' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setErrorMsg(null);
+                      setSelectedMethod('manual_bank');
+                    }}
+                    className="border border-white/15 bg-[#0B0E14] px-2 py-0.5 text-[11px] text-[#B5BECC] hover:text-white cursor-pointer rounded"
+                  >
+                    Switch to Bank Transfer
+                  </button>
+                )}
+                {step === 'cart' && selectedMethod !== 'card' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setErrorMsg(null);
+                      setSelectedMethod('card');
+                    }}
+                    className="border border-white/15 bg-[#0B0E14] px-2 py-0.5 text-[11px] text-[#B5BECC] hover:text-white cursor-pointer rounded"
+                  >
+                    Switch to Card
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {manualOrderResult && step === 'cart' && (
+            <div className="mb-4 px-3.5 py-2.5 text-xs border border-[#14B87A]/35 bg-[#14B87A]/10 rounded-md flex items-center justify-between gap-2 text-[#D6DCE6]">
+              <span>
+                Saved wire reference:{' '}
+                <strong className="font-mono text-[#14B87A]">
+                  {manualOrderResult.instructions.reference}
+                </strong>{' '}
+                ({manualOrderResult.instructions.amountUsd})
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    window.sessionStorage.removeItem(BANK_RECOVERY_STORAGE_KEY);
+                  } catch {
+                    // ignore
+                  }
+                  setManualOrderResult(null);
+                }}
+                className="text-[11px] text-[#8E98A8] hover:text-white underline cursor-pointer shrink-0"
+              >
+                Dismiss
+              </button>
             </div>
           )}
 
@@ -578,7 +699,8 @@ export function CartCheckoutDrawer({
                     <div className="pt-2">
                       <PlaidAchCheckout
                         items={items}
-                        totalCents={subtotalCents}
+                        totalCents={finalTotalCents}
+                        promoCode={appliedPromo && effectiveDiscountCents > 0 ? appliedPromo.code : undefined}
                         defaultLegalName={user?.displayName || billingName}
                         plaidConfigured={plaidConfigured}
                         plaidEnv={plaidEnv}
@@ -622,7 +744,7 @@ export function CartCheckoutDrawer({
                           >
                             {submitting
                               ? 'Generating wire instructions...'
-                              : `Reserve Order & Get Bank Instructions (${formatCurrencyCents(subtotalCents)})`}
+                              : `Reserve Order & Get Bank Instructions (${formatCurrencyCents(finalTotalCents)})`}
                           </button>
                         </>
                       ) : (
@@ -801,7 +923,7 @@ export function CartCheckoutDrawer({
                   Enter the Whop sandbox authentication password{' '}
                   <code className="font-mono text-[#F3F5F8]">Checkout1!</code> to authorize{' '}
                   <span className="font-mono tabular-nums">
-                    {formatCurrencyCents(subtotalCents)}
+                    {formatCurrencyCents(finalTotalCents)}
                   </span>{' '}
                   on card •••• {pendingLast4}.
                 </p>
@@ -903,10 +1025,64 @@ export function CartCheckoutDrawer({
 
         {step !== 'confirmed' && detailed.length > 0 && (
           <div className="px-6 py-5 border-t border-white/[0.08] bg-[#0E121B]">
+            {step === 'cart' && (
+              <div className="mb-3 space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <Tag className="h-3.5 w-3.5 text-[#8E98A8] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={promoInput}
+                      onChange={(e) => {
+                        setPromoInput(e.target.value.toUpperCase());
+                        setPromoError(null);
+                      }}
+                      placeholder="Promo code"
+                      maxLength={24}
+                      className="w-full pl-8 pr-2.5 py-1.5 text-xs font-mono bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8] placeholder:text-[#5A6475] focus:outline-none focus:border-[#14B87A]"
+                    />
+                  </div>
+                  {appliedPromo && effectiveDiscountCents > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAppliedPromo(null);
+                        setPromoInput('');
+                        setPromoError(null);
+                      }}
+                      className="px-2.5 py-1.5 text-[11px] font-medium text-[#E05260] border border-[#E05260]/35 bg-[#E05260]/10 rounded hover:bg-[#E05260]/20 cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={promoBusy || !promoInput.trim()}
+                      onClick={() => void handleApplyPromo()}
+                      className="px-3 py-1.5 text-[11px] font-medium text-[#F3F5F8] border border-white/[0.14] bg-[#161C28] rounded hover:border-[#14B87A] disabled:opacity-50 cursor-pointer"
+                    >
+                      {promoBusy ? '...' : 'Apply'}
+                    </button>
+                  )}
+                </div>
+                {promoError && <p className="text-[11px] text-[#E05260]">{promoError}</p>}
+                {appliedPromo && effectiveDiscountCents > 0 && (
+                  <div className="flex items-center justify-between text-[11px] text-[#14B87A] font-mono">
+                    <span>
+                      {appliedPromo.code} ({appliedPromo.label})
+                    </span>
+                    <span className="tabular-nums">-{formatCurrencyCents(effectiveDiscountCents)}</span>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="flex items-baseline justify-between mb-4">
-              <span className="text-sm text-[#A5AEBD]">Total Due</span>
+              <span className="text-sm text-[#A5AEBD]">
+                {effectiveDiscountCents > 0 ? 'Discounted Total' : 'Total Due'}
+              </span>
               <span className="font-mono tabular-nums text-xl font-semibold text-[#F3F5F8]">
-                {formatCurrencyCents(subtotalCents)}
+                {formatCurrencyCents(finalTotalCents)}
               </span>
             </div>
 
@@ -965,7 +1141,7 @@ export function CartCheckoutDrawer({
                   className="w-full py-2.5 px-4 text-sm font-medium text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] disabled:opacity-60 transition-colors inline-flex items-center justify-center gap-2"
                 >
                   <Lock className="w-4 h-4" />
-                  {submitting ? 'Processing payment...' : `Pay ${formatCurrencyCents(subtotalCents)}`}
+                  {submitting ? 'Processing payment...' : `Pay ${formatCurrencyCents(finalTotalCents)}`}
                 </button>
                 <button
                   type="button"

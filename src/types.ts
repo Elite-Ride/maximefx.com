@@ -93,10 +93,14 @@ export interface OrderRecord {
   totalCents: number;
   currency: 'USD';
   paymentMethod: 'whop' | 'stripe' | 'sandbox_card';
-  paymentStatus: 'paid';
+  paymentStatus: 'paid' | 'refunded';
   receiptRef: string;
   billingName: string;
   last4: string;
+  refundedAt?: string;
+  refundReason?: string;
+  refundedBy?: string;
+  gatewayRefundId?: string;
   createdAt: unknown;
 }
 
@@ -191,4 +195,56 @@ export type DashboardTab =
   | 'markets'
   | 'calculator'
   | 'webhooks'
-  | 'billing';
+  | 'billing'
+  | 'support';
+
+export type SupportTicketCategory = 'billing' | 'license' | 'technical' | 'mt4_setup' | 'other';
+export type SupportTicketStatus = 'open' | 'replied' | 'resolved';
+
+export interface SupportTicketRecord {
+  id: string;
+  ownerId: string;
+  ownerEmail: string;
+  subject: string;
+  category: SupportTicketCategory;
+  priority: 'normal' | 'high';
+  status: SupportTicketStatus;
+  message: string;
+  adminReply?: string;
+  repliedBy?: string;
+  repliedAt?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface TradingPresetRecord {
+  id: string;
+  ownerId: string;
+  name: string;
+  kind: 'risk' | 'backtest';
+  symbol: string;
+  mode: 'stocks' | 'forex';
+  direction: 'long' | 'short';
+  balance: number;
+  riskPct: number;
+  entry: number;
+  stop: number;
+  target: number;
+  leverage?: number;
+  commission?: number;
+  summary?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface AnnouncementBannerConfig {
+  id: 'announcement';
+  enabled: boolean;
+  message: string;
+  promoCode?: string;
+  ctaLabel?: string;
+  ctaTarget?: 'software' | 'pricing-comparison' | 'indicators' | 'faq';
+  tone: 'emerald' | 'amber' | 'neutral';
+  updatedBy: string;
+  updatedAt?: unknown;
+}

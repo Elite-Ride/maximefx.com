@@ -88,7 +88,17 @@ export async function fetchCheckoutConfig(): Promise<{
   currency: string;
   apiReachable?: boolean;
 }> {
-  const res = await fetch(apiUrl('/api/checkout/config'));
+  let res: Response;
+  try {
+    res = await fetch(apiUrl('/api/checkout/config'));
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      await new Promise((r) => setTimeout(r, 600));
+      res = await fetch(apiUrl('/api/checkout/config'));
+    }
+  } catch {
+    await new Promise((r) => setTimeout(r, 600));
+    res = await fetch(apiUrl('/api/checkout/config'));
+  }
   if (!res.ok) {
     return {
       mode: 'sandbox',
@@ -173,13 +183,11 @@ export async function subscribeWhopWebhookStream(params: {
   onConnected?: (meta: { isAdmin: boolean; scope: 'mine' | 'all' }) => void;
   onEvent: (entry: WebhookInspectorEvent) => void;
 }): Promise<void> {
-  const headers = await authHeaders(false);
-  const res = await fetch(
-    apiUrl(`/api/webhooks/whop/stream?scope=${encodeURIComponent(params.scope)}`),
+  const res = await fetchAuthed(
+    `/api/webhooks/whop/stream?scope=${encodeURIComponent(params.scope)}`,
     {
       method: 'GET',
       headers: {
-        ...headers,
         Accept: 'text/event-stream',
       },
       signal: params.signal,
@@ -659,6 +667,7 @@ export async function fetchPaymentFulfillments(): Promise<{
 export async function createCheckoutSession(params: {
   items: CartItem[];
   provider?: 'auto' | 'stripe' | 'whop';
+  promoCode?: string;
 }): Promise<
   | { mode: 'whop' | 'stripe'; url: string; sessionId: string }
   | {
@@ -913,6 +922,10 @@ export interface AdminOverviewSnapshot {
     plaidConfigured?: boolean;
     plaidEnv?: 'sandbox' | 'production';
     firebaseAdminReady: boolean;
+    firebaseProjectMatchesClient?: boolean;
+    firestorePersistence?: 'durable' | 'memory_fallback';
+    firestoreDegraded?: boolean;
+    firestoreDatabaseId?: string;
     adminPasscodeConfigured: boolean;
     isProduction: boolean;
     nodeVersion: string;
@@ -1198,6 +1211,7 @@ export async function submitPlaidTransfer(params: {
   legalName: string;
   consentAccepted: true;
   items: CartItem[];
+  promoCode?: string;
 }): Promise<{ order: BankOrderRecord; message: string }> {
   const res = await fetchAuthed('/api/payments/plaid/create-transfer', {
     method: 'POST',
@@ -1286,6 +1300,7 @@ export async function simulatePlaidSandboxEvent(
 export async function createManualBankOrder(params: {
   legalName: string;
   items: CartItem[];
+  promoCode?: string;
 }): Promise<{
   order: BankOrderRecord;
   instructions: {
@@ -1389,5 +1404,315 @@ export async function confirmAdminManualBankOrder(
     throw new Error(data.error || 'Unable to confirm manual bank transfer.');
   }
   return { ok: true, order: data.order };
+}
+
+export interface ServerPersistenceStatus {
+  mode: 'durable' | 'memory_fallback';
+  databaseId: string;
+  degraded: boolean;
+  reason?: string;
+}
+
+export interface AdminFulfillmentRecord {
+  externalRef: string;
+  eventType: string;
+  fulfilledAt: string;
+  refundedAt?: string;
+  refundReason?: string;
+  refundedBy?: string;
+  gatewayRefundId?: string;
+  order: {
+    id: string;
+    ownerId: string;
+    itemsSummary: string;
+    productIds: string[];
+    totalCents: number;
+    currency: 'USD';
+    paymentMethod: 'whop' | 'stripe' | 'sandbox_card';
+    paymentStatus: 'paid' | 'refunded';
+    receiptRef: string;
+    billingName: string;
+    last4: string;
+    refundedAt?: string;
+    refundReason?: string;
+    refundedBy?: string;
+  };
+  licenses: {
+    id: string;
+    orderId: string;
+    productId: string;
+    productName: string;
+    planType: 'starter_trial' | 'monthly' | 'lifetime';
+    licenseKey: string;
+    seatLimit: number;
+    expiresAt: string;
+  }[];
+}
+
+export async function fetchAdminFulfillments(adminToken: string | null): Promise<{
+  fulfillments: AdminFulfillmentRecord[];
+  persistence?: ServerPersistenceStatus;
+  fetchedAt: string;
+}> {
+  const res = await fetchAdminAuthed('/api/admin/fulfillments', adminToken);
+  const data = await parseJsonSafe<{
+    fulfillments?: AdminFulfillmentRecord[];
+    persistence?: ServerPersistenceStatus;
+    fetchedAt?: string;
+    error?: string;
+  }>(res, 'Unable to load payment fulfillments.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to load payment fulfillments.');
+  }
+  return {
+    fulfillments: Array.isArray(data.fulfillments) ? data.fulfillments : [],
+    persistence: data.persistence,
+    fetchedAt: data.fetchedAt || new Date().toISOString(),
+  };
+}
+
+export async function refundAdminOrder(
+  adminToken: string | null,
+  params: {
+    orderId: string;
+    reason?: string;
+    paymentMethod?: string;
+    ownerId?: string;
+  },
+): Promise<{
+  ok: boolean;
+  orderId: string;
+  gatewayRefunded: boolean;
+  gatewayRefundId: string | null;
+  firestoreUpdated: boolean;
+  licensesRevoked: number;
+  note: string;
+}> {
+  const res = await fetchAdminAuthed(
+    `/api/admin/orders/${encodeURIComponent(params.orderId)}/refund`,
+    adminToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        reason: params.reason || '',
+        paymentMethod: params.paymentMethod || '',
+        ownerId: params.ownerId || '',
+      }),
+    },
+  );
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    orderId?: string;
+    gatewayRefunded?: boolean;
+    gatewayRefundId?: string | null;
+    firestoreUpdated?: boolean;
+    licensesRevoked?: number;
+    note?: string;
+    error?: string;
+  }>(res, 'Unable to process order refund.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to process order refund.');
+  }
+  return {
+    ok: true,
+    orderId: data.orderId || params.orderId,
+    gatewayRefunded: Boolean(data.gatewayRefunded),
+    gatewayRefundId: data.gatewayRefundId || null,
+    firestoreUpdated: Boolean(data.firestoreUpdated),
+    licensesRevoked: Number(data.licensesRevoked || 0),
+    note: data.note || '',
+  };
+}
+
+export async function setAdminLicenseStatus(
+  adminToken: string | null,
+  params: { licenseId: string; status: 'active' | 'revoked'; ownerId?: string },
+): Promise<{ ok: boolean; licenseId: string; status: 'active' | 'revoked'; firestoreUpdated: boolean }> {
+  const res = await fetchAdminAuthed(
+    `/api/admin/licenses/${encodeURIComponent(params.licenseId)}/status`,
+    adminToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({ status: params.status, ownerId: params.ownerId || '' }),
+    },
+  );
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    licenseId?: string;
+    status?: 'active' | 'revoked';
+    firestoreUpdated?: boolean;
+    error?: string;
+  }>(res, 'Unable to update license status.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to update license status.');
+  }
+  return {
+    ok: true,
+    licenseId: data.licenseId || params.licenseId,
+    status: data.status === 'active' ? 'active' : 'revoked',
+    firestoreUpdated: Boolean(data.firestoreUpdated),
+  };
+}
+
+export interface PromoValidationResult {
+  ok: boolean;
+  code: string;
+  label: string;
+  discountType: 'percent' | 'fixed_cents';
+  discountValue: number;
+  subtotalCents: number;
+  discountCents: number;
+  totalCents: number;
+}
+
+export interface PromoCodeAdminRecord {
+  code: string;
+  discountType: 'percent' | 'fixed_cents';
+  discountValue: number;
+  label: string;
+  active: boolean;
+  maxRedemptions?: number;
+  redemptions: number;
+  expiresAt?: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProviderHealthCheck {
+  provider: 'whop' | 'stripe' | 'plaid' | 'firebase';
+  configured: boolean;
+  ok: boolean;
+  latencyMs: number;
+  mode: string;
+  detail: string;
+}
+
+export async function validateCheckoutPromo(params: {
+  code: string;
+  items: { productId: string; planType: 'lifetime' | 'monthly'; platform: 'macos' | 'windows' | 'linux' }[];
+}): Promise<PromoValidationResult> {
+  const res = await fetch(apiUrl('/api/checkout/validate-promo'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<PromoValidationResult & { error?: string }>(
+    res,
+    'Unable to validate promo code.',
+  );
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error || 'Promo code is invalid or inactive.');
+  }
+  return data;
+}
+
+export async function fetchAdminPromos(adminToken: string | null): Promise<{
+  promos: PromoCodeAdminRecord[];
+  persistence?: ServerPersistenceStatus;
+}> {
+  const res = await fetchAdminAuthed('/api/admin/promos', adminToken);
+  const data = await parseJsonSafe<{
+    promos?: PromoCodeAdminRecord[];
+    persistence?: ServerPersistenceStatus;
+    error?: string;
+  }>(res, 'Unable to load promo codes.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to load promo codes.');
+  }
+  return {
+    promos: Array.isArray(data.promos) ? data.promos : [],
+    persistence: data.persistence,
+  };
+}
+
+export async function saveAdminPromo(
+  adminToken: string | null,
+  input: {
+    code: string;
+    discountType: 'percent' | 'fixed_cents';
+    discountValue: number;
+    label?: string;
+    maxRedemptions?: number;
+    expiresAt?: string;
+    active?: boolean;
+  },
+): Promise<{ ok: boolean; promo: PromoCodeAdminRecord }> {
+  const res = await fetchAdminAuthed('/api/admin/promos', adminToken, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    promo?: PromoCodeAdminRecord;
+    error?: string;
+  }>(res, 'Unable to save promo code.');
+  if (!res.ok || !data.promo) {
+    throw new Error(data.error || 'Unable to save promo code.');
+  }
+  return { ok: true, promo: data.promo };
+}
+
+export async function deleteAdminPromo(
+  adminToken: string | null,
+  code: string,
+): Promise<{ ok: boolean }> {
+  const res = await fetchAdminAuthed(
+    `/api/admin/promos/${encodeURIComponent(code)}`,
+    adminToken,
+    { method: 'DELETE' },
+  );
+  const data = await parseJsonSafe<{ ok?: boolean; error?: string }>(
+    res,
+    'Unable to delete promo code.',
+  );
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to delete promo code.');
+  }
+  return { ok: true };
+}
+
+export async function fetchAdminProvidersHealth(adminToken: string | null): Promise<{
+  providers: ProviderHealthCheck[];
+  checkedAt: string;
+}> {
+  const res = await fetchAdminAuthed('/api/admin/payments/providers-health', adminToken);
+  const data = await parseJsonSafe<{
+    providers?: ProviderHealthCheck[];
+    checkedAt?: string;
+    error?: string;
+  }>(res, 'Unable to run provider health checks.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to run provider health checks.');
+  }
+  return {
+    providers: Array.isArray(data.providers) ? data.providers : [],
+    checkedAt: data.checkedAt || new Date().toISOString(),
+  };
+}
+
+export async function replayAdminWebhook(
+  adminToken: string | null,
+  webhookId: string,
+): Promise<{ ok: boolean; replayedEvent: WebhookInspectorEvent; message: string }> {
+  const res = await fetchAdminAuthed(
+    `/api/admin/webhooks/${encodeURIComponent(webhookId)}/replay`,
+    adminToken,
+    { method: 'POST' },
+  );
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    replayedEvent?: WebhookInspectorEvent;
+    message?: string;
+    error?: string;
+  }>(res, 'Unable to replay webhook event.');
+  if (!res.ok || !data.replayedEvent) {
+    throw new Error(data.error || 'Unable to replay webhook event.');
+  }
+  return {
+    ok: true,
+    replayedEvent: data.replayedEvent,
+    message: data.message || 'Webhook event replayed.',
+  };
 }
 

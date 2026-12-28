@@ -25,6 +25,7 @@ import type { CartItem } from '../types';
 interface PlaidAchCheckoutProps {
   items: CartItem[];
   totalCents: number;
+  promoCode?: string;
   defaultLegalName: string;
   plaidConfigured: boolean;
   plaidEnv: 'sandbox' | 'production';
@@ -45,6 +46,7 @@ const STATUS_STYLE: Record<BankOrderRecord['status'], string> = {
 export function PlaidAchCheckout({
   items,
   totalCents,
+  promoCode,
   defaultLegalName,
   plaidConfigured,
   plaidEnv,
@@ -92,6 +94,7 @@ export function PlaidAchCheckout({
           legalName: legalName.trim(),
           consentAccepted: true,
           items,
+          ...(promoCode ? { promoCode } : {}),
         });
         setActiveOrder(result.order);
         setInfoMsg(result.message);
@@ -103,7 +106,7 @@ export function PlaidAchCheckout({
         setLinkToken(null);
       }
     },
-    [items, legalName, onCartCleared],
+    [items, legalName, onCartCleared, promoCode],
   );
 
   const { open: openPlaidLink, ready: plaidReady } = usePlaidLink({

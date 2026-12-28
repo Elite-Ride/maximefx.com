@@ -48,10 +48,10 @@ import type {
   UserProfileRecord,
 } from './types';
 import { TopBar } from './components/TopBar';
+import { AnnouncementBanner } from './components/AnnouncementBanner';
 import { SoftwareVisual } from './components/SoftwareVisual';
-import { MarketOverviewSection } from './components/MarketOverviewSection';
-import { IndicatorsLibrarySection } from './components/IndicatorsLibrarySection';
-import { CartCheckoutDrawer } from './components/CartCheckoutDrawer';
+import { PlanComparisonSection } from './components/PlanComparisonSection';
+import { FaqAndChangelogSection } from './components/FaqAndChangelogSection';
 import { AuthModal, type AuthModalMode, type AuthModalReason } from './components/AuthModal';
 import {
   dispatchLifecycleEventToEndpoints,
@@ -59,6 +59,15 @@ import {
 } from './lib/webhookDispatcher';
 import { useI18n } from './lib/i18n';
 
+const MarketOverviewSection = lazy(() =>
+  import('./components/MarketOverviewSection').then((m) => ({ default: m.MarketOverviewSection })),
+);
+const IndicatorsLibrarySection = lazy(() =>
+  import('./components/IndicatorsLibrarySection').then((m) => ({ default: m.IndicatorsLibrarySection })),
+);
+const CartCheckoutDrawer = lazy(() =>
+  import('./components/CartCheckoutDrawer').then((m) => ({ default: m.CartCheckoutDrawer })),
+);
 const ProductDetailModal = lazy(() =>
   import('./components/ProductDetailModal').then((m) => ({ default: m.ProductDetailModal })),
 );
@@ -628,6 +637,15 @@ export default function App() {
         onOpenAdmin={openAdminPortal}
       />
 
+      <AnnouncementBanner
+        onNavigateTarget={(target) => {
+          setView('store');
+          window.setTimeout(() => {
+            document.getElementById(target)?.scrollIntoView({ behavior: 'smooth' });
+          }, 80);
+        }}
+      />
+
       {user && !user.emailVerified && !authModalOpen && (
         <div className="bg-[#D99B26]/12 border-b border-[#D99B26]/30 px-4 sm:px-6 py-2.5 text-xs">
           <div className="max-w-[1200px] mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
@@ -1032,36 +1050,75 @@ export default function App() {
           {/* Paid MT4 Indicator Store (395 Downloads) */}
           <section id="indicators" className="border-t border-white/[0.08] py-20">
             <div className="max-w-[1200px] mx-auto px-6">
-              <IndicatorsLibrarySection
-                user={user}
-                licenses={licenses}
-                onRequireSignIn={handleSignIn}
-                onAddToCart={handleAddToCart}
-                onBuyNow={handleBuyNow}
-                onNotify={showToast}
-              />
+              <Suspense
+                fallback={
+                  <div className="py-12 text-center text-xs font-mono text-[#8E98A8] border border-white/[0.06] bg-[#111620]">
+                    Loading MT4 indicator library...
+                  </div>
+                }
+              >
+                <IndicatorsLibrarySection
+                  user={user}
+                  licenses={licenses}
+                  onRequireSignIn={handleSignIn}
+                  onAddToCart={handleAddToCart}
+                  onBuyNow={handleBuyNow}
+                  onNotify={showToast}
+                />
+              </Suspense>
             </div>
           </section>
 
           {/* Real-Time Market Data Preview */}
           <section id="markets" className="border-y border-white/[0.08] bg-[#0E121A] py-20">
             <div className="max-w-[1200px] mx-auto px-6">
-              <MarketOverviewSection
-                compact
-                watchlist={profile?.watchlist || []}
-                onToggleWatchlist={user ? handleToggleWatchlist : undefined}
-                title={t.markets.sectionTitle}
-                alerts={alerts}
-                isAuthenticated={Boolean(user)}
-                onRequireSignIn={handleSignIn}
-                onCreateAlert={handleCreateAlert}
-                onTriggerAlert={handleTriggerAlert}
-                onToggleAlertActive={handleToggleAlertActive}
-                onRearmAlert={handleRearmAlert}
-                onDeleteAlert={handleDeleteAlert}
-              />
+              <Suspense
+                fallback={
+                  <div className="py-12 text-center text-xs font-mono text-[#8E98A8] border border-white/[0.06] bg-[#111620]">
+                    Loading live market overview...
+                  </div>
+                }
+              >
+                <MarketOverviewSection
+                  compact
+                  watchlist={profile?.watchlist || []}
+                  onToggleWatchlist={user ? handleToggleWatchlist : undefined}
+                  title={t.markets.sectionTitle}
+                  alerts={alerts}
+                  isAuthenticated={Boolean(user)}
+                  onRequireSignIn={handleSignIn}
+                  onCreateAlert={handleCreateAlert}
+                  onTriggerAlert={handleTriggerAlert}
+                  onToggleAlertActive={handleToggleAlertActive}
+                  onRearmAlert={handleRearmAlert}
+                  onDeleteAlert={handleDeleteAlert}
+                />
+              </Suspense>
             </div>
           </section>
+
+          {/* Starter vs Monthly vs Lifetime Plan Comparison */}
+          <PlanComparisonSection
+            onSelectStarter={async () => {
+              if (user) {
+                setDashboardTab('overview');
+                setView('dashboard');
+              } else {
+                const signedIn = await openAuthModal('register', true);
+                if (signedIn) setView('dashboard');
+              }
+            }}
+            onSelectMonthly={() => {
+              setBillingPlan('monthly');
+              setCategoryFilter('all');
+              document.getElementById('software')?.scrollIntoView({ behavior: 'smooth' });
+            }}
+            onSelectLifetime={() => {
+              setBillingPlan('lifetime');
+              setCategoryFilter('all');
+              document.getElementById('software')?.scrollIntoView({ behavior: 'smooth' });
+            }}
+          />
 
           {/* Licensing & Automated Provisioning */}
           <section id="pricing" className="max-w-[1200px] mx-auto px-6 py-20">
@@ -1137,6 +1194,18 @@ export default function App() {
               </div>
             </div>
           </section>
+
+          <FaqAndChangelogSection
+            onOpenSupport={async () => {
+              setDashboardTab('support');
+              if (user) {
+                setView('dashboard');
+              } else {
+                const signedIn = await openAuthModal('login', true);
+                if (signedIn) setView('dashboard');
+              }
+            }}
+          />
         </main>
       )}
 
@@ -1251,23 +1320,27 @@ export default function App() {
         </Suspense>
       )}
 
-      <CartCheckoutDrawer
-        open={cartOpen}
-        authModalOpen={authModalOpen}
-        onClose={() => setCartOpen(false)}
-        items={cart}
-        onRemoveItem={(idx) => setCart((prev) => prev.filter((_, i) => i !== idx))}
-        onClearCart={() => setCart([])}
-        user={user}
-        onSignIn={() => openAuthModal('login', false, 'checkout')}
-        onPurchaseComplete={async () => {
-          if (user) {
-            await refreshMemberData(user);
-          }
-          setView('dashboard');
-          showToast('Order complete. Your license keys are ready to download.');
-        }}
-      />
+      {cartOpen && (
+        <Suspense fallback={null}>
+          <CartCheckoutDrawer
+            open={cartOpen}
+            authModalOpen={authModalOpen}
+            onClose={() => setCartOpen(false)}
+            items={cart}
+            onRemoveItem={(idx) => setCart((prev) => prev.filter((_, i) => i !== idx))}
+            onClearCart={() => setCart([])}
+            user={user}
+            onSignIn={() => openAuthModal('login', false, 'checkout')}
+            onPurchaseComplete={async () => {
+              if (user) {
+                await refreshMemberData(user);
+              }
+              setView('dashboard');
+              showToast('Order complete. Your license keys are ready to download.');
+            }}
+          />
+        </Suspense>
+      )}
 
       <AuthModal
         open={authModalOpen}

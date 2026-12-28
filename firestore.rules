@@ -198,6 +198,56 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidSupportTicket(data) {
+      return data.id is string && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254 &&
+        data.subject is string && data.subject.size() >= 3 && data.subject.size() <= 140 &&
+        data.category in ['billing', 'license', 'technical', 'mt4_setup', 'other'] &&
+        data.priority in ['normal', 'high'] &&
+        data.status in ['open', 'replied', 'resolved'] &&
+        data.message is string && data.message.size() >= 10 && data.message.size() <= 2000 &&
+        (!('adminReply' in data) || (data.adminReply is string && data.adminReply.size() <= 2000)) &&
+        (!('repliedBy' in data) || (data.repliedBy is string && data.repliedBy.size() <= 254)) &&
+        (!('repliedAt' in data) || (data.repliedAt is string && data.repliedAt.size() <= 40)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTradingPreset(data) {
+      return data.id is string && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        data.kind in ['risk', 'backtest'] &&
+        data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 20 &&
+        data.symbol.matches('^[A-Z0-9]+$') &&
+        data.mode in ['stocks', 'forex'] &&
+        data.direction in ['long', 'short'] &&
+        data.balance is number && data.balance > 0 && data.balance <= 100000000 &&
+        data.riskPct is number && data.riskPct > 0 && data.riskPct <= 100 &&
+        data.entry is number && data.entry > 0 && data.entry <= 10000000 &&
+        data.stop is number && data.stop > 0 && data.stop <= 10000000 &&
+        data.target is number && data.target > 0 && data.target <= 10000000 &&
+        (!('leverage' in data) || (data.leverage is number && data.leverage >= 1 && data.leverage <= 1000)) &&
+        (!('commission' in data) || (data.commission is number && data.commission >= 0 && data.commission <= 1000)) &&
+        (!('summary' in data) || (data.summary is string && data.summary.size() <= 240)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAnnouncementBanner(data) {
+      return data.id == 'announcement' &&
+        data.enabled is bool &&
+        data.message is string && data.message.size() <= 220 &&
+        (!('promoCode' in data) || (data.promoCode is string && data.promoCode.size() <= 24)) &&
+        (!('ctaLabel' in data) || (data.ctaLabel is string && data.ctaLabel.size() <= 40)) &&
+        (!('ctaTarget' in data) || (data.ctaTarget in ['software', 'pricing-comparison', 'indicators', 'faq'])) &&
+        data.tone in ['emerald', 'amber', 'neutral'] &&
+        data.updatedBy is string && data.updatedBy.size() <= 254 &&
+        data.updatedAt is timestamp;
+    }
+
     match /admins/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list, create, update, delete: if false;
@@ -258,7 +308,29 @@ service cloud.firestore {
         isValidOrder(incoming()) &&
         incoming().createdAt == request.time;
 
-      allow update, delete: if false;
+      allow update: if isAdmin() &&
+        isValidId(orderId) &&
+        existing().paymentStatus == 'paid' &&
+        incoming().paymentStatus == 'refunded' &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().totalCents == existing().totalCents &&
+        incoming().currency == existing().currency &&
+        incoming().paymentMethod == existing().paymentMethod &&
+        incoming().receiptRef == existing().receiptRef &&
+        incoming().billingName == existing().billingName &&
+        incoming().last4 == existing().last4 &&
+        incoming().itemsSummary == existing().itemsSummary &&
+        incoming().productIds == existing().productIds &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (!('refundedAt' in incoming()) || (incoming().refundedAt is string && incoming().refundedAt.size() <= 40)) &&
+        (!('refundReason' in incoming()) || (incoming().refundReason is string && incoming().refundReason.size() <= 240)) &&
+        (!('refundedBy' in incoming()) || (incoming().refundedBy is string && incoming().refundedBy.size() <= 120)) &&
+        (!('gatewayRefundId' in incoming()) || (incoming().gatewayRefundId is string && incoming().gatewayRefundId.size() <= 120)) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'refundedAt', 'refundReason', 'refundedBy', 'gatewayRefundId', 'updatedAt']);
+
+      allow delete: if false;
     }
 
     match /licenses/{licenseId} {
@@ -511,6 +583,119 @@ service cloud.firestore {
         );
 
       allow delete: if isVerified() && isValidId(endpointId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    // Server-managed durability collections (writes exclusively via Firebase Admin SDK)
+    match /webhookLogs/{logId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /processedWebhooks/{eventKey} {
+      allow read, write: if false;
+    }
+
+    match /bankOrders/{orderId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /paymentFulfillments/{externalRef} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /securityAuditLogs/{entryId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /serverMeta/{metaId} {
+      allow read, write: if false;
+    }
+
+    match /promoCodes/{code} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /supportTickets/{ticketId} {
+      allow get: if isValidId(ticketId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(ticketId) &&
+        incoming().id == ticketId &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().keys().hasAll(['id', 'ownerId', 'ownerEmail', 'subject', 'category', 'priority', 'status', 'message', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'ownerId', 'ownerEmail', 'subject', 'category', 'priority', 'status', 'message', 'createdAt', 'updatedAt']) &&
+        isValidSupportTicket(incoming()) &&
+        incoming().status == 'open' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(ticketId) &&
+        isValidSupportTicket(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().ownerEmail == existing().ownerEmail &&
+        incoming().subject == existing().subject &&
+        incoming().category == existing().category &&
+        incoming().message == existing().message &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminReply', 'repliedBy', 'repliedAt', 'updatedAt'])
+          ) ||
+          (
+            isOwner(existing().ownerId) &&
+            incoming().status == 'resolved' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(ticketId);
+    }
+
+    match /tradingPresets/{presetId} {
+      allow get: if isValidId(presetId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(presetId) &&
+        incoming().id == presetId &&
+        incoming().keys().hasAll(['id', 'ownerId', 'name', 'kind', 'symbol', 'mode', 'direction', 'balance', 'riskPct', 'entry', 'stop', 'target', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'ownerId', 'name', 'kind', 'symbol', 'mode', 'direction', 'balance', 'riskPct', 'entry', 'stop', 'target', 'leverage', 'commission', 'summary', 'createdAt', 'updatedAt']) &&
+        isValidTradingPreset(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(presetId) &&
+        isValidTradingPreset(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isVerified() && isValidId(presetId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    match /siteConfig/{configId} {
+      allow get: if configId == 'announcement';
+      allow list: if isAdmin();
+
+      allow create, update: if isAdmin() &&
+        configId == 'announcement' &&
+        incoming().keys().hasAll(['id', 'enabled', 'message', 'tone', 'updatedBy', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'enabled', 'message', 'promoCode', 'ctaLabel', 'ctaTarget', 'tone', 'updatedBy', 'updatedAt']) &&
+        isValidAnnouncementBanner(incoming()) &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if false;
     }
   }
 }

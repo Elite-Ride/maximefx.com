@@ -23,11 +23,16 @@ import {
   type HwidResetsSnapshot,
 } from './api';
 import type {
+  AnnouncementBannerConfig,
   DownloadHistoryRecord,
   IssuedLicensePayload,
   LicenseRecord,
   OrderRecord,
   PriceAlertRecord,
+  SupportTicketCategory,
+  SupportTicketRecord,
+  SupportTicketStatus,
+  TradingPresetRecord,
   UserProfileRecord,
   WebhookEndpointRecord,
   WebhookLifecycleEvent,
@@ -1035,15 +1040,323 @@ export async function loadAdminWorkspaceSnapshot(): Promise<AdminWorkspaceSnapsh
 }
 
 export async function adminRevokeLicense(licenseId: string): Promise<void> {
+  return adminSetLicenseStatus(licenseId, 'revoked');
+}
+
+export async function adminSetLicenseStatus(
+  licenseId: string,
+  status: 'active' | 'revoked',
+): Promise<void> {
   try {
     await updateDoc(doc(db, 'licenses', licenseId), {
-      status: 'revoked',
+      status,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `licenses/${licenseId}`);
   }
 }
+
+export async function adminMarkOrderRefunded(params: {
+  orderId: string;
+  reason: string;
+  refundedBy: string;
+  gatewayRefundId?: string | null;
+  licenseIds?: string[];
+}): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const payload: Record<string, unknown> = {
+    paymentStatus: 'refunded',
+    refundedAt: nowIso,
+    refundReason: params.reason.slice(0, 240),
+    refundedBy: params.refundedBy.slice(0, 120),
+    updatedAt: serverTimestamp(),
+  };
+  if (params.gatewayRefundId) {
+    payload.gatewayRefundId = params.gatewayRefundId.slice(0, 120);
+  }
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'orders', params.orderId), payload);
+    for (const licId of params.licenseIds || []) {
+      batch.update(doc(db, 'licenses', licId), {
+        status: 'revoked',
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `orders/${params.orderId}`);
+  }
+}
+
+// ─── Support Tickets (Member + Admin) ──────────────────────────────────────
+
+function makeSafeId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${prefix}_${Date.now().toString(36)}_${rand}`;
+}
+
+function sortByUpdatedDesc<T extends { updatedAt?: unknown; createdAt?: unknown }>(rows: T[]): T[] {
+  const toMs = (raw: unknown): number => {
+    if (!raw) return 0;
+    if (raw instanceof Timestamp) return raw.toMillis();
+    if (typeof raw === 'object' && raw !== null && 'seconds' in raw) {
+      return Number((raw as { seconds: number }).seconds) * 1000;
+    }
+    if (typeof raw === 'string') {
+      const parsed = Date.parse(raw);
+      return Number.isFinite(parsed) ? parsed : 0;
+    }
+    return 0;
+  };
+  return rows.sort((a, b) => (toMs(b.updatedAt) || toMs(b.createdAt)) - (toMs(a.updatedAt) || toMs(a.createdAt)));
+}
+
+export async function loadMemberSupportTickets(uid: string): Promise<SupportTicketRecord[]> {
+  try {
+    const q = query(
+      collection(db, 'supportTickets'),
+      where('ownerId', '==', uid),
+      limit(50),
+    );
+    const snap = await getDocs(q);
+    return sortByUpdatedDesc(snap.docs.map((d) => d.data() as SupportTicketRecord));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'supportTickets');
+  }
+}
+
+export async function loadAllSupportTicketsAdmin(): Promise<SupportTicketRecord[]> {
+  try {
+    const q = query(collection(db, 'supportTickets'), limit(100));
+    const snap = await getDocs(q);
+    return sortByUpdatedDesc(snap.docs.map((d) => d.data() as SupportTicketRecord));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'supportTickets');
+  }
+}
+
+export async function createSupportTicket(params: {
+  ownerId: string;
+  ownerEmail: string;
+  subject: string;
+  category: SupportTicketCategory;
+  priority: 'normal' | 'high';
+  message: string;
+}): Promise<SupportTicketRecord> {
+  const id = makeSafeId('tkt');
+  const payload = {
+    id,
+    ownerId: params.ownerId,
+    ownerEmail: params.ownerEmail.trim().slice(0, 254),
+    subject: params.subject.trim().slice(0, 140),
+    category: params.category,
+    priority: params.priority,
+    status: 'open' as const,
+    message: params.message.trim().slice(0, 2000),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    await setDoc(doc(db, 'supportTickets', id), payload);
+    return {
+      ...payload,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `supportTickets/${id}`);
+  }
+}
+
+export async function resolveMemberSupportTicket(ticketId: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'supportTickets', ticketId), {
+      status: 'resolved',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `supportTickets/${ticketId}`);
+  }
+}
+
+export async function replyAdminSupportTicket(params: {
+  ticketId: string;
+  adminReply: string;
+  repliedBy: string;
+  status: SupportTicketStatus;
+}): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'supportTickets', params.ticketId), {
+      status: params.status,
+      adminReply: params.adminReply.trim().slice(0, 2000),
+      repliedBy: params.repliedBy.trim().slice(0, 254),
+      repliedAt: new Date().toISOString(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `supportTickets/${params.ticketId}`);
+  }
+}
+
+export async function deleteAdminSupportTicket(ticketId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'supportTickets', ticketId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `supportTickets/${ticketId}`);
+  }
+}
+
+// ─── Saved Trading & Backtest Presets ──────────────────────────────────────
+
+export async function loadMemberTradingPresets(uid: string): Promise<TradingPresetRecord[]> {
+  try {
+    const q = query(
+      collection(db, 'tradingPresets'),
+      where('ownerId', '==', uid),
+      limit(40),
+    );
+    const snap = await getDocs(q);
+    return sortByUpdatedDesc(snap.docs.map((d) => d.data() as TradingPresetRecord));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'tradingPresets');
+  }
+}
+
+export async function saveMemberTradingPreset(params: {
+  ownerId: string;
+  name: string;
+  kind: 'risk' | 'backtest';
+  symbol: string;
+  mode: 'stocks' | 'forex';
+  direction: 'long' | 'short';
+  balance: number;
+  riskPct: number;
+  entry: number;
+  stop: number;
+  target: number;
+  leverage?: number;
+  commission?: number;
+  summary?: string;
+}): Promise<TradingPresetRecord> {
+  const id = makeSafeId('prs');
+  const cleanSymbol = params.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 20) || 'AAPL';
+  const payload: Record<string, unknown> = {
+    id,
+    ownerId: params.ownerId,
+    name: params.name.trim().slice(0, 80),
+    kind: params.kind,
+    symbol: cleanSymbol,
+    mode: params.mode,
+    direction: params.direction,
+    balance: Math.min(100_000_000, Math.max(0.01, params.balance)),
+    riskPct: Math.min(100, Math.max(0.01, params.riskPct)),
+    entry: Math.min(10_000_000, Math.max(0.00001, params.entry)),
+    stop: Math.min(10_000_000, Math.max(0.00001, params.stop)),
+    target: Math.min(10_000_000, Math.max(0.00001, params.target)),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof params.leverage === 'number' && Number.isFinite(params.leverage)) {
+    payload.leverage = Math.min(1000, Math.max(1, params.leverage));
+  }
+  if (typeof params.commission === 'number' && Number.isFinite(params.commission)) {
+    payload.commission = Math.min(1000, Math.max(0, params.commission));
+  }
+  if (params.summary && params.summary.trim()) {
+    payload.summary = params.summary.trim().slice(0, 240);
+  }
+  try {
+    await setDoc(doc(db, 'tradingPresets', id), payload);
+    return {
+      id,
+      ownerId: params.ownerId,
+      name: payload.name as string,
+      kind: params.kind,
+      symbol: cleanSymbol,
+      mode: params.mode,
+      direction: params.direction,
+      balance: payload.balance as number,
+      riskPct: payload.riskPct as number,
+      entry: payload.entry as number,
+      stop: payload.stop as number,
+      target: payload.target as number,
+      ...(payload.leverage !== undefined ? { leverage: payload.leverage as number } : {}),
+      ...(payload.commission !== undefined ? { commission: payload.commission as number } : {}),
+      ...(payload.summary !== undefined ? { summary: payload.summary as string } : {}),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `tradingPresets/${id}`);
+  }
+}
+
+export async function deleteMemberTradingPreset(presetId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'tradingPresets', presetId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `tradingPresets/${presetId}`);
+  }
+}
+
+// ─── Global Announcement Banner (Public Read / Admin Write) ────────────────
+
+export async function loadAnnouncementBanner(): Promise<AnnouncementBannerConfig | null> {
+  try {
+    const snap = await getDoc(doc(db, 'siteConfig', 'announcement'));
+    if (!snap.exists()) return null;
+    return snap.data() as AnnouncementBannerConfig;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveAnnouncementBanner(params: {
+  enabled: boolean;
+  message: string;
+  promoCode?: string;
+  ctaLabel?: string;
+  ctaTarget?: 'software' | 'pricing-comparison' | 'indicators' | 'faq';
+  tone: 'emerald' | 'amber' | 'neutral';
+  updatedBy: string;
+}): Promise<AnnouncementBannerConfig> {
+  const payload: Record<string, unknown> = {
+    id: 'announcement',
+    enabled: params.enabled,
+    message: params.message.trim().slice(0, 220),
+    tone: params.tone,
+    updatedBy: params.updatedBy.trim().slice(0, 254),
+    updatedAt: serverTimestamp(),
+  };
+  if (params.promoCode && params.promoCode.trim()) {
+    payload.promoCode = params.promoCode.trim().toUpperCase().slice(0, 24);
+  }
+  if (params.ctaLabel && params.ctaLabel.trim()) {
+    payload.ctaLabel = params.ctaLabel.trim().slice(0, 40);
+  }
+  if (params.ctaTarget) {
+    payload.ctaTarget = params.ctaTarget;
+  }
+  try {
+    await setDoc(doc(db, 'siteConfig', 'announcement'), payload);
+    return {
+      id: 'announcement',
+      enabled: params.enabled,
+      message: payload.message as string,
+      ...(payload.promoCode ? { promoCode: payload.promoCode as string } : {}),
+      ...(payload.ctaLabel ? { ctaLabel: payload.ctaLabel as string } : {}),
+      ...(payload.ctaTarget ? { ctaTarget: payload.ctaTarget as AnnouncementBannerConfig['ctaTarget'] } : {}),
+      tone: params.tone,
+      updatedBy: payload.updatedBy as string,
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'siteConfig/announcement');
+  }
+}
+
 
 
 

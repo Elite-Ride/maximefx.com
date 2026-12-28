@@ -9,6 +9,7 @@ import {
   Copy,
   Download,
   KeyRound,
+  LifeBuoy,
   Loader2,
   LogOut,
   Plus,
@@ -25,11 +26,13 @@ import {
   confirmAdminManualBankOrder,
   decideAdminHwidReset,
   fetchAdminBankOrders,
+  fetchAdminFulfillments,
   fetchAdminHwidResets,
   fetchAdminOverview,
   fetchAdminSecurityAudit,
   fetchAdminWebhooks,
   generateAdminLicense,
+  type AdminFulfillmentRecord,
   type AdminOverviewSnapshot,
   type AdminSessionInfo,
   type BankOrderRecord,
@@ -40,18 +43,23 @@ import {
   adminRevokeLicense,
   decideFirestoreHwidResetRequest,
   formatFirestoreDate,
+  loadAllSupportTicketsAdmin,
   loadAdminWorkspaceSnapshot,
   type AdminWorkspaceSnapshot,
 } from '../lib/firestoreStore';
 import { maskLicenseKey } from '../lib/csvExport';
 import { copyTextSafe } from '../lib/safeUtils';
-import type { IssuedLicensePayload, MemberAuditEvent } from '../types';
+import type { IssuedLicensePayload, MemberAuditEvent, SupportTicketRecord } from '../types';
+import { AdminAnnouncementEditor } from './AdminAnnouncementEditor';
+import { AdminCustomerOrdersPanel } from './AdminCustomerOrdersPanel';
+import { AdminProviderHealthPanel } from './AdminProviderHealthPanel';
 import { AdminRevenueAnalytics } from './AdminRevenueAnalytics';
+import { AdminSupportQueue } from './AdminSupportQueue';
 import { AdminWebhookActivityViewer } from './AdminWebhookActivityViewer';
 import { WebhookEndpointsPanel } from './WebhookEndpointsPanel';
 import { WebhookInspectorPanel } from './WebhookInspectorPanel';
 
-type AdminTab = 'overview' | 'workspace' | 'resets' | 'audit' | 'webhooks';
+type AdminTab = 'overview' | 'orders' | 'support' | 'workspace' | 'resets' | 'audit' | 'webhooks';
 
 interface AdminConsoleProps {
   user: User | null;
@@ -107,7 +115,9 @@ export function AdminConsole({
   const [webhookEnv, setWebhookEnv] = useState<'sandbox' | 'production'>('sandbox');
   const [serverResets, setServerResets] = useState<HwidResetRequestRecord[]>([]);
   const [bankOrders, setBankOrders] = useState<BankOrderRecord[]>([]);
+  const [fulfillments, setFulfillments] = useState<AdminFulfillmentRecord[]>([]);
   const [workspace, setWorkspace] = useState<AdminWorkspaceSnapshot | null>(null);
+  const [supportTickets, setSupportTickets] = useState<SupportTicketRecord[]>([]);
 
   // Quick-Action License Generator state
   const [showKeyGen, setShowKeyGen] = useState(false);
@@ -127,13 +137,15 @@ export function AdminConsole({
   const refreshAll = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
-    const [ovRes, auditRes, hooksRes, resetsRes, bankRes, wsRes] = await Promise.allSettled([
+    const [ovRes, auditRes, hooksRes, resetsRes, bankRes, fulRes, wsRes, tktRes] = await Promise.allSettled([
       fetchAdminOverview(adminToken),
       fetchAdminSecurityAudit(adminToken),
       fetchAdminWebhooks(adminToken),
       fetchAdminHwidResets(adminToken),
       fetchAdminBankOrders(adminToken),
+      fetchAdminFulfillments(adminToken),
       isFirebaseAdmin ? loadAdminWorkspaceSnapshot() : Promise.resolve(null),
+      isFirebaseAdmin ? loadAllSupportTicketsAdmin() : Promise.resolve([]),
     ]);
 
     const errors: string[] = [];
@@ -158,13 +170,18 @@ export function AdminConsole({
 
     if (resetsRes.status === 'fulfilled') setServerResets(resetsRes.value.requests);
     if (bankRes.status === 'fulfilled') setBankOrders(bankRes.value.orders);
+    if (fulRes.status === 'fulfilled') setFulfillments(fulRes.value.fulfillments);
 
     if (isFirebaseAdmin) {
       if (wsRes.status === 'fulfilled' && wsRes.value) {
         setWorkspace(wsRes.value);
       }
+      if (tktRes.status === 'fulfilled') {
+        setSupportTickets(tktRes.value);
+      }
     } else {
       setWorkspace(null);
+      setSupportTickets([]);
     }
 
     if (errors.length > 0) {
@@ -333,8 +350,12 @@ export function AdminConsole({
     (serverResets.filter((r) => r.status === 'pending').length || 0) +
     (workspace?.resetRequests.filter((r) => r.status === 'pending').length || 0);
 
+  const openTicketCount = supportTickets.filter((t) => t.status === 'open').length;
+
   const navItems: Array<{ id: AdminTab; label: string; icon: typeof Server; badge?: number }> = [
     { id: 'overview', label: 'Overview & Health', icon: Server },
+    { id: 'orders', label: 'Orders & Refunds', icon: Building2, badge: pendingBankCount || undefined },
+    { id: 'support', label: 'Support Queue', icon: LifeBuoy, badge: openTicketCount || undefined },
     { id: 'workspace', label: 'Members & Licenses', icon: Users },
     { id: 'resets', label: 'HWID Reset Queue', icon: KeyRound, badge: pendingTotal || undefined },
     { id: 'audit', label: 'Security Audit', icon: Activity },
@@ -493,7 +514,7 @@ export function AdminConsole({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setTab('workspace')}
+                  onClick={() => setTab('orders')}
                   className="px-3 py-1.5 text-xs font-medium text-[#F3F5F8] bg-[#161C28] border border-white/[0.1] hover:bg-[#1F2738] rounded-md inline-flex items-center gap-1.5"
                 >
                   <Building2 className="w-3.5 h-3.5 text-[#14B87A]" />
@@ -669,6 +690,18 @@ export function AdminConsole({
                       { label: 'Stripe Webhook Secret', value: overview.readiness.stripeWebhookConfigured ? 'Configured' : 'Not Set', ok: overview.readiness.stripeWebhookConfigured },
                       { label: `Plaid ACH (${(overview.readiness.plaidEnv || 'sandbox').toUpperCase()})`, value: overview.readiness.plaidConfigured ? 'Active' : 'Not Set', ok: Boolean(overview.readiness.plaidConfigured) },
                       { label: 'Firebase Token Verifier', value: overview.readiness.firebaseAdminReady ? 'Ready' : 'Unavailable', ok: overview.readiness.firebaseAdminReady },
+                      {
+                        label: 'Server Firestore Persistence',
+                        value:
+                          overview.readiness.firestorePersistence === 'durable'
+                            ? overview.readiness.firestoreDegraded
+                              ? 'Degraded (Backoff)'
+                              : 'Durable (Firestore)'
+                            : 'Memory Fallback',
+                        ok:
+                          overview.readiness.firestorePersistence === 'durable' &&
+                          !overview.readiness.firestoreDegraded,
+                      },
                       { label: 'Persistent ADMIN_PASSCODE', value: overview.readiness.adminPasscodeConfigured ? 'Set in Env' : 'Setup Claimed / Unset', ok: overview.readiness.adminPasscodeConfigured },
                     ].map((row) => (
                       <div key={row.label} className="py-2 flex items-center justify-between gap-2">
@@ -701,7 +734,44 @@ export function AdminConsole({
                 </section>
               </div>
             )}
+
+            <AdminProviderHealthPanel adminToken={adminToken} onNotify={onNotify} />
+
+            <AdminAnnouncementEditor
+              isFirebaseAdmin={isFirebaseAdmin}
+              adminEmail={user?.email || adminSession?.label || 'admin@maximefx.com'}
+              onNotify={onNotify}
+            />
           </div>
+        )}
+
+        {/* Member Support Reply Queue */}
+        {tab === 'support' && (
+          <AdminSupportQueue
+            tickets={supportTickets}
+            isFirebaseAdmin={isFirebaseAdmin}
+            reviewerEmail={user?.email || adminSession?.label || 'admin@maximefx.com'}
+            onRefresh={refreshAll}
+            onConnectFirebaseAdmin={onConnectFirebaseAdmin}
+            onNotify={onNotify}
+          />
+        )}
+
+        {/* Customer & Order Management (Revoke / Refund) */}
+        {tab === 'orders' && (
+          <AdminCustomerOrdersPanel
+            workspace={workspace}
+            fulfillments={fulfillments}
+            bankOrders={bankOrders}
+            adminToken={adminToken}
+            isFirebaseAdmin={isFirebaseAdmin}
+            onConfirmManualBank={async (orderId) => {
+              const target = bankOrders.find((b) => b.id === orderId);
+              if (target) await handleConfirmManualBank(target);
+            }}
+            onRefresh={refreshAll}
+            onNotify={onNotify}
+          />
         )}
 
         {/* Members & Licenses (Firestore + Server Bank/ACH Orders) */}
@@ -1201,6 +1271,7 @@ export function AdminConsole({
                 webhookConfigured={webhookConfigured}
                 environment={webhookEnv}
                 loading={loading}
+                adminToken={adminToken}
                 onRefresh={refreshAll}
                 onNotify={onNotify}
               />

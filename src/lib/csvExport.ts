@@ -142,6 +142,104 @@ export function exportOrdersCsv(orders: OrderRecord[]): void {
   );
 }
 
+export interface AdminExportOrderRow {
+  id: string;
+  receiptRef: string;
+  ownerEmail: string;
+  billingName: string;
+  itemsSummary: string;
+  totalCents: number;
+  paymentMethod: string;
+  paymentStatus: string;
+  last4: string;
+  createdAtIso: string;
+  refundReason?: string;
+  gatewayRefundId?: string;
+}
+
+const ADMIN_ORDER_HEADERS = [
+  'Order ID',
+  'Receipt Ref',
+  'Customer Email',
+  'Billing Name',
+  'Items',
+  'Amount (USD)',
+  'Gateway',
+  'Status',
+  'Last 4',
+  'Created At',
+  'Refund Reason',
+  'Gateway Refund ID',
+];
+
+function adminOrderRows(rows: AdminExportOrderRow[]): unknown[][] {
+  return rows.map((r) => [
+    r.id,
+    r.receiptRef,
+    r.ownerEmail,
+    r.billingName,
+    r.itemsSummary,
+    Number((r.totalCents / 100).toFixed(2)),
+    r.paymentMethod,
+    r.paymentStatus,
+    r.last4,
+    r.createdAtIso,
+    r.refundReason || '',
+    r.gatewayRefundId || '',
+  ]);
+}
+
+const ADMIN_LICENSE_HEADERS = [
+  'License ID',
+  'Order ID',
+  'Owner ID',
+  'Product Name',
+  'Plan Type',
+  'Status',
+  'License Key (Masked)',
+  'Seats Used',
+  'Seat Limit',
+  'Expires At',
+  'Created At',
+];
+
+function adminLicenseRows(licenses: LicenseRecord[]): unknown[][] {
+  return licenses.map((l) => [
+    l.id,
+    l.orderId,
+    l.ownerId,
+    l.productName,
+    l.planType,
+    l.status,
+    maskLicenseKey(l.licenseKey),
+    l.activations.length,
+    l.seatLimit,
+    formatFirestoreDate(l.expiresAt),
+    formatFirestoreDate(l.createdAt),
+  ]);
+}
+
+export function exportAdminOrdersCsv(rows: AdminExportOrderRow[]): void {
+  const stamp = new Date().toISOString().slice(0, 10);
+  downloadCsv(`maximefx-admin-orders-${stamp}.csv`, ADMIN_ORDER_HEADERS, adminOrderRows(rows));
+}
+
+export function exportAdminLicensesCsv(licenses: LicenseRecord[]): void {
+  const stamp = new Date().toISOString().slice(0, 10);
+  downloadCsv(`maximefx-admin-licenses-${stamp}.csv`, ADMIN_LICENSE_HEADERS, adminLicenseRows(licenses));
+}
+
+export function exportAdminOrdersAndLicensesXlsx(
+  orders: AdminExportOrderRow[],
+  licenses: LicenseRecord[],
+): void {
+  const stamp = new Date().toISOString().slice(0, 10);
+  downloadExcelXlsx(`maximefx-orders-licenses-${stamp}.xlsx`, [
+    { name: 'Orders', headers: ADMIN_ORDER_HEADERS, rows: adminOrderRows(orders) },
+    { name: 'Licenses', headers: ADMIN_LICENSE_HEADERS, rows: adminLicenseRows(licenses) },
+  ]);
+}
+
 export type AuditExportFormat = 'csv' | 'json' | 'xlsx';
 
 const AUDIT_UNIFIED_HEADERS = [

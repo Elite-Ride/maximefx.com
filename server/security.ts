@@ -30,7 +30,11 @@ export interface SecurityAuditEntry {
     | 'admin.login_failed'
     | 'admin.logout'
     | 'admin.license_generated'
+    | 'admin.license_revoked'
+    | 'admin.license_reinstated'
+    | 'admin.order_refunded'
     | 'admin.manual_bank_confirmed'
+    | 'admin.webhook_replayed'
     | 'stripe.checkout_created'
     | 'plaid.link_created'
     | 'plaid.transfer_authorized'
@@ -47,6 +51,13 @@ export interface SecurityAuditEntry {
 
 const MAX_AUDIT_ENTRIES = 250;
 const auditLog: SecurityAuditEntry[] = [];
+let auditPersistenceListener: ((entry: SecurityAuditEntry) => void) | null = null;
+
+export function setSecurityAuditPersistenceListener(
+  listener: ((entry: SecurityAuditEntry) => void) | null,
+): void {
+  auditPersistenceListener = listener;
+}
 
 const failureTracker = new Map<string, number[]>();
 const FAILURE_WINDOW_MS = 10 * 60 * 1000;
@@ -133,6 +144,13 @@ export function recordSecurityEvent(params: {
   if (auditLog.length > MAX_AUDIT_ENTRIES) {
     auditLog.length = MAX_AUDIT_ENTRIES;
   }
+  if (auditPersistenceListener) {
+    try {
+      auditPersistenceListener(entry);
+    } catch {
+      // Persistence hook must never break request handling
+    }
+  }
 
   // Flag suspicious repeated failures per IP in memory (no secrets logged)
   if (
@@ -161,6 +179,13 @@ export function recordSecurityEvent(params: {
       auditLog.unshift(alertEntry);
       if (auditLog.length > MAX_AUDIT_ENTRIES) {
         auditLog.length = MAX_AUDIT_ENTRIES;
+      }
+      if (auditPersistenceListener) {
+        try {
+          auditPersistenceListener(alertEntry);
+        } catch {
+          // ignore
+        }
       }
       console.warn(`[Security] Velocity alert: ${alertEntry.detail} on ${alertEntry.route} (${alertEntry.ip})`);
     }

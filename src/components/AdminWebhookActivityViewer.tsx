@@ -5,13 +5,14 @@ import {
   ChevronUp,
   Copy,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
   ShieldCheck,
   Webhook,
 } from 'lucide-react';
 import { formatCurrencyCents } from '../shared/catalog';
-import type { WebhookInspectorEvent } from '../lib/api';
+import { replayAdminWebhook, type WebhookInspectorEvent } from '../lib/api';
 import { copyTextSafe } from '../lib/safeUtils';
 
 type WebhookProvider = 'whop' | 'stripe' | 'plaid' | 'other';
@@ -66,6 +67,7 @@ interface AdminWebhookActivityViewerProps {
   webhookConfigured: boolean;
   environment: 'sandbox' | 'production';
   loading: boolean;
+  adminToken?: string | null;
   onRefresh: () => void | Promise<void>;
   onNotify: (text: string) => void;
 }
@@ -75,6 +77,7 @@ export function AdminWebhookActivityViewer({
   webhookConfigured,
   environment,
   loading,
+  adminToken = null,
   onRefresh,
   onNotify,
 }: AdminWebhookActivityViewerProps) {
@@ -84,6 +87,7 @@ export function AdminWebhookActivityViewer({
   const [autoRefresh, setAutoRefresh] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [replayingId, setReplayingId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!autoRefresh) return;
@@ -142,6 +146,19 @@ export function AdminWebhookActivityViewer({
       }, 2000);
     } else {
       onNotify('Clipboard unavailable — select and copy payload manually.');
+    }
+  };
+
+  const handleReplay = async (ev: WebhookInspectorEvent) => {
+    setReplayingId(ev.webhookId);
+    try {
+      const resp = await replayAdminWebhook(adminToken, ev.webhookId);
+      onNotify(resp.message);
+      await onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to replay webhook event.');
+    } finally {
+      setReplayingId(null);
     }
   };
 
@@ -352,23 +369,34 @@ export function AdminWebhookActivityViewer({
                           <span>Status: {ev.status}</span>
                           {ev.substatus && <span>Substatus: {ev.substatus}</span>}
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyPayload(ev)}
-                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-sans font-medium text-[#D6DCE6] bg-[#111620] border border-white/[0.1] rounded hover:border-white/[0.2]"
-                        >
-                          {isCopied ? (
-                            <>
-                              <Check className="w-3 h-3 text-[#14B87A]" />
-                              Copied
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3 h-3" />
-                              Copy JSON
-                            </>
-                          )}
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={replayingId === ev.webhookId}
+                            onClick={() => void handleReplay(ev)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-sans font-medium text-[#14B87A] bg-[#14B87A]/10 border border-[#14B87A]/35 rounded hover:bg-[#14B87A]/20 disabled:opacity-50 cursor-pointer"
+                          >
+                            <RotateCcw className={`w-3 h-3 ${replayingId === ev.webhookId ? 'animate-spin' : ''}`} />
+                            {replayingId === ev.webhookId ? 'Replaying...' : 'Replay Event'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyPayload(ev)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-sans font-medium text-[#D6DCE6] bg-[#111620] border border-white/[0.1] rounded hover:border-white/[0.2] cursor-pointer"
+                          >
+                            {isCopied ? (
+                              <>
+                                <Check className="w-3 h-3 text-[#14B87A]" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                Copy JSON
+                              </>
+                            )}
+                          </button>
+                        </div>
                       </div>
                       <pre className="p-3 bg-[#0B0E14] border border-white/[0.08] rounded font-mono text-[11px] text-[#B5BECC] overflow-x-auto max-h-72 leading-relaxed">
                         {JSON.stringify(ev.payload, null, 2)}

@@ -13,9 +13,11 @@ import {
   FileSpreadsheet,
   KeyRound,
   LayoutGrid,
+  LifeBuoy,
   LineChart,
   Loader2,
   LogOut,
+  Printer,
   Receipt,
   RefreshCw,
   SlidersHorizontal,
@@ -58,6 +60,7 @@ import {
   type AuditExportFormat,
 } from '../lib/csvExport';
 import { copyTextSafe } from '../lib/safeUtils';
+import { printOrderInvoiceReceipt } from '../lib/invoiceReceipt';
 import {
   dispatchLifecycleEventToEndpoints,
   maskLicenseKeyForWebhook,
@@ -83,6 +86,7 @@ import { WebhookInspectorPanel } from './WebhookInspectorPanel';
 import { WebhookEndpointsPanel } from './WebhookEndpointsPanel';
 import { SystemBenchmarkWidget } from './SystemBenchmarkWidget';
 import { GettingStartedChecklist } from './GettingStartedChecklist';
+import { MemberSupportPanel } from './MemberSupportPanel';
 
 interface MemberDashboardProps {
   user: User;
@@ -112,15 +116,34 @@ interface MemberDashboardProps {
   onRequireSignIn: () => Promise<User | null>;
 }
 
-const NAV_ITEMS: { id: DashboardTab; label: string; icon: typeof LayoutGrid }[] = [
-  { id: 'overview', label: 'Overview', icon: LayoutGrid },
-  { id: 'software', label: 'Downloads', icon: Download },
-  { id: 'indicators', label: 'MT4 Indicators', icon: SlidersHorizontal },
-  { id: 'licenses', label: 'License Keys', icon: KeyRound },
-  { id: 'markets', label: 'Live Markets', icon: LineChart },
-  { id: 'calculator', label: 'Risk Calculator', icon: Calculator },
-  { id: 'webhooks', label: 'Webhooks', icon: Webhook },
-  { id: 'billing', label: 'Billing', icon: Receipt },
+const NAV_GROUPS: {
+  label: string;
+  items: { id: DashboardTab; label: string; icon: typeof LayoutGrid }[];
+}[] = [
+  {
+    label: 'Workspace',
+    items: [
+      { id: 'overview', label: 'Overview', icon: LayoutGrid },
+      { id: 'software', label: 'Downloads', icon: Download },
+      { id: 'indicators', label: 'MT4 Indicators', icon: SlidersHorizontal },
+      { id: 'licenses', label: 'License Keys', icon: KeyRound },
+    ],
+  },
+  {
+    label: 'Tools',
+    items: [
+      { id: 'markets', label: 'Live Markets', icon: LineChart },
+      { id: 'calculator', label: 'Risk Calculator', icon: Calculator },
+    ],
+  },
+  {
+    label: 'Account',
+    items: [
+      { id: 'billing', label: 'Billing & Receipts', icon: Receipt },
+      { id: 'support', label: 'Support Tickets', icon: LifeBuoy },
+      { id: 'webhooks', label: 'Webhooks', icon: Webhook },
+    ],
+  },
 ];
 
 function maskKey(key: string): string {
@@ -480,21 +503,28 @@ export function MemberDashboard({
             </p>
           </div>
 
-          <nav className="flex lg:flex-col gap-1 overflow-x-auto pb-2 lg:pb-0">
-            {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setTab(id)}
-                className={`flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 text-left ${
-                  tab === id
-                    ? 'bg-[#161C28] text-[#F3F5F8]'
-                    : 'text-[#8E98A8] hover:text-[#F3F5F8] hover:bg-white/[0.03]'
-                }`}
-              >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span>{label}</span>
-              </button>
+          <nav className="flex lg:flex-col gap-3 overflow-x-auto pb-2 lg:pb-0">
+            {NAV_GROUPS.map((group) => (
+              <div key={group.label} className="flex lg:flex-col gap-1 shrink-0">
+                <div className="hidden lg:block px-3 pb-1 text-[10px] font-mono uppercase tracking-[0.14em] text-[#5F6978]">
+                  {group.label}
+                </div>
+                {group.items.map(({ id, label, icon: Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setTab(id)}
+                    className={`flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 text-left cursor-pointer ${
+                      tab === id
+                        ? 'bg-[#161C28] text-[#F3F5F8]'
+                        : 'text-[#8E98A8] hover:text-[#F3F5F8] hover:bg-white/[0.03]'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
             ))}
           </nav>
         </div>
@@ -1380,6 +1410,13 @@ export function MemberDashboard({
           </div>
         )}
 
+        {tab === 'support' && (
+          <MemberSupportPanel
+            user={user}
+            onNotify={(text) => showNotice('ok', text)}
+          />
+        )}
+
         {tab === 'billing' && (
           <div className="space-y-6">
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -1482,6 +1519,7 @@ export function MemberDashboard({
                         <th className="py-3 px-4">Payment</th>
                         <th className="py-3 px-4">Date</th>
                         <th className="py-3 px-4 text-right">Amount</th>
+                        <th className="py-3 px-4 text-right">Invoice</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/[0.06] text-sm">
@@ -1500,13 +1538,31 @@ export function MemberDashboard({
                                 ? 'Stripe'
                                 : `Card •••• ${order.last4}`}
                             <span aria-hidden="true"> · </span>
-                            Paid
+                            <span className={order.paymentStatus === 'refunded' ? 'text-[#E05260]' : 'text-[#14B87A]'}>
+                              {order.paymentStatus === 'refunded' ? 'Refunded' : 'Paid'}
+                            </span>
                           </td>
                           <td className="py-3.5 px-4 text-xs text-[#8E98A8] whitespace-nowrap">
                             {formatFirestoreDate(order.createdAt)}
                           </td>
                           <td className="py-3.5 px-4 text-right font-mono tabular-nums text-[#F3F5F8] whitespace-nowrap">
                             {formatCurrencyCents(order.totalCents)}
+                          </td>
+                          <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                printOrderInvoiceReceipt({
+                                  order,
+                                  customerEmail: user.email || 'member@maximefx.com',
+                                  licenses,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 border border-white/[0.12] bg-[#0B0E14] px-2 py-1 text-[11px] font-medium text-[#D6DCE6] hover:border-[#14B87A] hover:text-white rounded cursor-pointer"
+                            >
+                              <Printer className="w-3 h-3" />
+                              Print
+                            </button>
                           </td>
                         </tr>
                       ))}
