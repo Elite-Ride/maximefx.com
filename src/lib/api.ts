@@ -1716,3 +1716,44 @@ export async function replayAdminWebhook(
   };
 }
 
+export interface AdminLicenseVerifyResult {
+  ok: boolean;
+  formatValid: boolean;
+  found: boolean;
+  source?: 'firestore' | 'server_fulfillment';
+  signatureValid: boolean;
+  message?: string;
+  license?: {
+    id: string;
+    ownerId: string;
+    orderId: string;
+    productId: string;
+    productName: string;
+    planType: string;
+    licenseKey: string;
+    status: string;
+    seatLimit: number;
+    activations: string[];
+    expiresAt: string;
+  };
+}
+
+export async function verifyAdminLicenseKey(
+  adminToken: string | null,
+  licenseKey: string,
+): Promise<AdminLicenseVerifyResult> {
+  const res = await fetchAdminAuthed('/api/admin/licenses/verify-key', adminToken, {
+    method: 'POST',
+    body: JSON.stringify({ licenseKey }),
+  });
+  const data = await parseJsonSafe<AdminLicenseVerifyResult & { error?: string }>(
+    res,
+    'Unable to verify license key.',
+  );
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to verify license key.');
+  }
+  return data;
+}
+
+

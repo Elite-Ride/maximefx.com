@@ -186,7 +186,7 @@ export interface WebhookTestDeliveryResult {
   deliveredAt: string;
 }
 
-export type AppView = 'store' | 'dashboard' | 'admin';
+export type AppView = 'store' | 'dashboard' | 'admin' | 'privacy' | 'terms' | 'refund' | 'risk';
 export type DashboardTab =
   | 'overview'
   | 'software'
@@ -245,6 +245,30 @@ export interface AnnouncementBannerConfig {
   ctaLabel?: string;
   ctaTarget?: 'software' | 'pricing-comparison' | 'indicators' | 'faq';
   tone: 'emerald' | 'amber' | 'neutral';
+  updatedBy: string;
+  updatedAt?: unknown;
+}
+
+export interface ProductReviewRecord {
+  id: string;
+  productId: string;
+  ownerId: string;
+  authorName: string;
+  rating: number;
+  title: string;
+  body: string;
+  verifiedBuyer: boolean;
+  orderId?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface CatalogOverrideRecord {
+  productId: string;
+  lifetimePriceCents: number;
+  monthlyPriceCents: number;
+  promoBadge?: string;
+  featuredOverride?: boolean;
   updatedBy: string;
   updatedAt?: unknown;
 }

@@ -63,6 +63,7 @@ import {
 } from './plaidService.ts';
 import {
   deletePromoCodeDoc,
+  findLicenseByKeyDoc,
   getBankOrderByTransferIdDoc,
   getBankOrderDoc,
   getFulfillmentByOrderIdDoc,
@@ -75,6 +76,7 @@ import {
   initServerFirestore,
   listAllFulfillmentDocs,
   listBankOrderDocs,
+  listCatalogOverrideDocs,
   listFulfillmentsForUserDocs,
   listPromoCodeDocs,
   listRefundedRefsForUserDoc,
@@ -90,6 +92,7 @@ import {
   setPlaidCursorDoc,
   updateLicenseStatusDoc,
   updateOrderRefundInFirestore,
+  type PersistedCatalogOverride,
   type PersistedPromoCode,
 } from './firestoreRepo.ts';
 
@@ -1189,7 +1192,10 @@ const indicatorDownloadSchema = z.object({
   planType: z.enum(['starter_trial', 'monthly', 'lifetime']),
 });
 
-function buildPriceLineItems(items: z.infer<typeof cartItemSchema>[]) {
+function buildPriceLineItems(
+  items: z.infer<typeof cartItemSchema>[],
+  overrides?: Record<string, PersistedCatalogOverride>,
+) {
   const resolved: {
     productId: string;
     productName: string;
@@ -1202,8 +1208,16 @@ function buildPriceLineItems(items: z.infer<typeof cartItemSchema>[]) {
   for (const item of items) {
     const product = SOFTWARE_CATALOG.find((p) => p.id === item.productId);
     if (product) {
-      const unitPriceCents =
-        item.planType === 'lifetime' ? product.lifetimePriceCents : product.monthlyPriceCents;
+      const ov = overrides?.[product.id];
+      const lifetimeCents =
+        ov && Number.isFinite(ov.lifetimePriceCents) && ov.lifetimePriceCents >= 100
+          ? Math.round(ov.lifetimePriceCents)
+          : product.lifetimePriceCents;
+      const monthlyCents =
+        ov && Number.isFinite(ov.monthlyPriceCents) && ov.monthlyPriceCents >= 100
+          ? Math.round(ov.monthlyPriceCents)
+          : product.monthlyPriceCents;
+      const unitPriceCents = item.planType === 'lifetime' ? lifetimeCents : monthlyCents;
       const seatLimit =
         item.planType === 'lifetime' ? product.seatLimitLifetime : product.seatLimitMonthly;
       resolved.push({
@@ -4398,6 +4412,111 @@ export function createApiApp(): express.Express {
     });
   });
 
+  // Self-service admin license key diagnostic & HMAC signature verifier
+  app.post('/api/admin/licenses/verify-key', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const rawKey = typeof req.body?.licenseKey === 'string' ? req.body.licenseKey.trim().toUpperCase() : '';
+    const formatValid = /^(MFX|MRDN)-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(rawKey);
+    if (!formatValid) {
+      res.status(400).json({
+        ok: false,
+        formatValid: false,
+        found: false,
+        signatureValid: false,
+        error: 'Invalid license key format. Expected MFX-XXXX-XXXX-XXXX or MRDN-XXXX-XXXX-XXXX.',
+      });
+      return;
+    }
+
+    const doc = await findLicenseByKeyDoc(rawKey);
+    let fallbackLic: {
+      id: string;
+      ownerId: string;
+      orderId: string;
+      productId: string;
+      productName: string;
+      planType: string;
+      licenseKey: string;
+      keySignature: string;
+      seatLimit: number;
+      status: string;
+      expiresAt: string;
+      activations: string[];
+    } | null = null;
+
+    if (!doc) {
+      for (const ful of fulfillmentsByRef.values()) {
+        const hit = ful.licenses.find((l) => l.licenseKey.toUpperCase() === rawKey);
+        if (hit) {
+          fallbackLic = {
+            id: hit.id,
+            ownerId: ful.order.ownerId,
+            orderId: hit.orderId,
+            productId: hit.productId,
+            productName: hit.productName,
+            planType: hit.planType,
+            licenseKey: hit.licenseKey,
+            keySignature: hit.keySignature,
+            seatLimit: hit.seatLimit,
+            status: ful.order.paymentStatus === 'refunded' ? 'revoked' : 'active',
+            expiresAt: hit.expiresAt,
+            activations: [],
+          };
+          break;
+        }
+      }
+    }
+
+    const rec = doc || fallbackLic;
+    if (!rec) {
+      res.json({
+        ok: true,
+        formatValid: true,
+        found: false,
+        signatureValid: false,
+        licenseKey: rawKey,
+        message: 'Key matches the valid format, but no matching record was found in Firestore or server fulfillments.',
+      });
+      return;
+    }
+
+    const ownerId = String(rec.ownerId || '');
+    const productId = String(rec.productId || '');
+    const planType = String(rec.planType || '');
+    const keySignature = String(rec.keySignature || '');
+    const signatureValid =
+      Boolean(ownerId && productId && planType && keySignature) &&
+      verifyLicenseSignature({
+        uid: ownerId,
+        productId,
+        licenseKey: rawKey,
+        planType,
+        keySignature,
+      });
+
+    res.json({
+      ok: true,
+      formatValid: true,
+      found: true,
+      source: doc ? 'firestore' : 'server_fulfillment',
+      signatureValid,
+      license: {
+        id: String(rec.id || ''),
+        ownerId,
+        orderId: String(rec.orderId || ''),
+        productId,
+        productName: String(rec.productName || ''),
+        planType,
+        licenseKey: rawKey,
+        status: String(rec.status || 'unknown'),
+        seatLimit: Number(rec.seatLimit || 1),
+        activations: Array.isArray(rec.activations) ? rec.activations.map(String) : [],
+        expiresAt: String(rec.expiresAt || ''),
+      },
+    });
+  });
+
   app.get('/api/admin/hwid-resets', async (req: Request, res: Response) => {
     const admin = await verifyAdminAccess(req, res);
     if (!admin) return;
@@ -4869,7 +4988,8 @@ export function createApiApp(): express.Express {
     }
     let summary;
     try {
-      summary = buildPriceLineItems(parsed.data.items);
+      const overrides = await listCatalogOverrideDocs();
+      summary = buildPriceLineItems(parsed.data.items, overrides);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid cart items.' });
       return;
@@ -5040,7 +5160,8 @@ export function createApiApp(): express.Express {
 
     let summary;
     try {
-      summary = buildPriceLineItems(parsed.data.items);
+      const overrides = await listCatalogOverrideDocs();
+      summary = buildPriceLineItems(parsed.data.items, overrides);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid cart items.' });
       return;
@@ -5341,7 +5462,8 @@ export function createApiApp(): express.Express {
     }
     let summary;
     try {
-      summary = buildPriceLineItems(parsed.data.items);
+      const overrides = await listCatalogOverrideDocs();
+      summary = buildPriceLineItems(parsed.data.items, overrides);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid cart items.' });
       return;
@@ -5428,7 +5550,8 @@ export function createApiApp(): express.Express {
 
     let summary;
     try {
-      summary = buildPriceLineItems(parsed.data.items);
+      const overrides = await listCatalogOverrideDocs();
+      summary = buildPriceLineItems(parsed.data.items, overrides);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid product.' });
       return;

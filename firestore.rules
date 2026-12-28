@@ -248,6 +248,32 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidProductReview(data) {
+      return data.id is string && isValidId(data.id) &&
+        data.productId is string && data.productId.size() >= 1 && data.productId.size() <= 64 &&
+        data.productId.matches('^[a-z0-9\\-]+$') &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 60 &&
+        data.rating is int && data.rating >= 1 && data.rating <= 5 &&
+        data.title is string && data.title.size() >= 3 && data.title.size() <= 100 &&
+        data.body is string && data.body.size() >= 12 && data.body.size() <= 1200 &&
+        data.verifiedBuyer is bool &&
+        (!('orderId' in data) || (data.orderId is string && isValidId(data.orderId))) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCatalogOverride(data) {
+      return data.productId is string && data.productId.size() >= 1 && data.productId.size() <= 64 &&
+        data.productId.matches('^[a-z0-9\\-]+$') &&
+        data.lifetimePriceCents is int && data.lifetimePriceCents >= 100 && data.lifetimePriceCents <= 10000000 &&
+        data.monthlyPriceCents is int && data.monthlyPriceCents >= 100 && data.monthlyPriceCents <= 1000000 &&
+        (!('promoBadge' in data) || (data.promoBadge is string && data.promoBadge.size() <= 32)) &&
+        (!('featuredOverride' in data) || data.featuredOverride is bool) &&
+        data.updatedBy is string && data.updatedBy.size() <= 254 &&
+        data.updatedAt is timestamp;
+    }
+
     match /admins/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list, create, update, delete: if false;
@@ -293,7 +319,7 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if false;
+      allow delete: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
     }
 
     match /orders/{orderId} {
@@ -696,6 +722,55 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
 
       allow delete: if false;
+    }
+
+    match /productReviews/{reviewId} {
+      allow read: if true;
+
+      allow create: if isVerified() &&
+        isValidId(reviewId) &&
+        incoming().id == reviewId &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().keys().hasAll(['id', 'productId', 'ownerId', 'authorName', 'rating', 'title', 'body', 'verifiedBuyer', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'productId', 'ownerId', 'authorName', 'rating', 'title', 'body', 'verifiedBuyer', 'orderId', 'createdAt', 'updatedAt']) &&
+        isValidProductReview(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().verifiedBuyer == false ||
+          (
+            'orderId' in incoming() &&
+            get(/databases/$(database)/documents/orders/$(incoming().orderId)).data.ownerId == request.auth.uid
+          )
+        );
+
+      allow update: if isVerified() &&
+        isValidId(reviewId) &&
+        isValidProductReview(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().productId == existing().productId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().verifiedBuyer == existing().verifiedBuyer &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (isOwner(existing().ownerId) || isAdmin()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'title', 'body', 'authorName', 'updatedAt']);
+
+      allow delete: if isVerified() && isValidId(reviewId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    match /catalogOverrides/{productId} {
+      allow read: if true;
+
+      allow create, update: if isAdmin() &&
+        isValidId(productId) &&
+        incoming().productId == productId &&
+        incoming().keys().hasAll(['productId', 'lifetimePriceCents', 'monthlyPriceCents', 'updatedBy', 'updatedAt']) &&
+        incoming().keys().hasOnly(['productId', 'lifetimePriceCents', 'monthlyPriceCents', 'promoBadge', 'featuredOverride', 'updatedBy', 'updatedAt']) &&
+        isValidCatalogOverride(incoming()) &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isAdmin() && isValidId(productId);
     }
   }
 }

@@ -22,7 +22,7 @@ import {
   dispatchLifecycleEventToEndpoints,
   maskLicenseKeyForWebhook,
 } from '../lib/webhookDispatcher';
-import type { CartItem, IssuedLicensePayload } from '../types';
+import type { CartItem, CatalogOverrideRecord, IssuedLicensePayload } from '../types';
 import { PlaidAchCheckout } from './PlaidAchCheckout';
 
 interface CartCheckoutDrawerProps {
@@ -30,6 +30,7 @@ interface CartCheckoutDrawerProps {
   authModalOpen?: boolean;
   onClose: () => void;
   items: CartItem[];
+  catalogOverrides?: Record<string, CatalogOverrideRecord>;
   onRemoveItem: (index: number) => void;
   onClearCart: () => void;
   user: User | null;
@@ -48,6 +49,7 @@ export function CartCheckoutDrawer({
   authModalOpen = false,
   onClose,
   items,
+  catalogOverrides,
   onRemoveItem,
   onClearCart,
   user,
@@ -165,8 +167,11 @@ export function CartCheckoutDrawer({
     .map((item, idx) => {
       const product = findAnyProductById(item.productId);
       if (!product) return null;
+      const ov = catalogOverrides?.[product.id];
       const unitCents =
-        item.planType === 'lifetime' ? product.lifetimePriceCents : product.monthlyPriceCents;
+        item.planType === 'lifetime'
+          ? (ov?.lifetimePriceCents ?? product.lifetimePriceCents)
+          : (ov?.monthlyPriceCents ?? product.monthlyPriceCents);
       return { item, idx, product, unitCents };
     })
     .filter((entry): entry is NonNullable<typeof entry> => entry !== null);

@@ -662,6 +662,40 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "enabled", "message", "tone", "updatedBy", "updatedAt"]
+    },
+    "productReview": {
+      "title": "Product Review",
+      "description": "Publicly readable software review and star rating submitted by verified members.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "rating": { "type": "number" },
+        "title": { "type": "string", "minLength": 3, "maxLength": 100 },
+        "body": { "type": "string", "minLength": 12, "maxLength": 1200 },
+        "verifiedBuyer": { "type": "boolean" },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "productId", "ownerId", "authorName", "rating", "title", "body", "verifiedBuyer", "createdAt", "updatedAt"]
+    },
+    "catalogOverride": {
+      "title": "Catalog Pricing & Badge Override",
+      "description": "Admin-managed storefront pricing and promotional badge override per product.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9\\-]+$" },
+        "lifetimePriceCents": { "type": "number" },
+        "monthlyPriceCents": { "type": "number" },
+        "promoBadge": { "type": "string", "maxLength": 32 },
+        "featuredOverride": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 254 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["productId", "lifetimePriceCents", "monthlyPriceCents", "updatedBy", "updatedAt"]
     }
   },
   "firestore": {
@@ -740,6 +774,14 @@
     "/siteConfig/{configId}": {
       "schema": { "$ref": "#/entities/announcementBanner" },
       "description": "Publicly readable storefront configuration (announcement banner) writable only by admins."
+    },
+    "/productReviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/productReview" },
+      "description": "Publicly readable product reviews and ratings; verified buyers validated against orders."
+    },
+    "/catalogOverrides/{productId}": {
+      "schema": { "$ref": "#/entities/catalogOverride" },
+      "description": "Publicly readable software catalog pricing and promo badge overrides managed by admins."
     }
   }
 }

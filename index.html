@@ -3,26 +3,103 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>MaximeFX — Trading Software for Stocks, Forex & Indices</title>
+    <title>MaximeFX — Trading Software for Stocks, Forex &amp; Indices</title>
     <meta
       name="description"
-      content="Downloadable desktop trading software for equities, forex, and global indices with live market feeds, Whop.com checkout, and automated license key generation."
+      content="Download desktop trading software and MT4 indicators for stocks, forex, and indices with live market feeds, instant licensing, and secure Stripe, Whop, or ACH checkout."
     />
-    <meta property="og:title" content="MaximeFX — Trading Software for Stocks, Forex & Indices" />
+    <meta name="robots" content="index, follow" />
+    <meta name="theme-color" content="#0B0E14" />
+
+    <!-- OpenGraph Social Cards -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="MaximeFX" />
+    <meta property="og:title" content="MaximeFX — Trading Software for Stocks, Forex &amp; Indices" />
     <meta
       property="og:description"
-      content="Downloadable desktop trading software for equities, forex, and global indices with live market feeds, Whop.com checkout, and automated license key generation."
+      content="Download desktop trading software and MT4 indicators for stocks, forex, and indices with live market feeds, instant licensing, and secure checkout."
     />
-    <link rel="icon" type="image/png" href="/assets/aistudio/Main_1x_3b8ee56e.png" />
     <meta property="og:image" content="/assets/aistudio/Main_1x_3b8ee56e.png" />
-    <meta property="og:type" content="website" />
+
+    <!-- Twitter / X Cards -->
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="MaximeFX — Trading Software for Stocks, Forex &amp; Indices" />
+    <meta
+      name="twitter:description"
+      content="Download desktop trading software and MT4 indicators for stocks, forex, and indices with live market feeds, instant licensing, and secure checkout."
+    />
+    <meta name="twitter:image" content="/assets/aistudio/Main_1x_3b8ee56e.png" />
+
+    <link rel="icon" type="image/png" href="/assets/aistudio/Main_1x_3b8ee56e.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap"
       rel="stylesheet"
     />
+
+    <!-- Schema.org Structured Data (JSON-LD) -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "Organization",
+            "name": "MaximeFX Trading Systems",
+            "url": "https://maximefx.com",
+            "logo": "/assets/aistudio/Main_1x_3b8ee56e.png",
+            "contactPoint": {
+              "@type": "ContactPoint",
+              "email": "maxblanc4577@gmail.com",
+              "contactType": "customer support"
+            }
+          },
+          {
+            "@type": "SoftwareApplication",
+            "name": "MaximeFX Trading Suite",
+            "applicationCategory": "FinanceApplication",
+            "operatingSystem": "Windows 11, macOS 13+, Linux (Ubuntu 22.04+)",
+            "description": "Desktop trading software, MT4 indicator packages, automated HMAC-signed licensing, and live market analytics for stocks, forex, and global indices.",
+            "offers": {
+              "@type": "AggregateOffer",
+              "priceCurrency": "USD",
+              "lowPrice": "49",
+              "highPrice": "199",
+              "offerCount": "6"
+            }
+          },
+          {
+            "@type": "FAQPage",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "What is the difference between Monthly and Lifetime plans?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Monthly plans include 1 workstation seat (3 for the Full Desk Bundle) with ongoing updates while subscribed. Lifetime plans are a one-time payment with up to 3–5 seats and perpetual license access."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Which payment methods are supported?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "MaximeFX supports Stripe Checkout, Whop.com, Plaid ACH US bank debit, and manual bank wire transfers. ACH and bank wire licenses are released automatically upon settlement."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Can I reset my hardware binding if I switch computers?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. Members can self-reset bound workstation HWIDs from the License Keys tab every 24 hours, or submit an early reset approval request to support."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
   </head>
   <body class="bg-[#0B0E14] text-[#F3F5F8] antialiased selection:bg-[#14B87A]/30 selection:text-[#F3F5F8]">
     <div id="root"></div>

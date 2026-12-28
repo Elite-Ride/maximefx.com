@@ -1,20 +1,22 @@
 import { Check, Minus, ShieldCheck } from 'lucide-react';
-import { SOFTWARE_CATALOG, formatCurrencyCents } from '../shared/catalog';
+import { SOFTWARE_CATALOG, formatCurrencyCents, type SoftwareProduct } from '../shared/catalog';
 
 interface PlanComparisonSectionProps {
+  products?: SoftwareProduct[];
   onSelectStarter: () => void;
   onSelectMonthly: () => void;
   onSelectLifetime: () => void;
 }
 
 export function PlanComparisonSection({
+  products = SOFTWARE_CATALOG,
   onSelectStarter,
   onSelectMonthly,
   onSelectLifetime,
 }: PlanComparisonSectionProps) {
-  const sampleProduct = SOFTWARE_CATALOG[0];
-  const minMonthly = Math.min(...SOFTWARE_CATALOG.map((p) => p.monthlyPriceCents));
-  const minLifetime = Math.min(...SOFTWARE_CATALOG.map((p) => p.lifetimePriceCents));
+  const sampleProduct = products[0] || SOFTWARE_CATALOG[0];
+  const minMonthly = Math.min(...products.map((p) => p.monthlyPriceCents));
+  const minLifetime = Math.min(...products.map((p) => p.lifetimePriceCents));
   const breakEvenMonths = sampleProduct
     ? Math.ceil(sampleProduct.lifetimePriceCents / sampleProduct.monthlyPriceCents)
     : 5;

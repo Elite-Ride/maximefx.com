@@ -9,7 +9,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Activity, Calculator, Check, Download, ListOrdered, Loader2, RefreshCw, X } from 'lucide-react';
+import { Activity, Calculator, Check, Download, ListOrdered, Loader2, RefreshCw, Star, X } from 'lucide-react';
 import {
   MARKET_SYMBOLS,
   formatCurrencyCents,
@@ -19,7 +19,7 @@ import {
 } from '../shared/catalog';
 import { fetchMarketChart, fetchMarketQuotes } from '../lib/api';
 import { downloadCsv } from '../lib/csvExport';
-import type { CandlePoint, ChartTimeframe, MarketQuote } from '../types';
+import type { CandlePoint, ChartTimeframe, MarketQuote, ProductReviewRecord } from '../types';
 import { SoftwareVisual } from './SoftwareVisual';
 import { MiniCandlestickChart } from './MiniCandlestickChart';
 import { PositionRiskCalculator } from './PositionRiskCalculator';
@@ -38,14 +38,16 @@ import {
 import type { CustomCsvDataset } from '../lib/customDataset';
 import { CustomCsvDatasetControl } from './CustomCsvDatasetControl';
 import { BacktestExecutionLogTab } from './BacktestExecutionLogTab';
+import { ProductReviewsSection } from './ProductReviewsSection';
 
 interface ProductDetailModalProps {
   product: SoftwareProduct;
   defaultPlan: BillingPlan;
-  initialTab?: 'overview' | 'execlog' | 'backtest' | 'calculator';
+  initialTab?: 'overview' | 'execlog' | 'backtest' | 'calculator' | 'reviews';
   onClose: () => void;
   onAddToCart: (item: { productId: string; planType: BillingPlan; platform: PlatformKey }) => void;
   onBuyNow: (item: { productId: string; planType: BillingPlan; platform: PlatformKey }) => void;
+  onReviewsChanged?: (productId: string, reviews: ProductReviewRecord[]) => void;
 }
 
 const PLATFORM_LABELS: Record<PlatformKey, string> = {
@@ -72,8 +74,9 @@ export function ProductDetailModal({
   onClose,
   onAddToCart,
   onBuyNow,
+  onReviewsChanged,
 }: ProductDetailModalProps) {
-  const [activeTab, setActiveTab] = useState<'overview' | 'execlog' | 'backtest' | 'calculator'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'overview' | 'execlog' | 'backtest' | 'calculator' | 'reviews'>(initialTab);
   const [calcQuotes, setCalcQuotes] = useState<MarketQuote[]>([]);
   const [calcLoading, setCalcLoading] = useState(false);
   const [calcError, setCalcError] = useState<string | null>(null);
@@ -398,6 +401,18 @@ export function ProductDetailModal({
                 <Calculator className="w-3.5 h-3.5" />
                 Position &amp; Risk Calculator
               </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('reviews')}
+                className={`pb-3 text-xs font-medium border-b-2 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                  activeTab === 'reviews'
+                    ? 'border-[#14B87A] text-[#F3F5F8]'
+                    : 'border-transparent text-[#8E98A8] hover:text-[#F3F5F8]'
+                }`}
+              >
+                <Star className="w-3.5 h-3.5" />
+                Reviews
+              </button>
             </div>
           </div>
 
@@ -650,6 +665,14 @@ export function ProductDetailModal({
                   </button>
                 </div>
               </div>
+            </div>
+          ) : activeTab === 'reviews' ? (
+            <div className="p-6">
+              <ProductReviewsSection
+                productId={product.id}
+                productName={product.name}
+                onReviewsChanged={onReviewsChanged}
+              />
             </div>
           ) : (
             <div className="p-6 space-y-5">

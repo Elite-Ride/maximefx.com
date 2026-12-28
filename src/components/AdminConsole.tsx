@@ -17,6 +17,7 @@ import {
   Search,
   Server,
   ShieldCheck,
+  Tag,
   Users,
   Webhook,
   X,
@@ -51,7 +52,10 @@ import { maskLicenseKey } from '../lib/csvExport';
 import { copyTextSafe } from '../lib/safeUtils';
 import type { IssuedLicensePayload, MemberAuditEvent, SupportTicketRecord } from '../types';
 import { AdminAnnouncementEditor } from './AdminAnnouncementEditor';
+import { AdminCatalogOverridesPanel } from './AdminCatalogOverridesPanel';
+import { AdminCustomerDirectory } from './AdminCustomerDirectory';
 import { AdminCustomerOrdersPanel } from './AdminCustomerOrdersPanel';
+import { AdminLicenseVerifierPanel } from './AdminLicenseVerifierPanel';
 import { AdminProviderHealthPanel } from './AdminProviderHealthPanel';
 import { AdminRevenueAnalytics } from './AdminRevenueAnalytics';
 import { AdminSupportQueue } from './AdminSupportQueue';
@@ -59,7 +63,16 @@ import { AdminWebhookActivityViewer } from './AdminWebhookActivityViewer';
 import { WebhookEndpointsPanel } from './WebhookEndpointsPanel';
 import { WebhookInspectorPanel } from './WebhookInspectorPanel';
 
-type AdminTab = 'overview' | 'orders' | 'support' | 'workspace' | 'resets' | 'audit' | 'webhooks';
+type AdminTab =
+  | 'overview'
+  | 'orders'
+  | 'customers'
+  | 'catalog'
+  | 'support'
+  | 'workspace'
+  | 'resets'
+  | 'audit'
+  | 'webhooks';
 
 interface AdminConsoleProps {
   user: User | null;
@@ -355,9 +368,11 @@ export function AdminConsole({
   const navItems: Array<{ id: AdminTab; label: string; icon: typeof Server; badge?: number }> = [
     { id: 'overview', label: 'Overview & Health', icon: Server },
     { id: 'orders', label: 'Orders & Refunds', icon: Building2, badge: pendingBankCount || undefined },
+    { id: 'customers', label: 'Customers & LTV', icon: Users },
+    { id: 'catalog', label: 'Catalog & Pricing', icon: Tag },
     { id: 'support', label: 'Support Queue', icon: LifeBuoy, badge: openTicketCount || undefined },
-    { id: 'workspace', label: 'Members & Licenses', icon: Users },
-    { id: 'resets', label: 'HWID Reset Queue', icon: KeyRound, badge: pendingTotal || undefined },
+    { id: 'workspace', label: 'Members & Licenses', icon: KeyRound },
+    { id: 'resets', label: 'HWID Reset Queue', icon: RefreshCw, badge: pendingTotal || undefined },
     { id: 'audit', label: 'Security Audit', icon: Activity },
     { id: 'webhooks', label: 'Webhooks', icon: Webhook },
   ];
@@ -737,12 +752,36 @@ export function AdminConsole({
 
             <AdminProviderHealthPanel adminToken={adminToken} onNotify={onNotify} />
 
+            <AdminLicenseVerifierPanel adminToken={adminToken} />
+
             <AdminAnnouncementEditor
               isFirebaseAdmin={isFirebaseAdmin}
               adminEmail={user?.email || adminSession?.label || 'admin@maximefx.com'}
               onNotify={onNotify}
             />
           </div>
+        )}
+
+        {/* Customer Directory & LTV */}
+        {tab === 'customers' && (
+          <AdminCustomerDirectory
+            users={workspace?.users || []}
+            orders={workspace?.orders || []}
+            licenses={workspace?.licenses || []}
+            supportTickets={supportTickets}
+            isFirebaseAdmin={isFirebaseAdmin}
+            onConnectFirebaseAdmin={onConnectFirebaseAdmin}
+          />
+        )}
+
+        {/* Catalog Pricing & Promo Badge Overrides */}
+        {tab === 'catalog' && (
+          <AdminCatalogOverridesPanel
+            isFirebaseAdmin={isFirebaseAdmin}
+            adminEmail={user?.email || adminSession?.label || 'admin@maximefx.com'}
+            onConnectFirebaseAdmin={onConnectFirebaseAdmin}
+            onNotify={onNotify}
+          />
         )}
 
         {/* Member Support Reply Queue */}

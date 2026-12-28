@@ -871,3 +871,54 @@ export async function incrementPromoRedemptionDoc(code: string): Promise<void> {
     handleRepoError('incrementPromoRedemptionDoc', err);
   }
 }
+
+export interface PersistedCatalogOverride {
+  productId: string;
+  lifetimePriceCents: number;
+  monthlyPriceCents: number;
+  promoBadge?: string;
+  featuredOverride?: boolean;
+  updatedBy?: string;
+}
+
+export async function listCatalogOverrideDocs(): Promise<Record<string, PersistedCatalogOverride>> {
+  const db = getReadyDb();
+  if (!db) return {};
+  try {
+    const snap = await db.collection('catalogOverrides').limit(50).get();
+    const map: Record<string, PersistedCatalogOverride> = {};
+    for (const d of snap.docs) {
+      const data = d.data() as PersistedCatalogOverride;
+      if (
+        data &&
+        typeof data.productId === 'string' &&
+        Number.isFinite(data.lifetimePriceCents) &&
+        Number.isFinite(data.monthlyPriceCents) &&
+        data.lifetimePriceCents >= 100 &&
+        data.monthlyPriceCents >= 100
+      ) {
+        map[data.productId] = data;
+      }
+    }
+    return map;
+  } catch (err) {
+    handleRepoError('listCatalogOverrideDocs', err);
+    return {};
+  }
+}
+
+export async function findLicenseByKeyDoc(licenseKey: string): Promise<Record<string, unknown> | null> {
+  const db = getReadyDb();
+  if (!db) return null;
+  try {
+    const snap = await db
+      .collection('licenses')
+      .where('licenseKey', '==', licenseKey.trim().toUpperCase())
+      .limit(1)
+      .get();
+    return snap.empty ? null : (snap.docs[0].data() as Record<string, unknown>);
+  } catch (err) {
+    handleRepoError('findLicenseByKeyDoc', err);
+    return null;
+  }
+}

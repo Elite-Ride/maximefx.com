@@ -274,7 +274,19 @@ export function PlaidAchCheckout({
               <strong className="font-mono text-[#F3F5F8]">{formatCurrencyCents(totalCents)}</strong>{' '}
               from the US bank account I link via Plaid. I understand my software licenses will be
               delivered only once the bank debit settles (typically 1–3 business days) and not while
-              Pending.
+              Pending. See our{' '}
+              <a
+                href="/privacy"
+                onClick={(e) => {
+                  e.preventDefault();
+                  window.history.pushState({}, document.title, '/privacy');
+                  window.dispatchEvent(new PopStateEvent('popstate'));
+                }}
+                className="text-[#14B87A] hover:underline underline-offset-2"
+              >
+                Privacy Policy
+              </a>
+              .
             </span>
           </label>
 

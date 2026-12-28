@@ -24,11 +24,13 @@ import {
 } from './api';
 import type {
   AnnouncementBannerConfig,
+  CatalogOverrideRecord,
   DownloadHistoryRecord,
   IssuedLicensePayload,
   LicenseRecord,
   OrderRecord,
   PriceAlertRecord,
+  ProductReviewRecord,
   SupportTicketCategory,
   SupportTicketRecord,
   SupportTicketStatus,
@@ -1356,6 +1358,189 @@ export async function saveAnnouncementBanner(params: {
     handleFirestoreError(error, OperationType.WRITE, 'siteConfig/announcement');
   }
 }
+
+// ─── Product Reviews & Ratings (Public Read / Verified Owner Write) ────────
+
+export async function loadAllProductReviews(): Promise<ProductReviewRecord[]> {
+  try {
+    const q = query(collection(db, 'productReviews'), limit(200));
+    const snap = await getDocs(q);
+    return sortByUpdatedDesc(snap.docs.map((d) => d.data() as ProductReviewRecord));
+  } catch {
+    return [];
+  }
+}
+
+export async function loadReviewsForProduct(productId: string): Promise<ProductReviewRecord[]> {
+  try {
+    const q = query(
+      collection(db, 'productReviews'),
+      where('productId', '==', productId),
+      limit(100),
+    );
+    const snap = await getDocs(q);
+    return sortByUpdatedDesc(snap.docs.map((d) => d.data() as ProductReviewRecord));
+  } catch {
+    return [];
+  }
+}
+
+export async function createProductReview(params: {
+  productId: string;
+  ownerId: string;
+  authorName: string;
+  rating: number;
+  title: string;
+  body: string;
+  verifiedBuyer: boolean;
+  orderId?: string;
+}): Promise<ProductReviewRecord> {
+  const id = makeSafeId('rev');
+  const cleanRating = Math.min(5, Math.max(1, Math.round(params.rating)));
+  const payload: Record<string, unknown> = {
+    id,
+    productId: params.productId,
+    ownerId: params.ownerId,
+    authorName: params.authorName.trim().slice(0, 60) || 'Verified Member',
+    rating: cleanRating,
+    title: params.title.trim().slice(0, 100),
+    body: params.body.trim().slice(0, 1200),
+    verifiedBuyer: Boolean(params.verifiedBuyer && params.orderId),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (params.verifiedBuyer && params.orderId) {
+    payload.orderId = params.orderId;
+  }
+  try {
+    await setDoc(doc(db, 'productReviews', id), payload);
+    return {
+      id,
+      productId: params.productId,
+      ownerId: params.ownerId,
+      authorName: payload.authorName as string,
+      rating: cleanRating,
+      title: payload.title as string,
+      body: payload.body as string,
+      verifiedBuyer: payload.verifiedBuyer as boolean,
+      ...(payload.orderId ? { orderId: payload.orderId as string } : {}),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `productReviews/${id}`);
+  }
+}
+
+export async function deleteProductReview(reviewId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'productReviews', reviewId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `productReviews/${reviewId}`);
+  }
+}
+
+// ─── Catalog Pricing & Promo Badge Overrides (Public Read / Admin Write) ───
+
+export async function loadCatalogOverrides(): Promise<Record<string, CatalogOverrideRecord>> {
+  try {
+    const snap = await getDocs(query(collection(db, 'catalogOverrides'), limit(50)));
+    const map: Record<string, CatalogOverrideRecord> = {};
+    for (const d of snap.docs) {
+      const data = d.data() as CatalogOverrideRecord;
+      if (data.productId) {
+        map[data.productId] = data;
+      }
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+export async function saveCatalogOverride(params: {
+  productId: string;
+  lifetimePriceCents: number;
+  monthlyPriceCents: number;
+  promoBadge?: string;
+  featuredOverride?: boolean;
+  updatedBy: string;
+}): Promise<CatalogOverrideRecord> {
+  const payload: Record<string, unknown> = {
+    productId: params.productId,
+    lifetimePriceCents: Math.min(10_000_000, Math.max(100, Math.round(params.lifetimePriceCents))),
+    monthlyPriceCents: Math.min(1_000_000, Math.max(100, Math.round(params.monthlyPriceCents))),
+    updatedBy: params.updatedBy.trim().slice(0, 254),
+    updatedAt: serverTimestamp(),
+  };
+  if (params.promoBadge && params.promoBadge.trim()) {
+    payload.promoBadge = params.promoBadge.trim().slice(0, 32);
+  }
+  if (typeof params.featuredOverride === 'boolean') {
+    payload.featuredOverride = params.featuredOverride;
+  }
+  try {
+    await setDoc(doc(db, 'catalogOverrides', params.productId), payload);
+    return {
+      productId: params.productId,
+      lifetimePriceCents: payload.lifetimePriceCents as number,
+      monthlyPriceCents: payload.monthlyPriceCents as number,
+      ...(payload.promoBadge ? { promoBadge: payload.promoBadge as string } : {}),
+      ...(typeof params.featuredOverride === 'boolean' ? { featuredOverride: params.featuredOverride } : {}),
+      updatedBy: payload.updatedBy as string,
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `catalogOverrides/${params.productId}`);
+  }
+}
+
+export async function deleteCatalogOverride(productId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'catalogOverrides', productId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `catalogOverrides/${productId}`);
+  }
+}
+
+// ─── Member Self-Service Data Export & Account Deletion ────────────────────
+
+export async function deleteMemberWorkspaceData(uid: string): Promise<number> {
+  const collectionsToClean = [
+    'priceAlerts',
+    'tradingPresets',
+    'downloadLogs',
+    'webhookEndpoints',
+  ];
+  let deletedCount = 0;
+
+  for (const colName of collectionsToClean) {
+    try {
+      const snap = await getDocs(
+        query(collection(db, colName), where('ownerId', '==', uid), limit(200)),
+      );
+      if (snap.empty) continue;
+      const batch = writeBatch(db);
+      for (const d of snap.docs) {
+        batch.delete(d.ref);
+        deletedCount += 1;
+      }
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `${colName} (owner=${uid})`);
+    }
+  }
+
+  try {
+    await deleteDoc(doc(db, 'users', uid));
+    deletedCount += 1;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${uid}`);
+  }
+
+  return deletedCount;
+}
+
 
 
 

@@ -48,6 +48,7 @@ interface AuthModalProps {
   onChangeMode: (mode: AuthModalMode) => void;
   onClose: () => void;
   onAuthenticated: (user: User) => void;
+  onOpenPrivacyPolicy?: () => void;
 }
 
 const PROVIDER_LABELS: Record<OAuthProviderId, string> = {
@@ -131,6 +132,7 @@ export function AuthModal({
   onChangeMode,
   onClose,
   onAuthenticated,
+  onOpenPrivacyPolicy,
 }: AuthModalProps) {
   const [view, setView] = useState<InternalView>(mode);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -992,7 +994,21 @@ export function AuthModal({
               <p className="text-[11px] text-[#6E788A] leading-relaxed pt-2 border-t border-white/[0.06]">
                 {isRegister
                   ? 'Email & password signups receive a verification link before your free Starter Utility license key is issued.'
-                  : 'New to MaximeFX? Switch to Create Account to register with email, Google, GitHub, Microsoft, or Apple.'}
+                  : 'New to MaximeFX? Switch to Create Account to register with email, Google, GitHub, Microsoft, or Apple.'}{' '}
+                By continuing, you acknowledge our{' '}
+                <a
+                  href="/privacy"
+                  onClick={(e) => {
+                    if (onOpenPrivacyPolicy) {
+                      e.preventDefault();
+                      onOpenPrivacyPolicy();
+                    }
+                  }}
+                  className="text-[#A5AEBD] hover:text-[#14B87A] underline underline-offset-2 transition-colors"
+                >
+                  Privacy Policy
+                </a>
+                .
               </p>
             </>
           )}

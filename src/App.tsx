@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { ArrowRight, Check } from 'lucide-react';
 import {
@@ -27,6 +27,8 @@ import {
   createMemberPriceAlert,
   deleteMemberPriceAlert,
   ensureMemberProfileAndStarterLicense,
+  loadAllProductReviews,
+  loadCatalogOverrides,
   loadFirestoreHwidResets,
   loadMemberLicenses,
   loadMemberOrders,
@@ -41,10 +43,12 @@ import {
 import type {
   AppView,
   CartItem,
+  CatalogOverrideRecord,
   DashboardTab,
   LicenseRecord,
   OrderRecord,
   PriceAlertRecord,
+  ProductReviewRecord,
   UserProfileRecord,
 } from './types';
 import { TopBar } from './components/TopBar';
@@ -52,6 +56,7 @@ import { AnnouncementBanner } from './components/AnnouncementBanner';
 import { SoftwareVisual } from './components/SoftwareVisual';
 import { PlanComparisonSection } from './components/PlanComparisonSection';
 import { FaqAndChangelogSection } from './components/FaqAndChangelogSection';
+import { StarDisplay } from './components/ProductReviewsSection';
 import { AuthModal, type AuthModalMode, type AuthModalReason } from './components/AuthModal';
 import {
   dispatchLifecycleEventToEndpoints,
@@ -83,6 +88,12 @@ const AdminLoginPortal = lazy(() =>
 const AdminConsole = lazy(() =>
   import('./components/AdminConsole').then((m) => ({ default: m.AdminConsole })),
 );
+const PrivacyPolicyPage = lazy(() =>
+  import('./components/PrivacyPolicyPage').then((m) => ({ default: m.PrivacyPolicyPage })),
+);
+const LegalDocumentPage = lazy(() =>
+  import('./components/LegalDocumentPage').then((m) => ({ default: m.LegalDocumentPage })),
+);
 
 const HERO_IMAGE = '/src/assets/images/hero_trading_desk_1798012499070.jpg';
 
@@ -113,7 +124,9 @@ export default function App() {
   const [categoryFilter, setCategoryFilter] = useState<'all' | AssetCategory>('all');
   const [billingPlan, setBillingPlan] = useState<BillingPlan>('lifetime');
   const [selectedProduct, setSelectedProduct] = useState<SoftwareProduct | null>(null);
-  const [productModalTab, setProductModalTab] = useState<'overview' | 'execlog' | 'backtest' | 'calculator'>('overview');
+  const [productModalTab, setProductModalTab] = useState<'overview' | 'execlog' | 'backtest' | 'calculator' | 'reviews'>('overview');
+  const [catalogOverrides, setCatalogOverrides] = useState<Record<string, CatalogOverrideRecord>>({});
+  const [productReviews, setProductReviews] = useState<Record<string, ProductReviewRecord[]>>({});
   const [cart, setCart] = useState<CartItem[]>(() => {
     try {
       const saved = window.localStorage.getItem('meridian_cart_v1');
@@ -194,6 +207,87 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    Promise.all([
+      loadCatalogOverrides().catch(() => ({} as Record<string, CatalogOverrideRecord>)),
+      loadAllProductReviews().catch(() => [] as ProductReviewRecord[]),
+    ]).then(([ovMap, allReviews]) => {
+      if (!active) return;
+      setCatalogOverrides(ovMap);
+      const grouped: Record<string, ProductReviewRecord[]> = {};
+      for (const r of allReviews) {
+        if (!grouped[r.productId]) grouped[r.productId] = [];
+        grouped[r.productId].push(r);
+      }
+      setProductReviews(grouped);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (view !== 'store') return;
+    let active = true;
+    loadCatalogOverrides()
+      .then((ovMap) => {
+        if (active) setCatalogOverrides(ovMap);
+      })
+      .catch(() => {
+        // Keep previously loaded overrides if offline
+      });
+    return () => {
+      active = false;
+    };
+  }, [view]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const seoByView: Record<AppView, { title: string; path: string }> = {
+      store: {
+        title: 'MaximeFX — Institutional Trading Software & MT4 Indicators',
+        path: '/',
+      },
+      dashboard: {
+        title: 'Member Dashboard — MaximeFX',
+        path: '/',
+      },
+      admin: {
+        title: 'Admin Console — MaximeFX',
+        path: '/admin',
+      },
+      privacy: {
+        title: 'Privacy Policy — MaximeFX',
+        path: '/privacy',
+      },
+      terms: {
+        title: 'Terms of Service — MaximeFX',
+        path: '/terms',
+      },
+      refund: {
+        title: 'Refund Policy — MaximeFX',
+        path: '/refunds',
+      },
+      risk: {
+        title: 'Risk Disclosure — MaximeFX',
+        path: '/risk-disclosure',
+      },
+    };
+    const meta = seoByView[view];
+    document.title = meta.title;
+    const canonicalUrl = `${window.location.origin}${meta.path}`;
+    let canonical = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (!canonical) {
+      canonical = document.createElement('link');
+      canonical.rel = 'canonical';
+      document.head.appendChild(canonical);
+    }
+    canonical.href = canonicalUrl;
+    const ogUrl = document.querySelector<HTMLMetaElement>('meta[property="og:url"]');
+    if (ogUrl) ogUrl.content = canonicalUrl;
+  }, [view]);
+
+  useEffect(() => {
     const syncAuthRoute = () => {
       const p =
         typeof window !== 'undefined'
@@ -202,6 +296,34 @@ export default function App() {
       if (p === '/admin' || p === '/backend' || p === '/admin/login') {
         setAuthModalOpen(false);
         setView('admin');
+        return;
+      }
+      if (p === '/privacy' || p === '/privacy-policy') {
+        setAuthModalOpen(false);
+        setCartOpen(false);
+        setView('privacy');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      if (p === '/terms' || p === '/terms-of-service') {
+        setAuthModalOpen(false);
+        setCartOpen(false);
+        setView('terms');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      if (p === '/refunds' || p === '/refund-policy') {
+        setAuthModalOpen(false);
+        setCartOpen(false);
+        setView('refund');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      if (p === '/risk-disclosure' || p === '/risk') {
+        setAuthModalOpen(false);
+        setCartOpen(false);
+        setView('risk');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
         return;
       }
       const routeMode = getRouteAuthMode();
@@ -233,6 +355,47 @@ export default function App() {
     window.addEventListener('popstate', syncAuthRoute);
     return () => window.removeEventListener('popstate', syncAuthRoute);
   }, [authReady, user, getRouteAuthMode, clearAuthRoute]);
+
+  const navigateLegal = useCallback((doc: 'privacy' | 'terms' | 'refund' | 'risk') => {
+    const pathMap: Record<'privacy' | 'terms' | 'refund' | 'risk', string> = {
+      privacy: '/privacy',
+      terms: '/terms',
+      refund: '/refunds',
+      risk: '/risk-disclosure',
+    };
+    const nextPath = pathMap[doc];
+    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+      window.history.pushState({}, document.title, nextPath);
+    }
+    setAuthModalOpen(false);
+    setCartOpen(false);
+    setView(doc);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const openPrivacyPolicy = useCallback(() => {
+    navigateLegal('privacy');
+  }, [navigateLegal]);
+
+  const exitLegalPage = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
+      if (
+        p === '/privacy' ||
+        p === '/privacy-policy' ||
+        p === '/terms' ||
+        p === '/terms-of-service' ||
+        p === '/refunds' ||
+        p === '/refund-policy' ||
+        p === '/risk-disclosure' ||
+        p === '/risk'
+      ) {
+        window.history.pushState({}, document.title, '/');
+      }
+    }
+    setView('store');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
 
   const openAdminPortal = useCallback(() => {
     if (typeof window !== 'undefined' && window.location.pathname !== '/admin') {
@@ -604,10 +767,52 @@ export default function App() {
     setAlerts((prev) => prev.filter((a) => a.id !== alertId));
   };
 
+  const effectiveCatalog = useMemo<SoftwareProduct[]>(() => {
+    return SOFTWARE_CATALOG.map((p) => {
+      const ov = catalogOverrides[p.id];
+      if (!ov) return p;
+      return {
+        ...p,
+        lifetimePriceCents:
+          typeof ov.lifetimePriceCents === 'number' && ov.lifetimePriceCents > 0
+            ? ov.lifetimePriceCents
+            : p.lifetimePriceCents,
+        monthlyPriceCents:
+          typeof ov.monthlyPriceCents === 'number' && ov.monthlyPriceCents > 0
+            ? ov.monthlyPriceCents
+            : p.monthlyPriceCents,
+        featured:
+          typeof ov.featuredOverride === 'boolean' ? ov.featuredOverride : p.featured,
+      };
+    });
+  }, [catalogOverrides]);
+
   const filteredProducts =
     categoryFilter === 'all'
-      ? SOFTWARE_CATALOG
-      : SOFTWARE_CATALOG.filter((p) => p.category === categoryFilter);
+      ? effectiveCatalog
+      : effectiveCatalog.filter((p) => p.category === categoryFilter);
+
+  const handleOpenSupportFromLegal = useCallback(async () => {
+    setDashboardTab('support');
+    if (user) {
+      if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+        window.history.pushState({}, document.title, '/');
+      }
+      setView('dashboard');
+    } else {
+      const signedIn = await openAuthModal('login', true);
+      if (signedIn) {
+        if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+          window.history.pushState({}, document.title, '/');
+        }
+        setView('dashboard');
+      }
+    }
+  }, [openAuthModal, user]);
+
+  const handleReviewsChanged = useCallback((productId: string, nextReviews: ProductReviewRecord[]) => {
+    setProductReviews((prev) => ({ ...prev, [productId]: nextReviews }));
+  }, []);
 
   return (
     <div className="min-h-screen bg-[#0B0E14] text-[#F3F5F8] flex flex-col">
@@ -785,6 +990,35 @@ export default function App() {
             onAddToCart={handleAddToCart}
             onBuyNow={handleBuyNow}
             onRequireSignIn={handleSignIn}
+          />
+        </Suspense>
+      ) : view === 'privacy' ? (
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center py-24 text-sm text-[#8E98A8]">
+              Loading privacy policy...
+            </div>
+          }
+        >
+          <PrivacyPolicyPage
+            onBackToStore={exitLegalPage}
+            onNavigateLegal={navigateLegal}
+            onOpenSupport={handleOpenSupportFromLegal}
+          />
+        </Suspense>
+      ) : view === 'terms' || view === 'refund' || view === 'risk' ? (
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center py-24 text-sm text-[#8E98A8]">
+              Loading legal document...
+            </div>
+          }
+        >
+          <LegalDocumentPage
+            kind={view}
+            onNavigateLegal={navigateLegal}
+            onBackToStore={exitLegalPage}
+            onOpenSupport={handleOpenSupportFromLegal}
           />
         </Suspense>
       ) : (
@@ -977,13 +1211,20 @@ export default function App() {
 
                     <div className="p-5 flex-1 flex flex-col justify-between">
                       <div>
-                        <p className="text-xs text-[#8E98A8]">
-                          {product.categoryLabel}
-                          <span aria-hidden="true"> · </span>
-                          {product.buildLabel}
-                          <span aria-hidden="true"> · </span>
-                          <span className="font-mono tabular-nums">{product.fileSizeMb} MB</span>
-                        </p>
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <p className="text-xs text-[#8E98A8]">
+                            {product.categoryLabel}
+                            <span aria-hidden="true"> · </span>
+                            {product.buildLabel}
+                            <span aria-hidden="true"> · </span>
+                            <span className="font-mono tabular-nums">{product.fileSizeMb} MB</span>
+                          </p>
+                          {catalogOverrides[product.id]?.promoBadge && (
+                            <span className="font-mono uppercase text-[10px] tracking-wider text-[#14B87A] border border-[#14B87A]/35 bg-[#14B87A]/10 px-1.5 py-0.5 rounded">
+                              {catalogOverrides[product.id].promoBadge}
+                            </span>
+                          )}
+                        </div>
                         <button
                           type="button"
                           onClick={() => {
@@ -996,6 +1237,26 @@ export default function App() {
                             {product.name}
                           </h3>
                         </button>
+                        {(() => {
+                          const list = productReviews[product.id] || [];
+                          if (list.length === 0) return null;
+                          const avg = list.reduce((sum, r) => sum + r.rating, 0) / list.length;
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setProductModalTab('reviews');
+                                setSelectedProduct(product);
+                              }}
+                              className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] text-[#A5AEBD] hover:text-[#F3F5F8]"
+                            >
+                              <StarDisplay rating={avg} size="xs" />
+                              <span className="font-mono tabular-nums">
+                                {avg.toFixed(1)} ({list.length})
+                              </span>
+                            </button>
+                          );
+                        })()}
                         <p className="text-sm text-[#A5AEBD] leading-relaxed mt-2">
                           {product.shortDesc}
                         </p>
@@ -1099,6 +1360,7 @@ export default function App() {
 
           {/* Starter vs Monthly vs Lifetime Plan Comparison */}
           <PlanComparisonSection
+            products={effectiveCatalog}
             onSelectStarter={async () => {
               if (user) {
                 setDashboardTab('overview');
@@ -1269,6 +1531,46 @@ export default function App() {
             >
               {t.footer.memberDashboard}
             </button>
+            <a
+              href="/privacy"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateLegal('privacy');
+              }}
+              className="hover:text-[#F3F5F8] transition-colors whitespace-nowrap"
+            >
+              Privacy Policy
+            </a>
+            <a
+              href="/terms"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateLegal('terms');
+              }}
+              className="hover:text-[#F3F5F8] transition-colors whitespace-nowrap"
+            >
+              Terms
+            </a>
+            <a
+              href="/refunds"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateLegal('refund');
+              }}
+              className="hover:text-[#F3F5F8] transition-colors whitespace-nowrap"
+            >
+              Refunds
+            </a>
+            <a
+              href="/risk-disclosure"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateLegal('risk');
+              }}
+              className="hover:text-[#F3F5F8] transition-colors whitespace-nowrap"
+            >
+              Risk Disclosure
+            </a>
             <button
               type="button"
               onClick={openAdminPortal}
@@ -1304,6 +1606,7 @@ export default function App() {
             onClose={() => setSelectedProduct(null)}
             onAddToCart={handleAddToCart}
             onBuyNow={handleBuyNow}
+            onReviewsChanged={handleReviewsChanged}
           />
         </Suspense>
       )}
@@ -1327,6 +1630,7 @@ export default function App() {
             authModalOpen={authModalOpen}
             onClose={() => setCartOpen(false)}
             items={cart}
+            catalogOverrides={catalogOverrides}
             onRemoveItem={(idx) => setCart((prev) => prev.filter((_, i) => i !== idx))}
             onClearCart={() => setCart([])}
             user={user}
@@ -1358,6 +1662,7 @@ export default function App() {
         }}
         onClose={handleAuthModalClose}
         onAuthenticated={handleAuthSuccess}
+        onOpenPrivacyPolicy={openPrivacyPolicy}
       />
     </div>
   );

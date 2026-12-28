@@ -78,6 +78,7 @@ import type {
 import { MarketOverviewSection } from './MarketOverviewSection';
 import { IndicatorsLibrarySection } from './IndicatorsLibrarySection';
 import { BacktestModal, type BacktestSubject } from './BacktestModal';
+import { MemberAccountControls } from './MemberAccountControls';
 import { AdminResetApprovalQueue } from './AdminResetApprovalQueue';
 import { LicenseHardwareBinding } from './LicenseHardwareBinding';
 import { PositionRiskCalculator } from './PositionRiskCalculator';
@@ -1571,6 +1572,17 @@ export function MemberDashboard({
                 </div>
               </div>
             )}
+
+            <MemberAccountControls
+              user={user}
+              profile={profile}
+              licenses={licenses}
+              orders={orders}
+              alerts={alerts}
+              downloadHistory={downloadHistory}
+              onSignOut={onSignOut}
+              onNotice={showNotice}
+            />
           </div>
         )}
       </main>
