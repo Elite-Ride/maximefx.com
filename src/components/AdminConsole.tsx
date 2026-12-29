@@ -8,21 +8,26 @@ import {
   Check,
   Copy,
   Download,
+  Gift,
   KeyRound,
   LifeBuoy,
   Loader2,
   LogOut,
+  Mail,
   Plus,
   RefreshCw,
   Search,
   Server,
   ShieldCheck,
+  Smartphone,
+  Store,
   Tag,
+  Terminal,
   Users,
   Webhook,
   X,
 } from 'lucide-react';
-import { SOFTWARE_CATALOG, formatCurrencyCents } from '../shared/catalog';
+import { SOFTWARE_CATALOG, formatCurrencyCents, type SoftwareProduct } from '../shared/catalog';
 import {
   confirmAdminManualBankOrder,
   decideAdminHwidReset,
@@ -44,41 +49,67 @@ import {
   adminRevokeLicense,
   decideFirestoreHwidResetRequest,
   formatFirestoreDate,
+  loadAllContactInquiriesAdmin,
   loadAllSupportTicketsAdmin,
   loadAdminWorkspaceSnapshot,
   type AdminWorkspaceSnapshot,
 } from '../lib/firestoreStore';
 import { maskLicenseKey } from '../lib/csvExport';
 import { copyTextSafe } from '../lib/safeUtils';
-import type { IssuedLicensePayload, MemberAuditEvent, SupportTicketRecord } from '../types';
+import type {
+  CartItem,
+  CatalogOverrideRecord,
+  ContactInquiryRecord,
+  IssuedLicensePayload,
+  MemberAuditEvent,
+  SupportTicketRecord,
+} from '../types';
 import { AdminAnnouncementEditor } from './AdminAnnouncementEditor';
 import { AdminCatalogOverridesPanel } from './AdminCatalogOverridesPanel';
+import { AdminContactInquiriesPanel } from './AdminContactInquiriesPanel';
 import { AdminCustomerDirectory } from './AdminCustomerDirectory';
 import { AdminCustomerOrdersPanel } from './AdminCustomerOrdersPanel';
 import { AdminLicenseVerifierPanel } from './AdminLicenseVerifierPanel';
 import { AdminProviderHealthPanel } from './AdminProviderHealthPanel';
+import { AdminReferralsPanel } from './AdminReferralsPanel';
 import { AdminRevenueAnalytics } from './AdminRevenueAnalytics';
 import { AdminSupportQueue } from './AdminSupportQueue';
 import { AdminWebhookActivityViewer } from './AdminWebhookActivityViewer';
+import { AdminMerchantDashboard } from './AdminMerchantDashboard';
+import { DiagnosticsPanel } from './DiagnosticsPanel';
+import { GooglePayPortalPage } from './GooglePayPortal';
+import { SystemStatusPage } from './SystemStatusPage';
 import { WebhookEndpointsPanel } from './WebhookEndpointsPanel';
 import { WebhookInspectorPanel } from './WebhookInspectorPanel';
 
-type AdminTab =
+export type AdminTab =
   | 'overview'
+  | 'merchant'
+  | 'gpay'
+  | 'status'
   | 'orders'
   | 'customers'
   | 'catalog'
+  | 'referrals'
   | 'support'
+  | 'inquiries'
   | 'workspace'
   | 'resets'
   | 'audit'
-  | 'webhooks';
+  | 'webhooks'
+  | 'diagnostics';
 
 interface AdminConsoleProps {
   user: User | null;
   isFirebaseAdmin: boolean;
   adminToken: string | null;
   adminSession: AdminSessionInfo | null;
+  cartCount?: number;
+  cartItems?: CartItem[];
+  products?: SoftwareProduct[];
+  catalogOverrides?: Record<string, CatalogOverrideRecord>;
+  initialTab?: AdminTab;
+  onPurchaseComplete?: () => Promise<void>;
   onSignOutBackend: () => void;
   onConnectFirebaseAdmin: () => void;
   onBackToStore: () => void;
@@ -111,12 +142,22 @@ export function AdminConsole({
   isFirebaseAdmin,
   adminToken,
   adminSession,
+  cartCount = 0,
+  cartItems = [],
+  products = SOFTWARE_CATALOG,
+  catalogOverrides = {},
+  initialTab,
+  onPurchaseComplete,
   onSignOutBackend,
   onConnectFirebaseAdmin,
   onBackToStore,
   onNotify,
 }: AdminConsoleProps) {
-  const [tab, setTab] = useState<AdminTab>('overview');
+  const [tab, setTab] = useState<AdminTab>(initialTab || 'overview');
+
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [backendOffline, setBackendOffline] = useState(false);
@@ -131,6 +172,7 @@ export function AdminConsole({
   const [fulfillments, setFulfillments] = useState<AdminFulfillmentRecord[]>([]);
   const [workspace, setWorkspace] = useState<AdminWorkspaceSnapshot | null>(null);
   const [supportTickets, setSupportTickets] = useState<SupportTicketRecord[]>([]);
+  const [inquiries, setInquiries] = useState<ContactInquiryRecord[]>([]);
 
   // Quick-Action License Generator state
   const [showKeyGen, setShowKeyGen] = useState(false);
@@ -150,7 +192,7 @@ export function AdminConsole({
   const refreshAll = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
-    const [ovRes, auditRes, hooksRes, resetsRes, bankRes, fulRes, wsRes, tktRes] = await Promise.allSettled([
+    const [ovRes, auditRes, hooksRes, resetsRes, bankRes, fulRes, wsRes, tktRes, inqRes] = await Promise.allSettled([
       fetchAdminOverview(adminToken),
       fetchAdminSecurityAudit(adminToken),
       fetchAdminWebhooks(adminToken),
@@ -159,6 +201,7 @@ export function AdminConsole({
       fetchAdminFulfillments(adminToken),
       isFirebaseAdmin ? loadAdminWorkspaceSnapshot() : Promise.resolve(null),
       isFirebaseAdmin ? loadAllSupportTicketsAdmin() : Promise.resolve([]),
+      isFirebaseAdmin ? loadAllContactInquiriesAdmin() : Promise.resolve([]),
     ]);
 
     const errors: string[] = [];
@@ -192,9 +235,13 @@ export function AdminConsole({
       if (tktRes.status === 'fulfilled') {
         setSupportTickets(tktRes.value);
       }
+      if (inqRes.status === 'fulfilled') {
+        setInquiries(inqRes.value);
+      }
     } else {
       setWorkspace(null);
       setSupportTickets([]);
+      setInquiries([]);
     }
 
     if (errors.length > 0) {
@@ -220,6 +267,17 @@ export function AdminConsole({
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        setTab((prev) => (prev === 'diagnostics' ? 'overview' : 'diagnostics'));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const combinedAuditEvents = useMemo(() => {
     if (auditFilter === 'all') return auditEvents;
@@ -364,17 +422,24 @@ export function AdminConsole({
     (workspace?.resetRequests.filter((r) => r.status === 'pending').length || 0);
 
   const openTicketCount = supportTickets.filter((t) => t.status === 'open').length;
+  const newInquiryCount = inquiries.filter((i) => i.status === 'new').length;
 
   const navItems: Array<{ id: AdminTab; label: string; icon: typeof Server; badge?: number }> = [
     { id: 'overview', label: 'Overview & Health', icon: Server },
+    { id: 'merchant', label: 'Merchant Dashboard', icon: Store },
+    { id: 'gpay', label: 'Google Pay', icon: Smartphone },
+    { id: 'status', label: 'System Status', icon: Activity },
     { id: 'orders', label: 'Orders & Refunds', icon: Building2, badge: pendingBankCount || undefined },
     { id: 'customers', label: 'Customers & LTV', icon: Users },
     { id: 'catalog', label: 'Catalog & Pricing', icon: Tag },
+    { id: 'referrals', label: 'Referrals', icon: Gift },
     { id: 'support', label: 'Support Queue', icon: LifeBuoy, badge: openTicketCount || undefined },
+    { id: 'inquiries', label: 'Contact Inquiries', icon: Mail, badge: newInquiryCount || undefined },
     { id: 'workspace', label: 'Members & Licenses', icon: KeyRound },
     { id: 'resets', label: 'HWID Reset Queue', icon: RefreshCw, badge: pendingTotal || undefined },
-    { id: 'audit', label: 'Security Audit', icon: Activity },
+    { id: 'audit', label: 'Security Audit', icon: ShieldCheck },
     { id: 'webhooks', label: 'Webhooks', icon: Webhook },
+    { id: 'diagnostics', label: 'Diagnostics', icon: Terminal },
   ];
 
   return (
@@ -704,6 +769,11 @@ export function AdminConsole({
                       { label: 'Stripe Card Gateway', value: overview.readiness.stripeConfigured ? 'Active' : 'Not Set', ok: overview.readiness.stripeConfigured },
                       { label: 'Stripe Webhook Secret', value: overview.readiness.stripeWebhookConfigured ? 'Configured' : 'Not Set', ok: overview.readiness.stripeWebhookConfigured },
                       { label: `Plaid ACH (${(overview.readiness.plaidEnv || 'sandbox').toUpperCase()})`, value: overview.readiness.plaidConfigured ? 'Active' : 'Not Set', ok: Boolean(overview.readiness.plaidConfigured) },
+                      {
+                        label: `Google Pay (${(overview.readiness.googlePayEnv || 'TEST').toUpperCase()})`,
+                        value: overview.readiness.googlePayConfigured ? 'Active' : 'Sandbox',
+                        ok: Boolean(overview.readiness.googlePayConfigured),
+                      },
                       { label: 'Firebase Token Verifier', value: overview.readiness.firebaseAdminReady ? 'Ready' : 'Unavailable', ok: overview.readiness.firebaseAdminReady },
                       {
                         label: 'Server Firestore Persistence',
@@ -784,12 +854,26 @@ export function AdminConsole({
           />
         )}
 
+        {/* Referral & Affiliate Tracking */}
+        {tab === 'referrals' && <AdminReferralsPanel onNotify={onNotify} />}
+
         {/* Member Support Reply Queue */}
         {tab === 'support' && (
           <AdminSupportQueue
             tickets={supportTickets}
             isFirebaseAdmin={isFirebaseAdmin}
             reviewerEmail={user?.email || adminSession?.label || 'admin@maximefx.com'}
+            onRefresh={refreshAll}
+            onConnectFirebaseAdmin={onConnectFirebaseAdmin}
+            onNotify={onNotify}
+          />
+        )}
+
+        {/* Public Contact Us Inquiries */}
+        {tab === 'inquiries' && (
+          <AdminContactInquiriesPanel
+            inquiries={inquiries}
+            isFirebaseAdmin={isFirebaseAdmin}
             onRefresh={refreshAll}
             onConnectFirebaseAdmin={onConnectFirebaseAdmin}
             onNotify={onNotify}
@@ -1366,6 +1450,53 @@ export function AdminConsole({
                 </div>
               ))}
           </div>
+        )}
+
+        {/* Merchant Dashboard */}
+        {tab === 'merchant' && (
+          <AdminMerchantDashboard
+            overview={overview}
+            workspace={workspace}
+            bankOrders={bankOrders}
+            fulfillments={fulfillments}
+            onNavigateTab={(nextTab) => setTab(nextTab)}
+          />
+        )}
+
+        {/* Admin Google Pay Merchant & Test Portal */}
+        {tab === 'gpay' && (
+          <GooglePayPortalPage
+            embedded
+            products={products}
+            catalogOverrides={catalogOverrides}
+            cartItems={cartItems}
+            defaultBillingName={user?.displayName || overview?.admin.label || ''}
+            onEnsureSignedIn={async () => {
+              if (user) return true;
+              onConnectFirebaseAdmin();
+              return false;
+            }}
+            onPurchaseComplete={async () => {
+              if (onPurchaseComplete) await onPurchaseComplete();
+              await refreshAll();
+              onNotify('Google Pay order complete. Your license keys are ready.');
+            }}
+          />
+        )}
+
+        {/* Admin System Status & Release Notes */}
+        {tab === 'status' && <SystemStatusPage embedded />}
+
+        {/* Admin-Only System Diagnostics */}
+        {tab === 'diagnostics' && (
+          <DiagnosticsPanel
+            open
+            embedded
+            onClose={() => setTab('overview')}
+            currentView="admin"
+            isSignedIn={Boolean(user)}
+            cartCount={cartCount}
+          />
         )}
       </div>
     </main>

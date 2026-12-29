@@ -1,29 +1,40 @@
 import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { Building2, Check, Copy, CreditCard, Landmark, Lock, ShieldCheck, Tag, Trash2, X } from 'lucide-react';
+import { Building2, Check, Copy, CreditCard, Gift, Landmark, Lock, ShieldCheck, Smartphone, Sparkles, Tag, Trash2, X } from 'lucide-react';
 import {
-  formatCurrencyCents,
+  SOFTWARE_CATALOG,
   type PlatformKey,
 } from '../shared/catalog';
-import { findAnyProductById } from '../shared/indicators';
+import { INDICATOR_LIBRARY, findAnyProductById } from '../shared/indicators';
+import { useCurrency } from '../lib/currency';
 import {
   confirmSandboxCheckout,
   createCheckoutSession,
   createManualBankOrder,
   fetchCheckoutConfig,
   validateCheckoutPromo,
+  validateCheckoutReferral,
   type BankOrderRecord,
   type PromoValidationResult,
+  type ReferralValidationResult,
 } from '../lib/api';
 import { auth, isRunningInIframe } from '../lib/firebase';
-import { persistCompletedPurchase } from '../lib/firestoreStore';
+import {
+  persistCompletedPurchase,
+  recordReferralConversion,
+} from '../lib/firestoreStore';
 import { copyTextSafe } from '../lib/safeUtils';
 import {
   dispatchLifecycleEventToEndpoints,
   maskLicenseKeyForWebhook,
 } from '../lib/webhookDispatcher';
-import type { CartItem, CatalogOverrideRecord, IssuedLicensePayload } from '../types';
+import type {
+  CartItem,
+  CatalogOverrideRecord,
+  IssuedLicensePayload,
+} from '../types';
 import { PlaidAchCheckout } from './PlaidAchCheckout';
+import { GooglePayCheckoutWidget } from './GooglePayPortal';
 
 interface CartCheckoutDrawerProps {
   open: boolean;
@@ -31,6 +42,8 @@ interface CartCheckoutDrawerProps {
   onClose: () => void;
   items: CartItem[];
   catalogOverrides?: Record<string, CatalogOverrideRecord>;
+  defaultPlatform?: PlatformKey;
+  onAddItem?: (item: CartItem) => void;
   onRemoveItem: (index: number) => void;
   onClearCart: () => void;
   user: User | null;
@@ -50,18 +63,25 @@ export function CartCheckoutDrawer({
   onClose,
   items,
   catalogOverrides,
+  defaultPlatform = 'windows',
+  onAddItem,
   onRemoveItem,
   onClearCart,
   user,
   onSignIn,
   onPurchaseComplete,
 }: CartCheckoutDrawerProps) {
+  const { currency, formatCents, formatUsdExact } = useCurrency();
   const [step, setStep] = useState<'cart' | 'payment' | '3ds' | 'confirmed'>('cart');
-  const [selectedMethod, setSelectedMethod] = useState<'card' | 'plaid_ach' | 'manual_bank'>('card');
+  const [selectedMethod, setSelectedMethod] = useState<'card' | 'google_pay' | 'plaid_ach' | 'manual_bank'>('card');
   const [gatewayMode, setGatewayMode] = useState<'whop' | 'stripe' | 'sandbox'>('sandbox');
   const [stripeConfigured, setStripeConfigured] = useState(false);
   const [plaidConfigured, setPlaidConfigured] = useState(false);
   const [plaidEnv, setPlaidEnv] = useState<'sandbox' | 'production'>('sandbox');
+  const [googlePayConfigured, setGooglePayConfigured] = useState(false);
+  const [googlePayEnv, setGooglePayEnv] = useState<'TEST' | 'PRODUCTION'>('TEST');
+  const [googlePayMerchantId, setGooglePayMerchantId] = useState('');
+  const [googlePayMerchantName, setGooglePayMerchantName] = useState('MaximeFX Trading Systems');
   const [apiOffline, setApiOffline] = useState(false);
   const [whopEnvironment, setWhopEnvironment] = useState<'sandbox' | 'production'>('sandbox');
   const [checkoutToken, setCheckoutToken] = useState<string>('');
@@ -92,6 +112,10 @@ export function CartCheckoutDrawer({
   const [appliedPromo, setAppliedPromo] = useState<PromoValidationResult | null>(null);
   const [promoBusy, setPromoBusy] = useState(false);
   const [promoError, setPromoError] = useState<string | null>(null);
+  const [referralInput, setReferralInput] = useState('');
+  const [appliedReferral, setAppliedReferral] = useState<ReferralValidationResult | null>(null);
+  const [referralBusy, setReferralBusy] = useState(false);
+  const [referralError, setReferralError] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -113,6 +137,10 @@ export function CartCheckoutDrawer({
       setStripeConfigured(Boolean(cfg.stripeConfigured));
       setPlaidConfigured(Boolean(cfg.plaidConfigured));
       if (cfg.plaidEnv) setPlaidEnv(cfg.plaidEnv);
+      setGooglePayConfigured(Boolean(cfg.googlePayConfigured));
+      if (cfg.googlePayEnv) setGooglePayEnv(cfg.googlePayEnv);
+      if (typeof cfg.googlePayMerchantId === 'string') setGooglePayMerchantId(cfg.googlePayMerchantId);
+      if (cfg.googlePayMerchantName) setGooglePayMerchantName(cfg.googlePayMerchantName);
       if (cfg.whopEnvironment) setWhopEnvironment(cfg.whopEnvironment);
     } catch {
       setApiOffline(true);
@@ -120,6 +148,8 @@ export function CartCheckoutDrawer({
       setStripeConfigured(false);
       setPlaidConfigured(false);
       setPlaidEnv('sandbox');
+      setGooglePayConfigured(false);
+      setGooglePayEnv('TEST');
       setWhopEnvironment('sandbox');
     } finally {
       setConfigRefreshing(false);
@@ -142,6 +172,23 @@ export function CartCheckoutDrawer({
       }
     } catch {
       // Ignore unavailable/corrupt sessionStorage
+    }
+    try {
+      const capturedRef = window.sessionStorage.getItem('maximefx_referral_code_v1');
+      if (capturedRef && !referralInput && !appliedReferral && items.length > 0) {
+        setReferralInput(capturedRef);
+        void validateCheckoutReferral({ code: capturedRef, items })
+          .then((res) => {
+            if (!user || res.ownerId !== user.uid) {
+              setAppliedReferral(res);
+            }
+          })
+          .catch(() => {
+            // Silently ignore expired/self referral codes on auto-capture
+          });
+      }
+    } catch {
+      // Ignore storage errors
     }
     if (user?.displayName) {
       setBillingName((prev) => prev || user.displayName || '');
@@ -177,9 +224,62 @@ export function CartCheckoutDrawer({
     .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
 
   const subtotalCents = detailed.reduce((sum, entry) => sum + entry.unitCents, 0);
-  const effectiveDiscountCents =
+  const promoDiscountCents =
     appliedPromo && appliedPromo.subtotalCents === subtotalCents ? appliedPromo.discountCents : 0;
+  const referralDiscountCents =
+    appliedReferral && promoDiscountCents === 0
+      ? appliedReferral.subtotalCents === subtotalCents
+        ? appliedReferral.discountCents
+        : Math.min(Math.round((subtotalCents * appliedReferral.buyerDiscountPct) / 100), Math.max(0, subtotalCents - 100))
+      : 0;
+  const effectiveDiscountCents = promoDiscountCents || referralDiscountCents;
   const finalTotalCents = Math.max(0, subtotalCents - effectiveDiscountCents);
+
+  const inCartIds = new Set(items.map((i) => i.productId));
+  const bundleProduct = SOFTWARE_CATALOG.find((p) => p.category === 'bundle');
+  const firstSuggestedSoftware = SOFTWARE_CATALOG.find(
+    (p) => p.id !== bundleProduct?.id && !inCartIds.has(p.id),
+  );
+  const firstSuggestedIndicator = INDICATOR_LIBRARY.find((ind) => !inCartIds.has(ind.id));
+  const upsellCandidates: Array<{
+    productId: string;
+    name: string;
+    badge: string;
+    planType: 'lifetime' | 'monthly';
+    priceCents: number;
+    note: string;
+  }> = [];
+  if (bundleProduct && !inCartIds.has(bundleProduct.id)) {
+    const ov = catalogOverrides?.[bundleProduct.id];
+    upsellCandidates.push({
+      productId: bundleProduct.id,
+      name: bundleProduct.name,
+      badge: 'Bundle Save',
+      planType: 'lifetime',
+      priceCents: ov?.lifetimePriceCents ?? bundleProduct.lifetimePriceCents,
+      note: 'Stocks + Forex + Indices suite in one license',
+    });
+  } else if (firstSuggestedSoftware) {
+    const ov = catalogOverrides?.[firstSuggestedSoftware.id];
+    upsellCandidates.push({
+      productId: firstSuggestedSoftware.id,
+      name: firstSuggestedSoftware.name,
+      badge: 'Popular Add-On',
+      planType: 'lifetime',
+      priceCents: ov?.lifetimePriceCents ?? firstSuggestedSoftware.lifetimePriceCents,
+      note: 'Pair with your existing desk setup',
+    });
+  }
+  if (firstSuggestedIndicator) {
+    upsellCandidates.push({
+      productId: firstSuggestedIndicator.id,
+      name: firstSuggestedIndicator.shortTitle,
+      badge: 'MT4 Indicator',
+      planType: 'lifetime',
+      priceCents: firstSuggestedIndicator.priceCents,
+      note: `${firstSuggestedIndicator.category} · Instant .zip`,
+    });
+  }
 
   const handleApplyPromo = async () => {
     setPromoError(null);
@@ -190,11 +290,30 @@ export function CartCheckoutDrawer({
       const res = await validateCheckoutPromo({ code: cleaned, items });
       setAppliedPromo(res);
       setPromoInput(res.code);
+      setAppliedReferral(null);
     } catch (err) {
       setAppliedPromo(null);
       setPromoError(err instanceof Error ? err.message : 'Invalid promo code.');
     } finally {
       setPromoBusy(false);
+    }
+  };
+
+  const handleApplyReferral = async () => {
+    setReferralError(null);
+    const cleaned = referralInput.trim().toUpperCase();
+    if (!cleaned || items.length === 0) return;
+    setReferralBusy(true);
+    try {
+      const res = await validateCheckoutReferral({ code: cleaned, items });
+      setAppliedReferral(res);
+      setAppliedPromo(null);
+      setReferralInput(res.code);
+    } catch (err) {
+      setAppliedReferral(null);
+      setReferralError(err instanceof Error ? err.message : 'Could not verify referral code.');
+    } finally {
+      setReferralBusy(false);
     }
   };
 
@@ -231,7 +350,10 @@ export function CartCheckoutDrawer({
       const session = await createCheckoutSession({
         items,
         provider: stripeConfigured ? 'stripe' : 'auto',
-        ...(appliedPromo && effectiveDiscountCents > 0 ? { promoCode: appliedPromo.code } : {}),
+        ...(appliedPromo && promoDiscountCents > 0 ? { promoCode: appliedPromo.code } : {}),
+        ...(appliedReferral && promoDiscountCents === 0 && referralDiscountCents > 0
+          ? { referralCode: appliedReferral.code }
+          : {}),
       });
       if (session.mode !== 'sandbox') {
         if (isRunningInIframe()) {
@@ -263,7 +385,10 @@ export function CartCheckoutDrawer({
       const created = await createManualBankOrder({
         legalName: manualLegalName.trim(),
         items,
-        ...(appliedPromo && effectiveDiscountCents > 0 ? { promoCode: appliedPromo.code } : {}),
+        ...(appliedPromo && promoDiscountCents > 0 ? { promoCode: appliedPromo.code } : {}),
+        ...(appliedReferral && promoDiscountCents === 0 && referralDiscountCents > 0
+          ? { referralCode: appliedReferral.code }
+          : {}),
       });
       setManualOrderResult(created);
       try {
@@ -320,6 +445,15 @@ export function CartCheckoutDrawer({
         order: confirmed.order,
         licenses: confirmed.licenses,
       });
+      if (appliedReferral) {
+        void recordReferralConversion({
+          code: appliedReferral.code,
+          buyerUid: activeUser.uid,
+          buyerEmail: activeUser.email || '',
+          orderId: confirmed.order.id,
+          orderTotalCents: confirmed.order.totalCents,
+        });
+      }
       void dispatchLifecycleEventToEndpoints(activeUser.uid, 'order.paid', {
         order_id: confirmed.order.id,
         receipt_ref: confirmed.order.receiptRef,
@@ -613,7 +747,7 @@ export function CartCheckoutDrawer({
                           </div>
                           <div className="flex items-center gap-3 shrink-0">
                             <span className="font-mono tabular-nums text-sm text-[#F3F5F8]">
-                              {formatCurrencyCents(unitCents)}
+                              {formatCents(unitCents)}
                             </span>
                             <button
                               type="button"
@@ -626,6 +760,49 @@ export function CartCheckoutDrawer({
                           </div>
                         </div>
                       ))}
+                    </div>
+                  )}
+
+                  {/* Upsells & Bundle Suggestions */}
+                  {onAddItem && detailed.length > 0 && upsellCandidates.length > 0 && (
+                    <div className="pt-4 border-t border-white/[0.08] space-y-2.5">
+                      <p className="text-[11px] font-medium uppercase tracking-wider text-[#8E98A8] flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-[#D99B26]" />
+                        Recommended Add-Ons &amp; Bundles
+                      </p>
+                      <div className="space-y-2">
+                        {upsellCandidates.map((cand) => (
+                          <div
+                            key={cand.productId}
+                            className="p-3 rounded-md border border-white/[0.08] bg-[#0B0E14] flex items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="text-xs font-semibold text-[#F3F5F8] truncate">
+                                  {cand.name}
+                                </span>
+                                <span className="font-mono text-[9px] uppercase px-1.5 py-0.5 border border-[#D99B26]/40 text-[#D99B26] bg-[#D99B26]/10">
+                                  {cand.badge}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-[#8E98A8] mt-0.5 truncate">{cand.note}</p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onAddItem({
+                                  productId: cand.productId,
+                                  planType: cand.planType,
+                                  platform: defaultPlatform,
+                                })
+                              }
+                              className="px-2.5 py-1.5 text-[11px] font-semibold text-[#06140E] bg-[#14B87A] rounded hover:bg-[#10A36C] whitespace-nowrap shrink-0 font-mono tabular-nums"
+                            >
+                              + {formatCents(cand.priceCents)}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
 
@@ -644,6 +821,15 @@ export function CartCheckoutDrawer({
                               ? 'Instant card checkout confirmed via verified Stripe webhook'
                               : 'Sandbox card simulator until STRIPE_SECRET_KEY is configured',
                             icon: CreditCard,
+                          },
+                          {
+                            id: 'google_pay',
+                            label: 'Google Pay (G Pay)',
+                            desc:
+                              googlePayConfigured && googlePayEnv === 'PRODUCTION'
+                                ? 'Express mobile & desktop checkout via Google Pay'
+                                : `Google Pay ${googlePayEnv} mode · Instant signed license issuance`,
+                            icon: Smartphone,
                           },
                           {
                             id: 'plaid_ach',
@@ -675,6 +861,14 @@ export function CartCheckoutDrawer({
                                   setStripeConfigured(Boolean(cfg.stripeConfigured));
                                   setPlaidConfigured(Boolean(cfg.plaidConfigured));
                                   if (cfg.plaidEnv) setPlaidEnv(cfg.plaidEnv);
+                                  setGooglePayConfigured(Boolean(cfg.googlePayConfigured));
+                                  if (cfg.googlePayEnv) setGooglePayEnv(cfg.googlePayEnv);
+                                  if (typeof cfg.googlePayMerchantId === 'string') {
+                                    setGooglePayMerchantId(cfg.googlePayMerchantId);
+                                  }
+                                  if (cfg.googlePayMerchantName) {
+                                    setGooglePayMerchantName(cfg.googlePayMerchantName);
+                                  }
                                 })
                                 .catch(() => setApiOffline(true));
                             }}
@@ -699,13 +893,59 @@ export function CartCheckoutDrawer({
                     </div>
                   </div>
 
+                  {/* Embedded Google Pay Flow */}
+                  {selectedMethod === 'google_pay' && detailed.length > 0 && (
+                    <div className="pt-2">
+                      <GooglePayCheckoutWidget
+                        items={items}
+                        totalCents={finalTotalCents}
+                        promoCode={appliedPromo && promoDiscountCents > 0 ? appliedPromo.code : undefined}
+                        referralCode={
+                          appliedReferral && promoDiscountCents === 0 && referralDiscountCents > 0
+                            ? appliedReferral.code
+                            : undefined
+                        }
+                        defaultBillingName={user?.displayName || billingName}
+                        googlePayConfigured={googlePayConfigured}
+                        googlePayEnv={googlePayEnv}
+                        googlePayMerchantId={googlePayMerchantId}
+                        googlePayMerchantName={googlePayMerchantName}
+                        onEnsureSignedIn={ensureSignedInBool}
+                        onSuccess={(receipt) => {
+                          if (appliedReferral && user) {
+                            void recordReferralConversion({
+                              code: appliedReferral.code,
+                              buyerUid: user.uid,
+                              buyerEmail: user.email || '',
+                              orderId: receipt.receiptRef,
+                              orderTotalCents: receipt.totalCents,
+                            });
+                          }
+                          setConfirmedReceipt({
+                            receiptRef: receipt.receiptRef,
+                            totalCents: receipt.totalCents,
+                            licenses: receipt.licenses,
+                          });
+                          onClearCart();
+                          setStep('confirmed');
+                          onPurchaseComplete(receipt.licenses);
+                        }}
+                      />
+                    </div>
+                  )}
+
                   {/* Embedded Plaid ACH Flow */}
                   {selectedMethod === 'plaid_ach' && detailed.length > 0 && (
                     <div className="pt-2">
                       <PlaidAchCheckout
                         items={items}
                         totalCents={finalTotalCents}
-                        promoCode={appliedPromo && effectiveDiscountCents > 0 ? appliedPromo.code : undefined}
+                        promoCode={appliedPromo && promoDiscountCents > 0 ? appliedPromo.code : undefined}
+                        referralCode={
+                          appliedReferral && promoDiscountCents === 0 && referralDiscountCents > 0
+                            ? appliedReferral.code
+                            : undefined
+                        }
                         defaultLegalName={user?.displayName || billingName}
                         plaidConfigured={plaidConfigured}
                         plaidEnv={plaidEnv}
@@ -749,7 +989,7 @@ export function CartCheckoutDrawer({
                           >
                             {submitting
                               ? 'Generating wire instructions...'
-                              : `Reserve Order & Get Bank Instructions (${formatCurrencyCents(finalTotalCents)})`}
+                              : `Reserve Order & Get Bank Instructions (${formatUsdExact(finalTotalCents)})`}
                           </button>
                         </>
                       ) : (
@@ -912,7 +1152,7 @@ export function CartCheckoutDrawer({
                       {product.name} ({item.planType === 'lifetime' ? 'Lifetime' : 'Monthly'})
                     </span>
                     <span className="font-mono tabular-nums text-[#F3F5F8]">
-                      {formatCurrencyCents(unitCents)}
+                      {formatCents(unitCents)}
                     </span>
                   </div>
                 ))}
@@ -928,7 +1168,7 @@ export function CartCheckoutDrawer({
                   Enter the Whop sandbox authentication password{' '}
                   <code className="font-mono text-[#F3F5F8]">Checkout1!</code> to authorize{' '}
                   <span className="font-mono tabular-nums">
-                    {formatCurrencyCents(finalTotalCents)}
+                    {formatCents(finalTotalCents)}
                   </span>{' '}
                   on card •••• {pendingLast4}.
                 </p>
@@ -970,7 +1210,7 @@ export function CartCheckoutDrawer({
                   Receipt <span className="font-mono">{confirmedReceipt.receiptRef}</span>
                   <span aria-hidden="true"> · </span>
                   <span className="font-mono tabular-nums">
-                    {formatCurrencyCents(confirmedReceipt.totalCents)}
+                    {formatUsdExact(confirmedReceipt.totalCents)}
                   </span>
                 </p>
               </div>
@@ -1071,25 +1311,80 @@ export function CartCheckoutDrawer({
                   )}
                 </div>
                 {promoError && <p className="text-[11px] text-[#E05260]">{promoError}</p>}
-                {appliedPromo && effectiveDiscountCents > 0 && (
+                {appliedPromo && promoDiscountCents > 0 && (
                   <div className="flex items-center justify-between text-[11px] text-[#14B87A] font-mono">
                     <span>
                       {appliedPromo.code} ({appliedPromo.label})
                     </span>
-                    <span className="tabular-nums">-{formatCurrencyCents(effectiveDiscountCents)}</span>
+                    <span className="tabular-nums">-{formatCents(promoDiscountCents)}</span>
+                  </div>
+                )}
+
+                {/* Referral Code Input */}
+                <div className="flex items-center gap-2 pt-1">
+                  <div className="relative flex-1">
+                    <Gift className="h-3.5 w-3.5 text-[#8E98A8] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={referralInput}
+                      onChange={(e) => {
+                        setReferralInput(e.target.value.toUpperCase());
+                        setReferralError(null);
+                      }}
+                      placeholder="Referral code (10% off)"
+                      maxLength={24}
+                      className="w-full pl-8 pr-2.5 py-1.5 text-xs font-mono bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8] placeholder:text-[#5A6475] focus:outline-none focus:border-[#14B87A]"
+                    />
+                  </div>
+                  {appliedReferral ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAppliedReferral(null);
+                        setReferralInput('');
+                        setReferralError(null);
+                      }}
+                      className="px-2.5 py-1.5 text-[11px] font-medium text-[#E05260] border border-[#E05260]/35 bg-[#E05260]/10 rounded hover:bg-[#E05260]/20 cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={referralBusy || !referralInput.trim()}
+                      onClick={() => void handleApplyReferral()}
+                      className="px-3 py-1.5 text-[11px] font-medium text-[#F3F5F8] border border-white/[0.14] bg-[#161C28] rounded hover:border-[#14B87A] disabled:opacity-50 cursor-pointer"
+                    >
+                      {referralBusy ? '...' : 'Apply'}
+                    </button>
+                  )}
+                </div>
+                {referralError && <p className="text-[11px] text-[#E05260]">{referralError}</p>}
+                {appliedReferral && referralDiscountCents > 0 && (
+                  <div className="flex items-center justify-between text-[11px] text-[#14B87A] font-mono">
+                    <span>
+                      REF {appliedReferral.code} ({appliedReferral.buyerDiscountPct}% off)
+                    </span>
+                    <span className="tabular-nums">-{formatCents(referralDiscountCents)}</span>
                   </div>
                 )}
               </div>
             )}
 
-            <div className="flex items-baseline justify-between mb-4">
+            <div className="flex items-baseline justify-between mb-1">
               <span className="text-sm text-[#A5AEBD]">
                 {effectiveDiscountCents > 0 ? 'Discounted Total' : 'Total Due'}
               </span>
               <span className="font-mono tabular-nums text-xl font-semibold text-[#F3F5F8]">
-                {formatCurrencyCents(finalTotalCents)}
+                {formatCents(finalTotalCents)}
               </span>
             </div>
+            {currency !== 'USD' && (
+              <p className="text-[11px] text-[#8E98A8] text-right mb-3 font-mono">
+                Billed in USD at checkout ({formatUsdExact(finalTotalCents)} USD)
+              </p>
+            )}
+            {currency === 'USD' && <div className="mb-3" />}
 
             {step === 'cart' ? (
               selectedMethod === 'card' ? (
@@ -1112,7 +1407,13 @@ export function CartCheckoutDrawer({
                 </button>
               ) : (
                 <p className="text-[11px] text-center text-[#8E98A8]">
-                  Complete the {selectedMethod === 'plaid_ach' ? 'Plaid US Bank ACH' : 'Manual Bank Transfer'} authorization form above.
+                  Complete the{' '}
+                  {selectedMethod === 'google_pay'
+                    ? 'Google Pay (G Pay) button checkout'
+                    : selectedMethod === 'plaid_ach'
+                      ? 'Plaid US Bank ACH authorization form'
+                      : 'Manual Bank Transfer authorization form'}{' '}
+                  above.
                 </p>
               )
             ) : step === '3ds' ? (
@@ -1146,7 +1447,7 @@ export function CartCheckoutDrawer({
                   className="w-full py-2.5 px-4 text-sm font-medium text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] disabled:opacity-60 transition-colors inline-flex items-center justify-center gap-2"
                 >
                   <Lock className="w-4 h-4" />
-                  {submitting ? 'Processing payment...' : `Pay ${formatCurrencyCents(finalTotalCents)}`}
+                  {submitting ? 'Processing payment...' : `Pay ${formatUsdExact(finalTotalCents)}`}
                 </button>
                 <button
                   type="button"

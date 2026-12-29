@@ -14,7 +14,9 @@ import {
   MARKET_SYMBOLS,
   SOFTWARE_CATALOG,
   STARTER_PRODUCT,
+  getIndicatorBundleById,
   getProductById,
+  indicatorBundleToSoftwareProduct,
   type BillingPlan,
   type PlatformKey,
 } from '../src/shared/catalog.ts';
@@ -71,6 +73,7 @@ import {
   getPersistenceStatus,
   getPlaidCursorDoc,
   getPromoCodeDoc,
+  getReferralCodeDoc,
   hasProcessedWebhookDoc,
   incrementPromoRedemptionDoc,
   initServerFirestore,
@@ -94,6 +97,7 @@ import {
   updateOrderRefundInFirestore,
   type PersistedCatalogOverride,
   type PersistedPromoCode,
+  type PersistedReferralCode,
 } from './firestoreRepo.ts';
 
 const ADMIN_EMAILS = new Set(['maxblanc4577@gmail.com']);
@@ -172,6 +176,13 @@ const WHOP_OAUTH_TOKEN_URL = `${WHOP_OAUTH_ORIGIN}/oauth/token`;
 const WHOP_OAUTH_USERINFO_URL = `${WHOP_OAUTH_ORIGIN}/oauth/userinfo`;
 const STRIPE_SECRET_KEY = normalizeSecret(process.env.STRIPE_SECRET_KEY);
 const STRIPE_WEBHOOK_SECRET = normalizeSecret(process.env.STRIPE_WEBHOOK_SECRET);
+const GOOGLE_PAY_MERCHANT_ID = normalizeSecret(process.env.GOOGLE_PAY_MERCHANT_ID);
+const GOOGLE_PAY_MERCHANT_NAME =
+  normalizeSecret(process.env.GOOGLE_PAY_MERCHANT_NAME) || 'MaximeFX Trading Systems';
+const GOOGLE_PAY_ENV: 'TEST' | 'PRODUCTION' =
+  (process.env.GOOGLE_PAY_ENV || '').trim().toUpperCase() === 'PRODUCTION'
+    ? 'PRODUCTION'
+    : 'TEST';
 const LICENSE_SIGNING_SECRET =
   normalizeSecret(process.env.LICENSE_SIGNING_SECRET) || crypto.randomBytes(32).toString('hex');
 const ADMIN_PASSCODE = normalizeSecret(process.env.ADMIN_PASSCODE);
@@ -241,18 +252,21 @@ function tryParseServiceAccountJson(raw: string): Record<string, unknown> | null
     if (candidate.includes('\\"')) {
       attempts.push(candidate.replace(/\\"/g, '"').replace(/\\\\n/g, '\\n'));
     }
-  } else if (/^[A-Za-z0-9+/=_-]+$/.test(candidate) && candidate.length >= 32) {
-    try {
-      const normalized = candidate.replace(/-/g, '+').replace(/_/g, '/');
-      const decoded = Buffer.from(normalized, 'base64').toString('utf8').trim();
-      if (decoded.startsWith('{')) {
-        attempts.push(decoded);
-        if (decoded.includes('\n')) {
-          attempts.push(decoded.replace(/\r?\n/g, '\\n'));
+  } else {
+    const compact = candidate.replace(/\s+/g, '');
+    if (/^[A-Za-z0-9+/=_-]+$/.test(compact) && compact.length >= 32) {
+      try {
+        const normalized = compact.replace(/-/g, '+').replace(/_/g, '/');
+        const decoded = Buffer.from(normalized, 'base64').toString('utf8').trim();
+        if (decoded.startsWith('{')) {
+          attempts.push(decoded);
+          if (decoded.includes('\n')) {
+            attempts.push(decoded.replace(/\r?\n/g, '\\n'));
+          }
         }
+      } catch {
+        // Not valid base64
       }
-    } catch {
-      // Not valid base64
     }
   }
 
@@ -279,6 +293,41 @@ function normalizePrivateKey(raw: unknown): string {
     .trim();
 }
 
+type ServiceAccountEnvIssue =
+  | 'missing'
+  | 'placeholder'
+  | 'too_short_not_json'
+  | 'invalid_json_or_base64'
+  | 'missing_required_fields'
+  | 'valid';
+
+function describeServiceAccountEnv(raw: string): ServiceAccountEnvIssue {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'missing';
+  if (/^(MY_|YOUR_|CHANGE_ME|REPLACE_|PLACEHOLDER|TODO)/i.test(trimmed)) return 'placeholder';
+  const parsed = tryParseServiceAccountJson(trimmed);
+  if (!parsed) {
+    if (!trimmed.startsWith('{') && trimmed.length < 200) {
+      return 'too_short_not_json';
+    }
+    return 'invalid_json_or_base64';
+  }
+  const projectId = normalizeSecret(String(parsed.project_id || parsed.projectId || ''));
+  const clientEmail = normalizeSecret(String(parsed.client_email || parsed.clientEmail || ''));
+  const privateKey = normalizePrivateKey(parsed.private_key || parsed.privateKey);
+  if (!projectId || !clientEmail || !privateKey.includes('BEGIN PRIVATE KEY')) {
+    return 'missing_required_fields';
+  }
+  return 'valid';
+}
+
+const clientConfigProjectId =
+  firebaseClientConfig &&
+  typeof firebaseClientConfig.projectId === 'string' &&
+  firebaseClientConfig.projectId !== 'remixed-project-id'
+    ? firebaseClientConfig.projectId
+    : '';
+
 function readFirebaseServiceAccountFromEnv(): FirebaseServiceAccountEnv | null {
   const rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
   if (rawJson) {
@@ -294,8 +343,9 @@ function readFirebaseServiceAccountFromEnv(): FirebaseServiceAccountEnv | null {
       !/^(MY_|YOUR_|CHANGE_ME|REPLACE_|PLACEHOLDER|TODO)/i.test(rawJson) &&
       (rawJson.includes('{') || rawJson.length >= 32)
     ) {
+      const issue = describeServiceAccountEnv(rawJson);
       console.warn(
-        '[Firebase Admin] FIREBASE_SERVICE_ACCOUNT_JSON could not be parsed as valid service-account JSON; using projectId fallback.',
+        `[Firebase Admin] Ignoring invalid FIREBASE_SERVICE_ACCOUNT_JSON (reason=${issue}, length=${rawJson.length}); using projectId ID-token verifier for ${clientConfigProjectId || 'configured project'}.`,
       );
     }
   }
@@ -309,19 +359,31 @@ function readFirebaseServiceAccountFromEnv(): FirebaseServiceAccountEnv | null {
   return null;
 }
 
+const rawServiceAccountJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+const serviceAccountEnvIssue = describeServiceAccountEnv(rawServiceAccountJson);
+const serviceAccountJsonProvided =
+  serviceAccountEnvIssue !== 'missing' && serviceAccountEnvIssue !== 'placeholder';
 const serviceAccountCreds = readFirebaseServiceAccountFromEnv();
-const clientConfigProjectId =
-  firebaseClientConfig &&
-  typeof firebaseClientConfig.projectId === 'string' &&
-  firebaseClientConfig.projectId !== 'remixed-project-id'
-    ? firebaseClientConfig.projectId
-    : '';
-const fallbackProjectId =
-  normalizeSecret(process.env.FIREBASE_PROJECT_ID) || clientConfigProjectId;
-const adminProjectId = serviceAccountCreds?.projectId || fallbackProjectId;
-const firebaseProjectMatchesClient = Boolean(
-  adminProjectId && clientConfigProjectId && adminProjectId === clientConfigProjectId,
+const serviceAccountJsonParseFailed = Boolean(serviceAccountJsonProvided && !serviceAccountCreds);
+const envProjectIdRaw = normalizeSecret(process.env.FIREBASE_PROJECT_ID);
+const hasSplitServiceAccountFields = Boolean(
+  normalizeSecret(process.env.FIREBASE_CLIENT_EMAIL) &&
+    normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY).includes('BEGIN PRIVATE KEY'),
 );
+const fallbackProjectId = envProjectIdRaw || clientConfigProjectId;
+const adminProjectId = serviceAccountCreds?.projectId || fallbackProjectId;
+const serviceAccountProjectMismatch = Boolean(
+  serviceAccountCreds?.projectId &&
+    clientConfigProjectId &&
+    serviceAccountCreds.projectId !== clientConfigProjectId,
+);
+const envProjectIdMismatch = Boolean(
+  !serviceAccountCreds &&
+    envProjectIdRaw &&
+    clientConfigProjectId &&
+    envProjectIdRaw !== clientConfigProjectId,
+);
+const firebaseEnvProjectMismatch = Boolean(serviceAccountProjectMismatch || envProjectIdMismatch);
 
 let firebaseVerifierMode: 'service_account' | 'project_id' | 'unconfigured' = 'unconfigured';
 
@@ -360,14 +422,24 @@ const adminApp = (() => {
 // even if a separate service-account env var targets another project.
 const tokenVerifierApp = (() => {
   if (!clientConfigProjectId) return adminApp;
-  if (adminApp && adminProjectId === clientConfigProjectId) return adminApp;
+  const activeAdminProjectId = String(adminApp?.options.projectId || '');
+  if (adminApp && activeAdminProjectId === clientConfigProjectId) return adminApp;
   const existing = getApps().find((a) => a.name === 'maximefx-token-verifier');
   if (existing) return existing;
   console.warn(
-    `[Firebase Admin] Service account project (${adminProjectId || 'unset'}) differs from client config (${clientConfigProjectId}); verifying ID tokens against ${clientConfigProjectId}.`,
+    `[Firebase Admin] Service account project differs from client config (${clientConfigProjectId}); verifying ID tokens against ${clientConfigProjectId}.`,
   );
   return initializeAdminApp({ projectId: clientConfigProjectId }, 'maximefx-token-verifier');
 })();
+
+const firebaseServiceAccountConfigured = Boolean(
+  serviceAccountCreds && firebaseVerifierMode === 'service_account',
+);
+const activeVerifierProjectId = String(tokenVerifierApp?.options.projectId || '');
+// True when the active verifier/admin credential matches the client Firebase project.
+const firebaseProjectMatchesClient = firebaseServiceAccountConfigured
+  ? !serviceAccountProjectMismatch
+  : Boolean(activeVerifierProjectId && clientConfigProjectId && activeVerifierProjectId === clientConfigProjectId);
 
 const clientFirestoreDatabaseId =
   firebaseClientConfig &&
@@ -376,13 +448,40 @@ const clientFirestoreDatabaseId =
     ? firebaseClientConfig.firestoreDatabaseId
     : '(default)';
 
+const persistenceReasonOverride = serviceAccountJsonParseFailed
+  ? 'invalid_service_account_json'
+  : serviceAccountProjectMismatch
+    ? 'service_account_project_mismatch'
+    : undefined;
+
 // Durable Firestore repository activates strictly when a matching service account is present.
-initServerFirestore({
+const initialPersistence = initServerFirestore({
   adminApp,
   databaseId: clientFirestoreDatabaseId,
-  hasServiceAccount: Boolean(serviceAccountCreds && firebaseVerifierMode === 'service_account'),
-  projectMatchesClient: firebaseProjectMatchesClient,
+  hasServiceAccount: firebaseServiceAccountConfigured,
+  projectMatchesClient: !serviceAccountProjectMismatch,
+  reasonOverride: persistenceReasonOverride,
 });
+
+console.info(
+  '[Firebase Alignment]',
+  JSON.stringify({
+    clientProjectId: clientConfigProjectId || null,
+    hasServiceAccountJson: serviceAccountJsonProvided,
+    serviceAccountJsonLength: rawServiceAccountJson.length,
+    serviceAccountIssue: serviceAccountEnvIssue,
+    serviceAccountParsed: Boolean(serviceAccountCreds),
+    serviceAccountJsonParseFailed,
+    hasSplitServiceAccountFields,
+    hasFirebaseProjectIdEnv: Boolean(envProjectIdRaw),
+    firebaseVerifierMode,
+    firebaseProjectMatchesClient,
+    firebaseEnvProjectMismatch,
+    firestorePersistence: initialPersistence.mode,
+    firestoreReason: initialPersistence.reason || null,
+    firestoreDatabaseId: initialPersistence.databaseId,
+  }),
+);
 
 setSecurityAuditPersistenceListener((entry) => {
   void saveSecurityAuditDoc(entry);
@@ -633,7 +732,7 @@ interface FulfillmentRecord {
     productIds: string[];
     totalCents: number;
     currency: 'USD';
-    paymentMethod: 'whop' | 'stripe' | 'sandbox_card';
+    paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay';
     paymentStatus: 'paid' | 'refunded';
     receiptRef: string;
     billingName: string;
@@ -802,7 +901,7 @@ function buildFulfillmentFromItems(params: {
   eventType: string;
   uid: string;
   items: { productId: string; planType: BillingPlan }[];
-  paymentMethod: 'whop' | 'stripe' | 'sandbox_card';
+  paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay';
   receiptRef: string;
   billingName: string;
   last4: string;
@@ -1115,11 +1214,26 @@ const createCheckoutSchema = z.object({
   items: z.array(cartItemSchema).min(1).max(10),
   provider: z.enum(['auto', 'stripe', 'whop']).optional(),
   promoCode: z.string().trim().max(32).optional(),
+  referralCode: z.string().trim().max(24).optional(),
 });
 
 const validatePromoSchema = z.object({
   code: z.string().trim().min(2).max(32),
   items: z.array(cartItemSchema).min(1).max(10),
+});
+
+const validateReferralSchema = z.object({
+  code: z.string().trim().min(4).max(24),
+  items: z.array(cartItemSchema).min(1).max(10),
+});
+
+const googlePayChargeSchema = z.object({
+  items: z.array(cartItemSchema).min(1).max(10),
+  promoCode: z.string().trim().max(32).optional(),
+  referralCode: z.string().trim().max(24).optional(),
+  billingName: z.string().trim().min(2).max(120),
+  cardLast4: z.string().regex(/^[0-9]{4}$/).optional(),
+  paymentToken: z.string().trim().max(4096).optional(),
 });
 
 const adminCreatePromoSchema = z.object({
@@ -1145,12 +1259,14 @@ const plaidCreateTransferSchema = z.object({
   consentAccepted: z.literal(true),
   items: z.array(cartItemSchema).min(1).max(10),
   promoCode: z.string().trim().max(32).optional(),
+  referralCode: z.string().trim().max(24).optional(),
 });
 
 const manualBankOrderSchema = z.object({
   legalName: z.string().trim().min(2).max(120),
   items: z.array(cartItemSchema).min(1).max(10),
   promoCode: z.string().trim().max(32).optional(),
+  referralCode: z.string().trim().max(24).optional(),
 });
 
 const plaidSandboxSimulateSchema = z.object({
@@ -1227,6 +1343,22 @@ function buildPriceLineItems(
         platform: item.platform,
         unitPriceCents,
         seatLimit,
+      });
+      continue;
+    }
+
+    const bundle = getIndicatorBundleById(item.productId);
+    if (bundle) {
+      const bp = indicatorBundleToSoftwareProduct(bundle);
+      const unitPriceCents =
+        item.planType === 'lifetime' ? bp.lifetimePriceCents : bp.monthlyPriceCents;
+      resolved.push({
+        productId: bp.id,
+        productName: bp.name,
+        planType: item.planType,
+        platform: item.platform,
+        unitPriceCents,
+        seatLimit: item.planType === 'lifetime' ? bp.seatLimitLifetime : bp.seatLimitMonthly,
       });
       continue;
     }
@@ -1335,6 +1467,125 @@ async function applyPromoDiscount(
     discountCents,
     totalCents: subtotalCents - discountCents,
   };
+}
+
+async function resolveOptionalBearerUid(req: Request): Promise<string | null> {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ') || !tokenVerifierApp) return null;
+  const token = header.slice('Bearer '.length).trim();
+  if (!token) return null;
+  try {
+    const decoded = await getAdminAuth(tokenVerifierApp).verifyIdToken(token);
+    return decoded.uid;
+  } catch {
+    return null;
+  }
+}
+
+async function applyReferralDiscount(
+  rawCode: string | undefined,
+  subtotalCents: number,
+  buyerUid: string | null,
+): Promise<{
+  applied: boolean;
+  error?: string;
+  referral?: PersistedReferralCode;
+  buyerDiscountPct: number;
+  discountCents: number;
+  totalCents: number;
+}> {
+  if (!rawCode || !rawCode.trim()) {
+    return { applied: false, buyerDiscountPct: 0, discountCents: 0, totalCents: subtotalCents };
+  }
+  const normalized = rawCode.trim().toUpperCase();
+  if (!/^[A-Z0-9_-]{4,24}$/.test(normalized)) {
+    return {
+      applied: false,
+      error: 'Enter a valid referral code.',
+      buyerDiscountPct: 0,
+      discountCents: 0,
+      totalCents: subtotalCents,
+    };
+  }
+  const referral = await getReferralCodeDoc(normalized, {
+    projectId: firebaseClientConfig.projectId,
+    databaseId: firebaseClientConfig.firestoreDatabaseId || '(default)',
+  });
+  if (!referral || !referral.active) {
+    return {
+      applied: false,
+      error: 'Referral code not found or inactive.',
+      buyerDiscountPct: 0,
+      discountCents: 0,
+      totalCents: subtotalCents,
+    };
+  }
+  if (buyerUid && referral.ownerId && referral.ownerId === buyerUid) {
+    return {
+      applied: false,
+      error: 'You cannot apply your own referral code.',
+      buyerDiscountPct: 0,
+      discountCents: 0,
+      totalCents: subtotalCents,
+    };
+  }
+  const pct = Math.min(25, Math.max(1, Math.round(Number(referral.buyerDiscountPct) || 10)));
+  const rawDiscount = Math.round((subtotalCents * pct) / 100);
+  const maxDiscount = Math.max(0, subtotalCents - 100);
+  const discountCents = Math.min(rawDiscount, maxDiscount);
+  return {
+    applied: discountCents > 0,
+    referral,
+    buyerDiscountPct: pct,
+    discountCents,
+    totalCents: subtotalCents - discountCents,
+  };
+}
+
+async function applyCheckoutDiscount(params: {
+  promoCode?: string;
+  referralCode?: string;
+  subtotalCents: number;
+  buyerUid: string | null;
+}): Promise<{
+  applied: boolean;
+  kind?: 'promo' | 'referral';
+  error?: string;
+  promo?: PersistedPromoCode;
+  referral?: PersistedReferralCode;
+  code?: string;
+  discountCents: number;
+  totalCents: number;
+}> {
+  if (params.promoCode && params.promoCode.trim()) {
+    const promo = await applyPromoDiscount(params.promoCode, params.subtotalCents);
+    if (promo.error) {
+      return { applied: false, error: promo.error, discountCents: 0, totalCents: params.subtotalCents };
+    }
+    return {
+      applied: promo.applied,
+      kind: promo.applied ? 'promo' : undefined,
+      promo: promo.promo,
+      code: promo.promo?.code,
+      discountCents: promo.discountCents,
+      totalCents: promo.totalCents,
+    };
+  }
+  if (params.referralCode && params.referralCode.trim()) {
+    const ref = await applyReferralDiscount(params.referralCode, params.subtotalCents, params.buyerUid);
+    if (ref.error) {
+      return { applied: false, error: ref.error, discountCents: 0, totalCents: params.subtotalCents };
+    }
+    return {
+      applied: ref.applied,
+      kind: ref.applied ? 'referral' : undefined,
+      referral: ref.referral,
+      code: ref.referral?.code,
+      discountCents: ref.discountCents,
+      totalCents: ref.totalCents,
+    };
+  }
+  return { applied: false, discountCents: 0, totalCents: params.subtotalCents };
 }
 
 // -----------------------------------------------------------------------------
@@ -2434,8 +2685,12 @@ export function createApiApp(): express.Express {
       webhookSecretConfigured,
       firebaseAdminReady: Boolean(tokenVerifierApp),
       firebaseVerifierMode,
+      firebaseServiceAccountConfigured,
       firebaseProjectMatchesClient,
+      firebaseEnvProjectMismatch,
       firestorePersistence: persistence.mode,
+      ...(persistence.reason ? { firestorePersistenceReason: persistence.reason } : {}),
+      firestoreDatabaseId: persistence.databaseId,
       firestoreDegraded: persistence.degraded,
       isProduction: IS_PROD,
       nodeVersion: process.version,
@@ -2456,6 +2711,11 @@ export function createApiApp(): express.Express {
       stripeWebhookConfigured: Boolean(stripeClient && STRIPE_WEBHOOK_SECRET),
       plaidConfigured: isPlaidConfigured(),
       plaidEnv: getPlaidEnv(),
+      googlePayConfigured: Boolean(GOOGLE_PAY_MERCHANT_ID && stripeClient),
+      googlePayMerchantId: GOOGLE_PAY_MERCHANT_ID || '',
+      googlePayMerchantName: GOOGLE_PAY_MERCHANT_NAME,
+      googlePayEnv: GOOGLE_PAY_ENV,
+      googlePayGateway: stripeClient && GOOGLE_PAY_MERCHANT_ID ? 'stripe' : 'sandbox',
       manualBankEnabled: true,
       webhookConfigured: Boolean(
         WHOP_WEBHOOK_SECRET || (stripeClient && STRIPE_WEBHOOK_SECRET) || isPlaidConfigured(),
@@ -4287,9 +4547,14 @@ export function createApiApp(): express.Express {
         stripeWebhookConfigured: Boolean(stripeClient && STRIPE_WEBHOOK_SECRET),
         plaidConfigured: isPlaidConfigured(),
         plaidEnv: getPlaidEnv(),
+        googlePayConfigured: Boolean(GOOGLE_PAY_MERCHANT_ID && stripeClient),
+        googlePayEnv: GOOGLE_PAY_ENV,
         firebaseAdminReady: Boolean(tokenVerifierApp),
+        firebaseServiceAccountConfigured,
         firebaseProjectMatchesClient,
+        firebaseEnvProjectMismatch,
         firestorePersistence: persistence.mode,
+        ...(persistence.reason ? { firestorePersistenceReason: persistence.reason } : {}),
         firestoreDegraded: persistence.degraded,
         firestoreDatabaseId: persistence.databaseId,
         adminPasscodeConfigured: Boolean(ADMIN_PASSCODE),
@@ -4968,13 +5233,41 @@ export function createApiApp(): express.Express {
           ? persistence.degraded
             ? 'Service account configured; Firestore temporarily in backoff.'
             : `Connected to Firestore (${persistence.databaseId}).`
-          : firebaseProjectMatchesClient
-            ? 'Token verifier ready; running server logs in memory fallback.'
-            : 'Token verifier active (project ID mismatch on server env vars).',
+          : persistence.reason === 'invalid_service_account_json'
+            ? serviceAccountEnvIssue === 'too_short_not_json'
+              ? `FIREBASE_SERVICE_ACCOUNT_JSON is only ${rawServiceAccountJson.length} chars (not service-account JSON). Remove it to keep project_id token verification clean${envProjectIdMismatch ? `; also align or remove FIREBASE_PROJECT_ID (expected ${clientConfigProjectId})` : ''}.`
+              : `FIREBASE_SERVICE_ACCOUNT_JSON could not be parsed (${serviceAccountEnvIssue}); check or remove it.`
+            : persistence.reason === 'service_account_project_mismatch'
+              ? `Service account project ID does not match firebase-applet-config.json (${clientConfigProjectId}).`
+              : envProjectIdMismatch
+                ? `Token verifier active against client project (${clientConfigProjectId}); FIREBASE_PROJECT_ID env var differs from client config.`
+                : 'Token verifier ready against client project; running server logs in memory fallback (no matching service account configured).',
+    };
+
+    const googlePayLiveReady =
+      GOOGLE_PAY_ENV === 'PRODUCTION' && Boolean(GOOGLE_PAY_MERCHANT_ID) && Boolean(stripeClient);
+    const googlePayConfigured = Boolean(GOOGLE_PAY_MERCHANT_ID && stripeClient);
+    const google_pay = {
+      provider: 'google_pay' as const,
+      configured: googlePayConfigured,
+      ok: googlePayConfigured && (GOOGLE_PAY_ENV !== 'PRODUCTION' || googlePayLiveReady),
+      latencyMs: 0,
+      mode: GOOGLE_PAY_ENV === 'PRODUCTION' ? 'production' : 'test',
+      detail: googlePayLiveReady
+        ? 'Production merchant ID and Stripe gateway key are configured.'
+        : GOOGLE_PAY_ENV === 'PRODUCTION'
+          ? 'PRODUCTION mode requires both GOOGLE_PAY_MERCHANT_ID and STRIPE_SECRET_KEY.'
+          : googlePayConfigured
+            ? 'TEST mode active with merchant ID and Stripe gateway ready.'
+            : !GOOGLE_PAY_MERCHANT_ID && !stripeClient
+              ? 'Sandbox active. Set GOOGLE_PAY_MERCHANT_ID and STRIPE_SECRET_KEY for live charges.'
+              : !GOOGLE_PAY_MERCHANT_ID
+                ? 'Stripe ready; set GOOGLE_PAY_MERCHANT_ID to enable live Google Pay.'
+                : 'GOOGLE_PAY_MERCHANT_ID set; connect STRIPE_SECRET_KEY to process live tokens.',
     };
 
     res.json({
-      providers: [whop, stripe, plaid, firebase],
+      providers: [whop, stripe, plaid, google_pay, firebase],
       checkedAt: new Date().toISOString(),
     });
   });
@@ -5005,6 +5298,39 @@ export function createApiApp(): express.Express {
       label: result.promo.label,
       discountType: result.promo.discountType,
       discountValue: result.promo.discountValue,
+      subtotalCents: summary.totalCents,
+      discountCents: result.discountCents,
+      totalCents: result.totalCents,
+    });
+  });
+
+  // Server-authoritative referral validation (rejects self-referral and inactive codes)
+  app.post('/api/checkout/validate-referral', checkoutRateLimit, async (req: Request, res: Response) => {
+    const parsed = validateReferralSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Enter a valid referral code.' });
+      return;
+    }
+    const buyerUid = await resolveOptionalBearerUid(req);
+    let summary;
+    try {
+      const overrides = await listCatalogOverrideDocs();
+      summary = buildPriceLineItems(parsed.data.items, overrides);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid cart items.' });
+      return;
+    }
+    const result = await applyReferralDiscount(parsed.data.code, summary.totalCents, buyerUid);
+    if (!result.applied || !result.referral) {
+      res.status(400).json({ error: result.error || 'Referral code could not be applied.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      code: result.referral.code,
+      ownerId: result.referral.ownerId,
+      buyerDiscountPct: result.buyerDiscountPct,
+      creditPct: Math.min(30, Math.max(1, Math.round(Number(result.referral.creditPct) || 20))),
       subtotalCents: summary.totalCents,
       discountCents: result.discountCents,
       totalCents: result.totalCents,
@@ -5166,15 +5492,22 @@ export function createApiApp(): express.Express {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid cart items.' });
       return;
     }
-    const plaidPromo = await applyPromoDiscount(parsed.data.promoCode, summary.totalCents);
-    if (parsed.data.promoCode && plaidPromo.error) {
-      res.status(400).json({ error: plaidPromo.error });
+    const plaidDiscount = await applyCheckoutDiscount({
+      promoCode: parsed.data.promoCode,
+      referralCode: parsed.data.referralCode,
+      subtotalCents: summary.totalCents,
+      buyerUid: caller.uid,
+    });
+    if (plaidDiscount.error) {
+      res.status(400).json({ error: plaidDiscount.error });
       return;
     }
-    if (plaidPromo.applied && plaidPromo.promo) {
-      summary = { ...summary, totalCents: plaidPromo.totalCents };
-      plaidPromo.promo.redemptions += 1;
-      void incrementPromoRedemptionDoc(plaidPromo.promo.code);
+    if (plaidDiscount.applied) {
+      summary = { ...summary, totalCents: plaidDiscount.totalCents };
+      if (plaidDiscount.kind === 'promo' && plaidDiscount.promo) {
+        plaidDiscount.promo.redemptions += 1;
+        void incrementPromoRedemptionDoc(plaidDiscount.promo.code);
+      }
     }
 
     const amountStr = (summary.totalCents / 100).toFixed(2);
@@ -5468,15 +5801,22 @@ export function createApiApp(): express.Express {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid cart items.' });
       return;
     }
-    const bankPromo = await applyPromoDiscount(parsed.data.promoCode, summary.totalCents);
-    if (parsed.data.promoCode && bankPromo.error) {
-      res.status(400).json({ error: bankPromo.error });
+    const bankDiscount = await applyCheckoutDiscount({
+      promoCode: parsed.data.promoCode,
+      referralCode: parsed.data.referralCode,
+      subtotalCents: summary.totalCents,
+      buyerUid: caller.uid,
+    });
+    if (bankDiscount.error) {
+      res.status(400).json({ error: bankDiscount.error });
       return;
     }
-    if (bankPromo.applied && bankPromo.promo) {
-      summary = { ...summary, totalCents: bankPromo.totalCents };
-      bankPromo.promo.redemptions += 1;
-      void incrementPromoRedemptionDoc(bankPromo.promo.code);
+    if (bankDiscount.applied) {
+      summary = { ...summary, totalCents: bankDiscount.totalCents };
+      if (bankDiscount.kind === 'promo' && bankDiscount.promo) {
+        bankDiscount.promo.redemptions += 1;
+        void incrementPromoRedemptionDoc(bankDiscount.promo.code);
+      }
     }
     const orderId = makeSafeId('mbk');
     const bankRef = `MFX-BANK-${orderId.slice(-6).toUpperCase()}`;
@@ -5556,17 +5896,27 @@ export function createApiApp(): express.Express {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid product.' });
       return;
     }
-    const checkoutPromo = await applyPromoDiscount(parsed.data.promoCode, summary.totalCents);
-    if (parsed.data.promoCode && checkoutPromo.error) {
-      res.status(400).json({ error: checkoutPromo.error });
+    const checkoutDiscount = await applyCheckoutDiscount({
+      promoCode: parsed.data.promoCode,
+      referralCode: parsed.data.referralCode,
+      subtotalCents: summary.totalCents,
+      buyerUid: caller.uid,
+    });
+    if (checkoutDiscount.error) {
+      res.status(400).json({ error: checkoutDiscount.error });
       return;
     }
-    const discountCents = checkoutPromo.applied ? checkoutPromo.discountCents : 0;
-    const appliedPromoCode = checkoutPromo.applied && checkoutPromo.promo ? checkoutPromo.promo.code : undefined;
-    if (checkoutPromo.applied && checkoutPromo.promo) {
-      summary = { ...summary, totalCents: checkoutPromo.totalCents };
-      checkoutPromo.promo.redemptions += 1;
-      void incrementPromoRedemptionDoc(checkoutPromo.promo.code);
+    const discountCents = checkoutDiscount.applied ? checkoutDiscount.discountCents : 0;
+    const appliedPromoCode =
+      checkoutDiscount.applied && checkoutDiscount.kind === 'promo' ? checkoutDiscount.code : undefined;
+    const appliedReferralCode =
+      checkoutDiscount.applied && checkoutDiscount.kind === 'referral' ? checkoutDiscount.code : undefined;
+    if (checkoutDiscount.applied) {
+      summary = { ...summary, totalCents: checkoutDiscount.totalCents };
+      if (checkoutDiscount.kind === 'promo' && checkoutDiscount.promo) {
+        checkoutDiscount.promo.redemptions += 1;
+        void incrementPromoRedemptionDoc(checkoutDiscount.promo.code);
+      }
     }
 
     const preferredProvider = parsed.data.provider || 'auto';
@@ -5660,12 +6010,12 @@ export function createApiApp(): express.Express {
         );
 
         const stripeCoupon =
-          discountCents > 0 && appliedPromoCode
+          discountCents > 0 && (appliedPromoCode || appliedReferralCode)
             ? await stripeClient.coupons.create({
                 amount_off: discountCents,
                 currency: 'usd',
                 duration: 'once',
-                name: appliedPromoCode.slice(0, 40),
+                name: (appliedPromoCode || `REF-${appliedReferralCode}`).slice(0, 40),
               })
             : null;
 
@@ -5680,6 +6030,7 @@ export function createApiApp(): express.Express {
             uid: caller.uid,
             items: metadataItems,
             ...(appliedPromoCode ? { promoCode: appliedPromoCode, discountCents: String(discountCents) } : {}),
+            ...(appliedReferralCode ? { referralCode: appliedReferralCode, discountCents: String(discountCents) } : {}),
           },
           payment_intent_data: {
             metadata: {
@@ -5726,6 +6077,9 @@ export function createApiApp(): express.Express {
       email: caller.email,
       items: summary.resolved,
       totalCents: summary.totalCents,
+      discountCents,
+      ...(appliedReferralCode ? { referralCode: appliedReferralCode } : {}),
+      ...(appliedPromoCode ? { promoCode: appliedPromoCode } : {}),
       exp: Date.now() + 30 * 60 * 1000,
     });
     recordSecurityEvent({
@@ -5739,6 +6093,8 @@ export function createApiApp(): express.Express {
       mode: 'sandbox',
       checkoutToken,
       totalCents: summary.totalCents,
+      discountCents,
+      ...(appliedReferralCode ? { referralCode: appliedReferralCode } : {}),
       items: summary.resolved,
     });
   });
@@ -5845,6 +6201,171 @@ export function createApiApp(): express.Express {
     });
 
     res.json({
+      order: fulfillment.order,
+      licenses: fulfillment.licenses,
+      eventType: fulfillment.eventType,
+    });
+  });
+
+  // Google Pay (G Pay) payment portal endpoint (live Stripe PaymentIntent when PRODUCTION + configured,
+  // or honest server-authoritative sandbox fulfillment in TEST mode).
+  app.post('/api/payments/google-pay/charge', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+
+    const parsed = googlePayChargeSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please enter valid Google Pay billing and cart details.' });
+      return;
+    }
+
+    let summary;
+    try {
+      const overrides = await listCatalogOverrideDocs();
+      summary = buildPriceLineItems(parsed.data.items, overrides);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid cart items.' });
+      return;
+    }
+
+    let finalTotalCents = summary.totalCents;
+    let appliedPromoCode: string | undefined;
+    let appliedReferralCode: string | undefined;
+    let discountCents = 0;
+    const gpayDiscount = await applyCheckoutDiscount({
+      promoCode: parsed.data.promoCode,
+      referralCode: parsed.data.referralCode,
+      subtotalCents: summary.totalCents,
+      buyerUid: caller.uid,
+    });
+    if (gpayDiscount.error) {
+      res.status(400).json({ error: gpayDiscount.error });
+      return;
+    }
+    if (gpayDiscount.applied) {
+      finalTotalCents = gpayDiscount.totalCents;
+      discountCents = gpayDiscount.discountCents;
+      if (gpayDiscount.kind === 'promo') appliedPromoCode = gpayDiscount.code;
+      if (gpayDiscount.kind === 'referral') appliedReferralCode = gpayDiscount.code;
+    }
+
+    const liveReady =
+      GOOGLE_PAY_ENV === 'PRODUCTION' && Boolean(GOOGLE_PAY_MERCHANT_ID) && Boolean(stripeClient);
+    let receiptRef = `GPAY-SBX-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    let last4 = parsed.data.cardLast4 || '4242';
+    let mode: 'live' | 'sandbox' = 'sandbox';
+    let eventType = 'google_pay.succeeded (sandbox)';
+
+    if (GOOGLE_PAY_ENV === 'PRODUCTION' && !liveReady) {
+      res.status(503).json({
+        error:
+          'Google Pay production mode requires GOOGLE_PAY_MERCHANT_ID and STRIPE_SECRET_KEY to be configured.',
+      });
+      return;
+    }
+
+    if (liveReady && stripeClient) {
+      const rawToken = (parsed.data.paymentToken || '').trim();
+      if (!rawToken) {
+        res.status(400).json({ error: 'Missing Google Pay payment token.' });
+        return;
+      }
+      let stripeTokenId = rawToken;
+      if (rawToken.startsWith('{')) {
+        try {
+          const parsedTok = JSON.parse(rawToken) as { id?: unknown };
+          if (typeof parsedTok.id === 'string' && parsedTok.id.trim()) {
+            stripeTokenId = parsedTok.id.trim();
+          }
+        } catch {
+          // Leave rawToken for validation error below
+        }
+      }
+      if (!/^(tok|pm)_[A-Za-z0-9_]{8,}$/.test(stripeTokenId)) {
+        res.status(400).json({ error: 'Invalid Google Pay gateway token returned for Stripe.' });
+        return;
+      }
+
+      const itemsSummaryText = summary.resolved
+        .map((r) => `${r.productName} (${r.planType})`)
+        .join(', ')
+        .slice(0, 300);
+
+      try {
+        const paymentMethodId = stripeTokenId.startsWith('pm_')
+          ? stripeTokenId
+          : (
+              await stripeClient.paymentMethods.create({
+                type: 'card',
+                card: { token: stripeTokenId },
+              })
+            ).id;
+
+        const paymentIntent = await stripeClient.paymentIntents.create({
+          amount: finalTotalCents,
+          currency: 'usd',
+          confirm: true,
+          payment_method: paymentMethodId,
+          automatic_payment_methods: { enabled: true, allow_redirects: 'never' },
+          description: `MaximeFX Google Pay (${itemsSummaryText})`,
+          metadata: {
+            uid: caller.uid,
+            channel: 'google_pay',
+            ...(appliedPromoCode ? { promoCode: appliedPromoCode } : {}),
+            ...(appliedReferralCode ? { referralCode: appliedReferralCode, discountCents: String(discountCents) } : {}),
+          },
+        });
+
+        if (paymentIntent.status !== 'succeeded') {
+          res.status(402).json({
+            error: `Google Pay payment status is "${paymentIntent.status}". Please retry or choose another payment method.`,
+          });
+          return;
+        }
+        receiptRef = `GPAY-${paymentIntent.id.slice(-10).toUpperCase()}`;
+        mode = 'live';
+        eventType = 'google_pay.succeeded';
+      } catch (err) {
+        recordSecurityEvent({
+          event: 'checkout.failed',
+          req,
+          uid: caller.uid,
+          detail: 'Google Pay Stripe charge declined',
+        });
+        res.status(402).json({
+          error: err instanceof Error ? err.message : 'Google Pay payment could not be completed.',
+        });
+        return;
+      }
+    }
+
+    const fulfillment = buildFulfillmentFromItems({
+      externalRef: receiptRef,
+      eventType,
+      uid: caller.uid,
+      items: parsed.data.items.map((i) => ({ productId: i.productId, planType: i.planType })),
+      paymentMethod: 'google_pay',
+      receiptRef,
+      billingName: parsed.data.billingName,
+      last4,
+      amountTotalCents: finalTotalCents,
+    });
+
+    if (appliedPromoCode) {
+      void incrementPromoRedemptionDoc(appliedPromoCode);
+    }
+
+    recordSecurityEvent({
+      event: 'checkout.confirmed',
+      req,
+      uid: caller.uid,
+      detail: `${receiptRef} Google Pay (${mode}) $${(finalTotalCents / 100).toFixed(2)}`,
+    });
+
+    res.json({
+      ok: true,
+      mode,
+      receiptRef,
       order: fulfillment.order,
       licenses: fulfillment.licenses,
       eventType: fulfillment.eventType,

@@ -82,6 +82,11 @@ export async function fetchCheckoutConfig(): Promise<{
   stripeWebhookConfigured?: boolean;
   plaidConfigured?: boolean;
   plaidEnv?: 'sandbox' | 'production';
+  googlePayConfigured?: boolean;
+  googlePayMerchantId?: string;
+  googlePayMerchantName?: string;
+  googlePayEnv?: 'TEST' | 'PRODUCTION';
+  googlePayGateway?: 'stripe' | 'sandbox';
   manualBankEnabled?: boolean;
   webhookConfigured: boolean;
   webhookEndpoint: string;
@@ -109,6 +114,11 @@ export async function fetchCheckoutConfig(): Promise<{
       stripeWebhookConfigured: false,
       plaidConfigured: false,
       plaidEnv: 'sandbox',
+      googlePayConfigured: false,
+      googlePayMerchantId: '',
+      googlePayMerchantName: 'MaximeFX Trading Systems',
+      googlePayEnv: 'TEST',
+      googlePayGateway: 'sandbox',
       manualBankEnabled: true,
       webhookConfigured: false,
       webhookEndpoint: '/api/webhooks/whop',
@@ -126,6 +136,11 @@ export async function fetchCheckoutConfig(): Promise<{
     stripeWebhookConfigured?: boolean;
     plaidConfigured?: boolean;
     plaidEnv?: 'sandbox' | 'production';
+    googlePayConfigured?: boolean;
+    googlePayMerchantId?: string;
+    googlePayMerchantName?: string;
+    googlePayEnv?: 'TEST' | 'PRODUCTION';
+    googlePayGateway?: 'stripe' | 'sandbox';
     manualBankEnabled?: boolean;
     webhookConfigured: boolean;
     webhookEndpoint: string;
@@ -668,12 +683,15 @@ export async function createCheckoutSession(params: {
   items: CartItem[];
   provider?: 'auto' | 'stripe' | 'whop';
   promoCode?: string;
+  referralCode?: string;
 }): Promise<
   | { mode: 'whop' | 'stripe'; url: string; sessionId: string }
   | {
       mode: 'sandbox';
       checkoutToken: string;
       totalCents: number;
+      discountCents?: number;
+      referralCode?: string;
       items: {
         productId: string;
         productName: string;
@@ -686,7 +704,12 @@ export async function createCheckoutSession(params: {
 > {
   const res = await fetchAuthed('/api/checkout/create-session', {
     method: 'POST',
-    body: JSON.stringify({ items: params.items, provider: params.provider || 'auto' }),
+    body: JSON.stringify({
+      items: params.items,
+      provider: params.provider || 'auto',
+      ...(params.promoCode ? { promoCode: params.promoCode } : {}),
+      ...(params.referralCode ? { referralCode: params.referralCode } : {}),
+    }),
   });
   if (res.status === 404) {
     throw new Error(
@@ -921,9 +944,14 @@ export interface AdminOverviewSnapshot {
     stripeWebhookConfigured: boolean;
     plaidConfigured?: boolean;
     plaidEnv?: 'sandbox' | 'production';
+    googlePayConfigured?: boolean;
+    googlePayEnv?: 'TEST' | 'PRODUCTION';
     firebaseAdminReady: boolean;
+    firebaseServiceAccountConfigured?: boolean;
     firebaseProjectMatchesClient?: boolean;
+    firebaseEnvProjectMismatch?: boolean;
     firestorePersistence?: 'durable' | 'memory_fallback';
+    firestorePersistenceReason?: string;
     firestoreDegraded?: boolean;
     firestoreDatabaseId?: string;
     adminPasscodeConfigured: boolean;
@@ -1212,6 +1240,7 @@ export async function submitPlaidTransfer(params: {
   consentAccepted: true;
   items: CartItem[];
   promoCode?: string;
+  referralCode?: string;
 }): Promise<{ order: BankOrderRecord; message: string }> {
   const res = await fetchAuthed('/api/payments/plaid/create-transfer', {
     method: 'POST',
@@ -1301,6 +1330,7 @@ export async function createManualBankOrder(params: {
   legalName: string;
   items: CartItem[];
   promoCode?: string;
+  referralCode?: string;
 }): Promise<{
   order: BankOrderRecord;
   instructions: {
@@ -1580,7 +1610,7 @@ export interface PromoCodeAdminRecord {
 }
 
 export interface ProviderHealthCheck {
-  provider: 'whop' | 'stripe' | 'plaid' | 'firebase';
+  provider: 'whop' | 'stripe' | 'plaid' | 'google_pay' | 'firebase';
   configured: boolean;
   ok: boolean;
   latencyMs: number;
@@ -1603,6 +1633,41 @@ export async function validateCheckoutPromo(params: {
   );
   if (!res.ok || !data.ok) {
     throw new Error(data.error || 'Promo code is invalid or inactive.');
+  }
+  return data;
+}
+
+export interface ReferralValidationResult {
+  ok: boolean;
+  code: string;
+  ownerId: string;
+  buyerDiscountPct: number;
+  creditPct: number;
+  subtotalCents: number;
+  discountCents: number;
+  totalCents: number;
+}
+
+export async function validateCheckoutReferral(params: {
+  code: string;
+  items: { productId: string; planType: 'lifetime' | 'monthly'; platform: 'macos' | 'windows' | 'linux' }[];
+}): Promise<ReferralValidationResult> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (auth.currentUser) {
+    const token = await auth.currentUser.getIdToken().catch(() => '');
+    if (token) headers.Authorization = `Bearer ${token}`;
+  }
+  const res = await fetch(apiUrl('/api/checkout/validate-referral'), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<ReferralValidationResult & { error?: string }>(
+    res,
+    'Unable to verify referral code.',
+  );
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error || 'Referral code not found or inactive.');
   }
   return data;
 }
@@ -1754,6 +1819,71 @@ export async function verifyAdminLicenseKey(
     throw new Error(data.error || 'Unable to verify license key.');
   }
   return data;
+}
+
+export async function chargeGooglePay(params: {
+  items: { productId: string; planType: 'lifetime' | 'monthly'; platform: 'macos' | 'windows' | 'linux' }[];
+  promoCode?: string;
+  referralCode?: string;
+  billingName: string;
+  cardLast4?: string;
+  paymentToken?: string;
+}): Promise<{
+  ok: boolean;
+  mode: 'live' | 'sandbox';
+  receiptRef: string;
+  order: {
+    id: string;
+    ownerId: string;
+    itemsSummary: string;
+    productIds: string[];
+    totalCents: number;
+    currency: 'USD';
+    paymentMethod: 'google_pay';
+    paymentStatus: 'paid';
+    receiptRef: string;
+    billingName: string;
+    last4: string;
+  };
+  licenses: IssuedLicensePayload[];
+  eventType: string;
+}> {
+  const res = await fetchAuthed('/api/payments/google-pay/charge', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    mode?: 'live' | 'sandbox';
+    receiptRef?: string;
+    order?: {
+      id: string;
+      ownerId: string;
+      itemsSummary: string;
+      productIds: string[];
+      totalCents: number;
+      currency: 'USD';
+      paymentMethod: 'google_pay';
+      paymentStatus: 'paid';
+      receiptRef: string;
+      billingName: string;
+      last4: string;
+    };
+    licenses?: IssuedLicensePayload[];
+    eventType?: string;
+    error?: string;
+  }>(res, 'Unable to process Google Pay payment.');
+  if (!res.ok || !data.order || !data.licenses || !data.receiptRef) {
+    throw new Error(data.error || 'Google Pay payment could not be completed.');
+  }
+  return {
+    ok: true,
+    mode: data.mode || 'sandbox',
+    receiptRef: data.receiptRef,
+    order: data.order,
+    licenses: data.licenses,
+    eventType: data.eventType || 'google_pay.succeeded',
+  };
 }
 
 

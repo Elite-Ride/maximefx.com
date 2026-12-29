@@ -1,5 +1,6 @@
 import { Check, Minus, ShieldCheck } from 'lucide-react';
-import { SOFTWARE_CATALOG, formatCurrencyCents, type SoftwareProduct } from '../shared/catalog';
+import { SOFTWARE_CATALOG, type SoftwareProduct } from '../shared/catalog';
+import { useCurrency } from '../lib/currency';
 
 interface PlanComparisonSectionProps {
   products?: SoftwareProduct[];
@@ -14,6 +15,7 @@ export function PlanComparisonSection({
   onSelectMonthly,
   onSelectLifetime,
 }: PlanComparisonSectionProps) {
+  const { formatCents } = useCurrency();
   const sampleProduct = products[0] || SOFTWARE_CATALOG[0];
   const minMonthly = Math.min(...products.map((p) => p.monthlyPriceCents));
   const minLifetime = Math.min(...products.map((p) => p.lifetimePriceCents));
@@ -100,7 +102,7 @@ export function PlanComparisonSection({
               <div className="text-xs font-mono uppercase tracking-wider text-slate-300">Monthly Plan</div>
               <div className="mt-2 flex items-baseline gap-1.5">
                 <span className="font-mono text-2xl font-semibold text-white tabular-nums">
-                  From {formatCurrencyCents(minMonthly)}
+                  From {formatCents(minMonthly)}
                 </span>
                 <span className="text-xs text-slate-400 font-mono">/mo</span>
               </div>
@@ -129,7 +131,7 @@ export function PlanComparisonSection({
               </div>
               <div className="mt-2 flex items-baseline gap-1.5">
                 <span className="font-mono text-2xl font-semibold text-white tabular-nums">
-                  From {formatCurrencyCents(minLifetime)}
+                  From {formatCents(minLifetime)}
                 </span>
                 <span className="text-xs text-slate-400 font-mono">once</span>
               </div>

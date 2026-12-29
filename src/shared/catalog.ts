@@ -255,6 +255,129 @@ export const SOFTWARE_CATALOG: SoftwareProduct[] = [
   },
 ];
 
+export interface Mt4StarterBundle {
+  id: string;
+  name: string;
+  badge: string;
+  tagline: string;
+  description: string;
+  includedIds: string[];
+  includedNames: string[];
+  regularPriceCents: number;
+  bundlePriceCents: number;
+  monthlyPriceCents: number;
+  savingsPct: number;
+  featured?: boolean;
+}
+
+export const MT4_STARTER_BUNDLES: Mt4StarterBundle[] = [
+  {
+    id: 'mt4-trend-starter-pack',
+    name: 'Trend Starter Pack',
+    badge: 'Save 33%',
+    tagline: '3 core MT4 trend & channel indicators',
+    description:
+      'Combine Trend Magic directional filtering, Trend DashBoard multi-timeframe alignment, and Auto Trend Channel boundaries into one ready-to-trade MT4 setup.',
+    includedIds: [
+      'trend-magic-mt4-indicator',
+      'trend-dashboard-mt4-indicator-clear-view-of-the-e834bd',
+      'auto-trend-channel-mt4-indicator',
+    ],
+    includedNames: [
+      'Trend Magic MT4 Indicator',
+      'Trend DashBoard MT4 Indicator',
+      'Auto Trend Channel MT4 Indicator',
+    ],
+    regularPriceCents: 14700,
+    bundlePriceCents: 9900,
+    monthlyPriceCents: 2900,
+    savingsPct: 33,
+  },
+  {
+    id: 'mt4-desk-essentials-pack',
+    name: 'Desk Essentials Indicator Suite',
+    badge: 'Best Value · Save 39%',
+    tagline: '5 flagship signal, S/R & pattern indicators',
+    description:
+      'Our most popular MT4 bundle pairing trend, momentum oscillator, signal arrows, fractal support/resistance zones, and automated candlestick pattern detection.',
+    includedIds: [
+      'trend-magic-mt4-indicator',
+      'trix-mt4-indicator',
+      'cci-woodie-arrows-mt4-indicator',
+      'fractal-support-and-resistance-mt4-indicator-per-b4b480',
+      'pattern-recognition-master-mt4-indicator-recogni-c81be9',
+    ],
+    includedNames: [
+      'Trend Magic MT4 Indicator',
+      'Trix MT4 Indicator',
+      'CCI Woodie Arrows MT4 Indicator',
+      'Fractal Support and Resistance MT4',
+      'Pattern Recognition Master MT4',
+    ],
+    regularPriceCents: 24500,
+    bundlePriceCents: 14900,
+    monthlyPriceCents: 3900,
+    savingsPct: 39,
+    featured: true,
+  },
+  {
+    id: 'mt4-breakout-divergence-pack',
+    name: 'Breakout & Divergence Toolkit',
+    badge: 'Save 33%',
+    tagline: '3 range breakout & reversal indicators',
+    description:
+      'Spot range compression and momentum exhaustion early with Breakout zones, Darvas Boxes levels, and FX5 MACD Divergence signals.',
+    includedIds: [
+      'breakout-mt4-indicator',
+      'darvas-boxes-mt4-indicator-great-tool-for-breako-4530a5',
+      'fx5-macd-divergence-mt4-indicator',
+    ],
+    includedNames: [
+      'Breakout MT4 Indicator',
+      'Darvas Boxes MT4 Indicator',
+      'FX5 MACD Divergence MT4 Indicator',
+    ],
+    regularPriceCents: 14700,
+    bundlePriceCents: 9900,
+    monthlyPriceCents: 2900,
+    savingsPct: 33,
+  },
+];
+
+export function getIndicatorBundleById(id: string): Mt4StarterBundle | undefined {
+  return MT4_STARTER_BUNDLES.find((b) => b.id === id);
+}
+
+export function indicatorBundleToSoftwareProduct(bundle: Mt4StarterBundle): SoftwareProduct {
+  return {
+    id: bundle.id,
+    name: bundle.name,
+    category: 'bundle',
+    categoryLabel: 'MT4 Indicator Bundle',
+    shortDesc: bundle.tagline,
+    description: bundle.description,
+    lifetimePriceCents: bundle.bundlePriceCents,
+    monthlyPriceCents: bundle.monthlyPriceCents,
+    seatLimitLifetime: 3,
+    seatLimitMonthly: 1,
+    imageUrl: null,
+    releaseDate: 'December 2026',
+    buildLabel: `${bundle.includedIds.length} MT4 Packs`,
+    platforms: ['windows', 'macos', 'linux'],
+    fileSizeMb: 4,
+    highlights: bundle.includedNames.map((n) => `Includes ${n}`),
+    requirements: {
+      os: 'Windows, macOS, or Linux with MetaTrader 4',
+      memory: '2 GB RAM minimum',
+      storage: '100 MB free disk space',
+      connectivity: 'Standard broadband connection',
+    },
+    includedModules: [...bundle.includedIds],
+    bundleIds: [...bundle.includedIds],
+    featured: bundle.featured,
+  };
+}
+
 export const ALL_PRODUCTS: SoftwareProduct[] = [STARTER_PRODUCT, ...SOFTWARE_CATALOG];
 
 export function getProductById(id: string): SoftwareProduct | undefined {

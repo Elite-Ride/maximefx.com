@@ -6,6 +6,7 @@
   directory = "netlify/functions"
   node_bundler = "esbuild"
 
+# Redirect rules below must stay in sync with public/_redirects.
 # Route all /api/* requests to the Netlify Function first
 [[redirects]]
   from = "/api/*"
@@ -13,7 +14,7 @@
   status = 200
   force = true
 
-# SPA catch-all must come after the /api rule
+# SPA catch-all must come after the /api rule (do not force, so static files win)
 [[redirects]]
   from = "/*"
   to = "/index.html"

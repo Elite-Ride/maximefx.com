@@ -81,6 +81,8 @@ export interface UserProfileRecord {
   memberTier: 'starter' | 'licensed';
   starterIssued: boolean;
   watchlist: string[];
+  favoriteIndicators?: string[];
+  preferredPlatform?: PlatformKey;
   createdAt: unknown;
   updatedAt: unknown;
 }
@@ -92,7 +94,7 @@ export interface OrderRecord {
   productIds: string[];
   totalCents: number;
   currency: 'USD';
-  paymentMethod: 'whop' | 'stripe' | 'sandbox_card';
+  paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay';
   paymentStatus: 'paid' | 'refunded';
   receiptRef: string;
   billingName: string;
@@ -186,7 +188,18 @@ export interface WebhookTestDeliveryResult {
   deliveredAt: string;
 }
 
-export type AppView = 'store' | 'dashboard' | 'admin' | 'privacy' | 'terms' | 'refund' | 'risk';
+export type AppView =
+  | 'store'
+  | 'dashboard'
+  | 'admin'
+  | 'privacy'
+  | 'terms'
+  | 'refund'
+  | 'risk'
+  | 'contact'
+  | 'gpay'
+  | 'status'
+  | 'docs';
 export type DashboardTab =
   | 'overview'
   | 'software'
@@ -194,8 +207,10 @@ export type DashboardTab =
   | 'licenses'
   | 'markets'
   | 'calculator'
+  | 'journal'
   | 'webhooks'
   | 'billing'
+  | 'referrals'
   | 'support';
 
 export type SupportTicketCategory = 'billing' | 'license' | 'technical' | 'mt4_setup' | 'other';
@@ -270,5 +285,80 @@ export interface CatalogOverrideRecord {
   promoBadge?: string;
   featuredOverride?: boolean;
   updatedBy: string;
+  updatedAt?: unknown;
+}
+
+export type ContactInquiryTopic =
+  | 'sales'
+  | 'support'
+  | 'billing'
+  | 'security'
+  | 'partnership'
+  | 'other';
+
+export type ContactInquiryStatus = 'new' | 'replied' | 'closed';
+
+export interface ContactInquiryRecord {
+  id: string;
+  name: string;
+  email: string;
+  topic: ContactInquiryTopic;
+  subject: string;
+  message: string;
+  orderRef?: string;
+  ownerId?: string;
+  status: ContactInquiryStatus;
+  adminNote?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type DisplayCurrency = 'USD' | 'EUR' | 'GBP' | 'JPY';
+
+export interface ReferralCodeRecord {
+  code: string;
+  ownerId: string;
+  ownerEmail: string;
+  buyerDiscountPct: number;
+  creditPct: number;
+  active: boolean;
+  totalUses: number;
+  totalCreditCents: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type ReferralConversionStatus = 'pending' | 'credited' | 'paid';
+
+export interface ReferralConversionRecord {
+  id: string;
+  code: string;
+  referrerUid: string;
+  buyerUid: string;
+  buyerEmail: string;
+  orderId: string;
+  orderTotalCents: number;
+  discountCents: number;
+  creditCents: number;
+  status: ReferralConversionStatus;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface TradeJournalEntry {
+  id: string;
+  ownerId: string;
+  symbol: string;
+  side: 'long' | 'short';
+  entryPrice: number;
+  exitPrice: number;
+  quantity: number;
+  feesUsd: number;
+  pnlUsd: number;
+  rMultiple?: number;
+  strategy?: string;
+  notes?: string;
+  tradedAt: string;
+  createdAt?: unknown;
   updatedAt?: unknown;
 }

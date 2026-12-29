@@ -1,0 +1,5 @@
+# Route all /api/* requests to the Netlify Function first (matches netlify.toml)
+/api/*  /.netlify/functions/api/:splat  200!
+
+# SPA fallback for deep links (/privacy, /terms, /refunds, /risk-disclosure, /admin, /login, /register)
+/*      /index.html                     200

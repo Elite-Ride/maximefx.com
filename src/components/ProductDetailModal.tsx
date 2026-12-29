@@ -12,11 +12,11 @@ import {
 import { Activity, Calculator, Check, Download, ListOrdered, Loader2, RefreshCw, Star, X } from 'lucide-react';
 import {
   MARKET_SYMBOLS,
-  formatCurrencyCents,
   type BillingPlan,
   type PlatformKey,
   type SoftwareProduct,
 } from '../shared/catalog';
+import { useCurrency } from '../lib/currency';
 import { fetchMarketChart, fetchMarketQuotes } from '../lib/api';
 import { downloadCsv } from '../lib/csvExport';
 import type { CandlePoint, ChartTimeframe, MarketQuote, ProductReviewRecord } from '../types';
@@ -43,6 +43,8 @@ import { ProductReviewsSection } from './ProductReviewsSection';
 interface ProductDetailModalProps {
   product: SoftwareProduct;
   defaultPlan: BillingPlan;
+  defaultPlatform?: PlatformKey;
+  onPlatformChange?: (platform: PlatformKey) => void;
   initialTab?: 'overview' | 'execlog' | 'backtest' | 'calculator' | 'reviews';
   onClose: () => void;
   onAddToCart: (item: { productId: string; planType: BillingPlan; platform: PlatformKey }) => void;
@@ -70,12 +72,15 @@ function formatUsdSigned(val: number): string {
 export function ProductDetailModal({
   product,
   defaultPlan,
+  defaultPlatform = 'macos',
+  onPlatformChange,
   initialTab = 'overview',
   onClose,
   onAddToCart,
   onBuyNow,
   onReviewsChanged,
 }: ProductDetailModalProps) {
+  const { formatCents } = useCurrency();
   const [activeTab, setActiveTab] = useState<'overview' | 'execlog' | 'backtest' | 'calculator' | 'reviews'>(initialTab);
   const [calcQuotes, setCalcQuotes] = useState<MarketQuote[]>([]);
   const [calcLoading, setCalcLoading] = useState(false);
@@ -84,7 +89,9 @@ export function ProductDetailModal({
     product.category === 'forex' ? 'EURUSD' : 'AAPL',
   );
   const [plan, setPlan] = useState<BillingPlan>(defaultPlan);
-  const [platform, setPlatform] = useState<PlatformKey>('macos');
+  const [platform, setPlatform] = useState<PlatformKey>(
+    product.platforms.includes(defaultPlatform) ? defaultPlatform : product.platforms[0] || 'macos',
+  );
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -521,7 +528,7 @@ export function ProductDetailModal({
                         >
                           <div className="text-xs text-[#A5AEBD]">Lifetime License</div>
                           <div className="font-mono tabular-nums text-base font-semibold text-[#F3F5F8] mt-0.5">
-                            {formatCurrencyCents(product.lifetimePriceCents)}
+                            {formatCents(product.lifetimePriceCents)}
                           </div>
                           <div className="text-[11px] text-[#8E98A8] mt-0.5">
                             {product.seatLimitLifetime} workstation seats
@@ -539,7 +546,7 @@ export function ProductDetailModal({
                         >
                           <div className="text-xs text-[#A5AEBD]">Monthly Plan</div>
                           <div className="font-mono tabular-nums text-base font-semibold text-[#F3F5F8] mt-0.5">
-                            {formatCurrencyCents(product.monthlyPriceCents)}/mo
+                            {formatCents(product.monthlyPriceCents)}/mo
                           </div>
                           <div className="text-[11px] text-[#8E98A8] mt-0.5">
                             {product.seatLimitMonthly} workstation seat
@@ -551,12 +558,15 @@ export function ProductDetailModal({
 
                     <div>
                       <span className="block text-xs text-[#8E98A8] mb-2">Installer Platform</span>
-                      <div className="flex items-center gap-2" role="group" aria-label="Installer platform">
+                      <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Installer platform">
                         {product.platforms.map((key) => (
                           <button
                             key={key}
                             type="button"
-                            onClick={() => setPlatform(key)}
+                            onClick={() => {
+                              setPlatform(key);
+                              onPlatformChange?.(key);
+                            }}
                             className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
                               platform === key
                                 ? 'border-[#14B87A] bg-[#14B87A]/10 text-[#F3F5F8]'
@@ -577,7 +587,7 @@ export function ProductDetailModal({
                       Instant signed license key ({seatLimit} seat{seatLimit > 1 ? 's' : ''})
                     </span>
                     <span className="font-mono tabular-nums text-xl font-semibold text-[#F3F5F8]">
-                      {formatCurrencyCents(priceCents)}
+                      {formatCents(priceCents)}
                       {plan === 'monthly' && <span className="text-xs text-[#8E98A8]">/mo</span>}
                     </span>
                   </div>
@@ -640,7 +650,7 @@ export function ProductDetailModal({
                   <span className="capitalize">{plan}</span>
                   <span aria-hidden="true"> · </span>
                   <span className="font-mono tabular-nums text-[#F3F5F8]">
-                    {formatCurrencyCents(priceCents)}
+                    {formatCents(priceCents)}
                     {plan === 'monthly' ? '/mo' : ''}
                   </span>
                 </div>
@@ -1198,7 +1208,7 @@ export function ProductDetailModal({
                   <span className="capitalize">{plan}</span>
                   <span aria-hidden="true"> · </span>
                   <span className="font-mono tabular-nums text-[#F3F5F8]">
-                    {formatCurrencyCents(priceCents)}
+                    {formatCents(priceCents)}
                     {plan === 'monthly' ? '/mo' : ''}
                   </span>
                 </div>

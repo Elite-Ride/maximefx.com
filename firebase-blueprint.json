@@ -36,6 +36,14 @@
           "type": "array",
           "description": "Up to 20 saved market ticker symbols."
         },
+        "favoriteIndicators": {
+          "type": "array",
+          "description": "Up to 60 shortlisted MT4 indicator IDs."
+        },
+        "preferredPlatform": {
+          "type": "string",
+          "enum": ["macos", "windows", "linux"]
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -82,7 +90,7 @@
         },
         "paymentMethod": {
           "type": "string",
-          "enum": ["whop", "stripe", "sandbox_card"]
+          "enum": ["whop", "stripe", "sandbox_card", "google_pay"]
         },
         "paymentStatus": {
           "type": "string",
@@ -696,6 +704,87 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["productId", "lifetimePriceCents", "monthlyPriceCents", "updatedBy", "updatedAt"]
+    },
+    "contactInquiry": {
+      "title": "Contact Inquiry",
+      "description": "Public Contact Us inquiry stored securely for admin review (no public read access).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "email": { "type": "string", "minLength": 5, "maxLength": 254 },
+        "topic": { "type": "string", "enum": ["sales", "support", "billing", "security", "partnership", "other"] },
+        "subject": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "message": { "type": "string", "minLength": 12, "maxLength": 2000 },
+        "orderRef": { "type": "string", "maxLength": 64 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["new", "replied", "closed"] },
+        "adminNote": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "email", "topic", "subject", "message", "status", "createdAt", "updatedAt"]
+    },
+    "referralCode": {
+      "title": "Referral Code",
+      "description": "Member-owned referral code offering 10% buyer discount and 20% credit.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 4, "maxLength": 24, "pattern": "^[A-Z0-9_-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerEmail": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "buyerDiscountPct": { "type": "number" },
+        "creditPct": { "type": "number" },
+        "active": { "type": "boolean" },
+        "totalUses": { "type": "number" },
+        "totalCreditCents": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "ownerId", "ownerEmail", "buyerDiscountPct", "creditPct", "active", "totalUses", "totalCreditCents", "createdAt", "updatedAt"]
+    },
+    "referralConversion": {
+      "title": "Referral Conversion",
+      "description": "Tracked referral order conversion earning 20% credit for the referrer.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 4, "maxLength": 24, "pattern": "^[A-Z0-9_-]+$" },
+        "referrerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "buyerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "buyerEmail": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderTotalCents": { "type": "number" },
+        "discountCents": { "type": "number" },
+        "creditCents": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "credited", "paid"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "code", "referrerUid", "buyerUid", "buyerEmail", "orderId", "orderTotalCents", "discountCents", "creditCents", "status", "createdAt", "updatedAt"]
+    },
+    "tradeJournalEntry": {
+      "title": "Trade Journal Entry",
+      "description": "Private member trading journal log entry for PnL tracking, win-rate analytics, and strategy notes.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "symbol": { "type": "string", "minLength": 1, "maxLength": 20, "pattern": "^[A-Z0-9/._-]+$" },
+        "side": { "type": "string", "enum": ["long", "short"] },
+        "entryPrice": { "type": "number" },
+        "exitPrice": { "type": "number" },
+        "quantity": { "type": "number" },
+        "feesUsd": { "type": "number" },
+        "pnlUsd": { "type": "number" },
+        "rMultiple": { "type": "number" },
+        "strategy": { "type": "string", "maxLength": 60 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "tradedAt": { "type": "string", "minLength": 8, "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "symbol", "side", "entryPrice", "exitPrice", "quantity", "feesUsd", "pnlUsd", "tradedAt", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -782,6 +871,22 @@
     "/catalogOverrides/{productId}": {
       "schema": { "$ref": "#/entities/catalogOverride" },
       "description": "Publicly readable software catalog pricing and promo badge overrides managed by admins."
+    },
+    "/contactInquiries/{inquiryId}": {
+      "schema": { "$ref": "#/entities/contactInquiry" },
+      "description": "Public Contact Us inquiries (validated write-only for visitors; read/manage strictly by admins)."
+    },
+    "/referralCodes/{code}": {
+      "schema": { "$ref": "#/entities/referralCode" },
+      "description": "Member referral codes (public single-doc get for checkout validation; owner/admin list & manage)."
+    },
+    "/referralConversions/{conversionId}": {
+      "schema": { "$ref": "#/entities/referralConversion" },
+      "description": "Tracked referral conversions (created by verified buyers; read by referrer, buyer, or admin; payout status updated by admin)."
+    },
+    "/tradeJournal/{entryId}": {
+      "schema": { "$ref": "#/entities/tradeJournalEntry" },
+      "description": "Private member trading journal entries scoped strictly to ownerId."
     }
   }
 }

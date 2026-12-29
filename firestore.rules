@@ -59,6 +59,12 @@ service cloud.firestore {
         list[0].size() <= 64;
     }
 
+    function isValidFavoriteIndicators(list) {
+      return list is list &&
+        list.size() <= 60 &&
+        (list.size() == 0 || (list[0] is string && list[0].size() >= 1 && list[0].size() <= 80));
+    }
+
     function isValidUserProfile(data) {
       return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
         data.uid.matches('^[a-zA-Z0-9_\\-]+$') &&
@@ -69,6 +75,8 @@ service cloud.firestore {
         data.memberTier in ['starter', 'licensed'] &&
         data.starterIssued is bool &&
         isValidWatchlist(data.watchlist) &&
+        (!('favoriteIndicators' in data) || isValidFavoriteIndicators(data.favoriteIndicators)) &&
+        (!('preferredPlatform' in data) || (data.preferredPlatform in ['macos', 'windows', 'linux'])) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -81,7 +89,7 @@ service cloud.firestore {
         isValidProductIds(data.productIds) &&
         data.totalCents is number && data.totalCents > 0 && data.totalCents <= 10000000 &&
         data.currency == 'USD' &&
-        data.paymentMethod in ['whop', 'stripe', 'sandbox_card'] &&
+        data.paymentMethod in ['whop', 'stripe', 'sandbox_card', 'google_pay'] &&
         data.paymentStatus == 'paid' &&
         data.receiptRef is string && data.receiptRef.size() >= 6 && data.receiptRef.size() <= 120 &&
         data.billingName is string && data.billingName.size() >= 1 && data.billingName.size() <= 120 &&
@@ -287,7 +295,7 @@ service cloud.firestore {
         isValidId(userId) &&
         userId == request.auth.uid &&
         incoming().keys().hasAll(['uid', 'email', 'displayName', 'memberTier', 'starterIssued', 'watchlist', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'memberTier', 'starterIssued', 'watchlist', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'memberTier', 'starterIssued', 'watchlist', 'favoriteIndicators', 'preferredPlatform', 'createdAt', 'updatedAt']) &&
         isValidUserProfile(incoming()) &&
         incoming().memberTier == 'starter' &&
         incoming().createdAt == request.time &&
@@ -304,7 +312,7 @@ service cloud.firestore {
           isAdmin() ||
           (
             isOwner(userId) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'watchlist', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'watchlist', 'favoriteIndicators', 'preferredPlatform', 'updatedAt'])
           ) ||
           (
             isOwner(userId) &&
@@ -771,6 +779,212 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
 
       allow delete: if isAdmin() && isValidId(productId);
+    }
+
+    function isValidContactInquiry(data) {
+      return data.id is string && isValidId(data.id) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 254 &&
+        data.email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$') &&
+        data.topic in ['sales', 'support', 'billing', 'security', 'partnership', 'other'] &&
+        data.subject is string && data.subject.size() >= 3 && data.subject.size() <= 140 &&
+        data.message is string && data.message.size() >= 12 && data.message.size() <= 2000 &&
+        (!('orderRef' in data) || (data.orderRef is string && data.orderRef.size() <= 64)) &&
+        (!('ownerId' in data) || (data.ownerId is string && isValidId(data.ownerId))) &&
+        (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 500)) &&
+        data.status in ['new', 'replied', 'closed'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /contactInquiries/{inquiryId} {
+      allow get, list: if isAdmin();
+
+      allow create: if isValidId(inquiryId) &&
+        incoming().id == inquiryId &&
+        incoming().status == 'new' &&
+        !('adminNote' in incoming()) &&
+        incoming().keys().hasAll(['id', 'name', 'email', 'topic', 'subject', 'message', 'status', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'name', 'email', 'topic', 'subject', 'message', 'orderRef', 'ownerId', 'status', 'createdAt', 'updatedAt']) &&
+        (!('ownerId' in incoming()) || (isSignedIn() && incoming().ownerId == request.auth.uid)) &&
+        isValidContactInquiry(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(inquiryId) &&
+        isValidContactInquiry(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().email == existing().email &&
+        incoming().message == existing().message &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'updatedAt']);
+
+      allow delete: if isAdmin() && isValidId(inquiryId);
+    }
+
+    function isValidReferralCode(data) {
+      return data.code is string && data.code.size() >= 4 && data.code.size() <= 24 &&
+        data.code.matches('^[A-Z0-9_-]+$') &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254 &&
+        data.buyerDiscountPct is number && data.buyerDiscountPct >= 1 && data.buyerDiscountPct <= 50 &&
+        data.creditPct is number && data.creditPct >= 1 && data.creditPct <= 50 &&
+        data.active is bool &&
+        data.totalUses is number && data.totalUses >= 0 && data.totalUses <= 1000000 &&
+        data.totalCreditCents is number && data.totalCreditCents >= 0 && data.totalCreditCents <= 100000000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidReferralConversion(data) {
+      return data.id is string && isValidId(data.id) &&
+        data.code is string && data.code.size() >= 4 && data.code.size() <= 24 &&
+        data.code.matches('^[A-Z0-9_-]+$') &&
+        data.referrerUid is string && isValidId(data.referrerUid) &&
+        data.buyerUid is string && isValidId(data.buyerUid) &&
+        data.buyerEmail is string && data.buyerEmail.size() >= 3 && data.buyerEmail.size() <= 254 &&
+        data.orderId is string && isValidId(data.orderId) &&
+        data.orderTotalCents is number && data.orderTotalCents > 0 && data.orderTotalCents <= 10000000 &&
+        data.discountCents is number && data.discountCents >= 0 && data.discountCents <= 10000000 &&
+        data.creditCents is number && data.creditCents >= 0 && data.creditCents <= 10000000 &&
+        data.status in ['pending', 'credited', 'paid'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /referralCodes/{code} {
+      // Allow single-code lookup by ID at checkout without allowing public enumeration.
+      allow get: if isValidId(code);
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(code) &&
+        incoming().code == code &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().buyerDiscountPct == 10 &&
+        incoming().creditPct == 20 &&
+        incoming().totalUses == 0 &&
+        incoming().totalCreditCents == 0 &&
+        incoming().active == true &&
+        incoming().keys().hasAll(['code', 'ownerId', 'ownerEmail', 'buyerDiscountPct', 'creditPct', 'active', 'totalUses', 'totalCreditCents', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['code', 'ownerId', 'ownerEmail', 'buyerDiscountPct', 'creditPct', 'active', 'totalUses', 'totalCreditCents', 'createdAt', 'updatedAt']) &&
+        isValidReferralCode(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(code) &&
+        isValidReferralCode(incoming()) &&
+        incoming().code == existing().code &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(existing().ownerId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['active', 'updatedAt'])
+          ) ||
+          (
+            request.auth.uid != existing().ownerId &&
+            existing().active == true &&
+            incoming().totalUses == existing().totalUses + 1 &&
+            incoming().totalCreditCents >= existing().totalCreditCents &&
+            incoming().totalCreditCents <= existing().totalCreditCents + 200000 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['totalUses', 'totalCreditCents', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(code);
+    }
+
+    match /referralConversions/{conversionId} {
+      allow get: if isValidId(conversionId) && isSignedIn() && (
+        existing().referrerUid == request.auth.uid ||
+        existing().buyerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.referrerUid == request.auth.uid ||
+        resource.data.buyerUid == request.auth.uid ||
+        isAdmin()
+      );
+
+      allow create: if isVerified() &&
+        isValidId(conversionId) &&
+        incoming().id == conversionId &&
+        incoming().buyerUid == request.auth.uid &&
+        incoming().referrerUid != request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().keys().hasAll(['id', 'code', 'referrerUid', 'buyerUid', 'buyerEmail', 'orderId', 'orderTotalCents', 'discountCents', 'creditCents', 'status', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'code', 'referrerUid', 'buyerUid', 'buyerEmail', 'orderId', 'orderTotalCents', 'discountCents', 'creditCents', 'status', 'createdAt', 'updatedAt']) &&
+        isValidReferralConversion(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/referralCodes/$(incoming().code)) &&
+        get(/databases/$(database)/documents/referralCodes/$(incoming().code)).data.ownerId == incoming().referrerUid &&
+        get(/databases/$(database)/documents/referralCodes/$(incoming().code)).data.active == true;
+
+      allow update: if isAdmin() &&
+        isValidId(conversionId) &&
+        isValidReferralConversion(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().code == existing().code &&
+        incoming().referrerUid == existing().referrerUid &&
+        incoming().buyerUid == existing().buyerUid &&
+        incoming().orderId == existing().orderId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isAdmin() && isValidId(conversionId);
+    }
+
+    function isValidTradeJournalEntry(data) {
+      return data.id is string && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 20 &&
+        data.symbol.matches('^[A-Z0-9/._-]+$') &&
+        data.side in ['long', 'short'] &&
+        data.entryPrice is number && data.entryPrice > 0 && data.entryPrice <= 100000000 &&
+        data.exitPrice is number && data.exitPrice > 0 && data.exitPrice <= 100000000 &&
+        data.quantity is number && data.quantity > 0 && data.quantity <= 100000000 &&
+        data.feesUsd is number && data.feesUsd >= 0 && data.feesUsd <= 1000000 &&
+        data.pnlUsd is number && data.pnlUsd >= -100000000 && data.pnlUsd <= 100000000 &&
+        (!('rMultiple' in data) || (data.rMultiple is number && data.rMultiple >= -1000 && data.rMultiple <= 1000)) &&
+        (!('strategy' in data) || (data.strategy is string && data.strategy.size() <= 60)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
+        data.tradedAt is string && data.tradedAt.size() >= 8 && data.tradedAt.size() <= 40 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /tradeJournal/{entryId} {
+      allow get: if isValidId(entryId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(entryId) &&
+        incoming().id == entryId &&
+        incoming().keys().hasAll(['id', 'ownerId', 'symbol', 'side', 'entryPrice', 'exitPrice', 'quantity', 'feesUsd', 'pnlUsd', 'tradedAt', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'ownerId', 'symbol', 'side', 'entryPrice', 'exitPrice', 'quantity', 'feesUsd', 'pnlUsd', 'rMultiple', 'strategy', 'notes', 'tradedAt', 'createdAt', 'updatedAt']) &&
+        isValidTradeJournalEntry(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(entryId) &&
+        isValidTradeJournalEntry(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['symbol', 'side', 'entryPrice', 'exitPrice', 'quantity', 'feesUsd', 'pnlUsd', 'rMultiple', 'strategy', 'notes', 'tradedAt', 'updatedAt']);
+
+      allow delete: if isVerified() && isValidId(entryId) && (isOwner(existing().ownerId) || isAdmin());
     }
   }
 }

@@ -27,6 +27,7 @@ const PROVIDER_LABELS: Record<ProviderHealthCheck['provider'], string> = {
   whop: 'Whop API',
   stripe: 'Stripe Gateway',
   plaid: 'Plaid ACH',
+  google_pay: 'Google Pay (G Pay)',
   firebase: 'Firebase & Firestore',
 };
 

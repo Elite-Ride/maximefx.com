@@ -42,6 +42,7 @@ interface DiagnosticsPanelProps {
   currentView: AppView;
   isSignedIn: boolean;
   cartCount: number;
+  embedded?: boolean;
 }
 
 export function DiagnosticsPanel({
@@ -50,6 +51,7 @@ export function DiagnosticsPanel({
   currentView,
   isSignedIn,
   cartCount,
+  embedded = false,
 }: DiagnosticsPanelProps) {
   const [errors, setErrors] = useState<DiagnosticErrorEntry[]>(() => getDiagnosticErrors());
   const [apiChecks, setApiChecks] = useState<ApiCheckResult[]>([]);
@@ -75,7 +77,7 @@ export function DiagnosticsPanel({
       setViewport({ width: window.innerWidth, height: window.innerHeight });
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (!embedded && e.key === 'Escape') onClose();
     };
     window.addEventListener('resize', onResize);
     window.addEventListener('keydown', onKeyDown);
@@ -83,7 +85,7 @@ export function DiagnosticsPanel({
       window.removeEventListener('resize', onResize);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, onClose]);
+  }, [open, embedded, onClose]);
 
   const runApiChecks = useCallback(async () => {
     setCheckingApi(true);
@@ -296,39 +298,45 @@ export function DiagnosticsPanel({
 
   if (!open) return null;
 
-  return (
+  const panelBody = (
     <div
-      className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/80 backdrop-blur-xs"
-      role="dialog"
-      aria-modal="true"
-      aria-label="System Diagnostics"
-      onClick={onClose}
+      className={
+        embedded
+          ? 'w-full bg-[#0E131C] border border-white/[0.08] rounded-lg overflow-hidden'
+          : 'w-full max-w-4xl max-h-[90vh] overflow-y-auto bg-[#0E131C] border border-white/[0.12] rounded-lg shadow-2xl'
+      }
+      onClick={(e) => {
+        if (!embedded) e.stopPropagation();
+      }}
     >
       <div
-        className="w-full max-w-4xl max-h-[90vh] overflow-y-auto bg-[#0E131C] border border-white/[0.12] rounded-lg shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
+        className={`${
+          embedded ? '' : 'sticky top-0 z-10'
+        } px-6 py-4 bg-[#0E131C]/95 backdrop-blur-sm border-b border-white/[0.08] flex items-center justify-between gap-4`}
       >
-        <div className="sticky top-0 z-10 px-6 py-4 bg-[#0E131C]/95 backdrop-blur-sm border-b border-white/[0.08] flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="p-2 rounded-md bg-[#111620] border border-white/[0.08] text-[#14B87A]">
-              <Activity className="w-4 h-4" />
-            </div>
-            <div>
-              <h2 className="text-base font-semibold text-[#F3F5F8]">MaximeFX Diagnostics</h2>
-              <p className="text-[11px] text-[#8E98A8] font-mono">
-                Toggle with Ctrl+Shift+D · Press Escape to close
-              </p>
-            </div>
+        <div className="flex items-center gap-3">
+          <div className="p-2 rounded-md bg-[#111620] border border-white/[0.08] text-[#14B87A]">
+            <Activity className="w-4 h-4" />
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleCopyReport()}
-              className="px-3 py-1.5 text-xs font-medium text-[#D6DCE6] bg-[#161C28] border border-white/[0.1] rounded hover:bg-[#1F2738] inline-flex items-center gap-1.5"
-            >
-              <Copy className="w-3.5 h-3.5" />
-              Copy Report
-            </button>
+          <div>
+            <h2 className="text-base font-semibold text-[#F3F5F8]">System Diagnostics</h2>
+            <p className="text-[11px] text-[#8E98A8] font-mono">
+              {embedded
+                ? 'Admin-only runtime probes, API checks, and session error buffer · Ctrl+Shift+D'
+                : 'Toggle with Ctrl+Shift+D · Press Escape to close'}
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleCopyReport()}
+            className="px-3 py-1.5 text-xs font-medium text-[#D6DCE6] bg-[#161C28] border border-white/[0.1] rounded hover:bg-[#1F2738] inline-flex items-center gap-1.5"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            Copy Report
+          </button>
+          {!embedded && (
             <button
               type="button"
               onClick={onClose}
@@ -337,10 +345,11 @@ export function DiagnosticsPanel({
             >
               <X className="w-4 h-4" />
             </button>
-          </div>
+          )}
         </div>
+      </div>
 
-        <div className="p-6 space-y-6 text-xs">
+      <div className="p-6 space-y-6 text-xs">
           {copyStatus && (
             <div className="px-3.5 py-2 rounded border border-[#14B87A]/30 bg-[#14B87A]/10 text-[#14B87A]">
               {copyStatus}
@@ -543,8 +552,21 @@ export function DiagnosticsPanel({
               </div>
             )}
           </div>
-        </div>
       </div>
+    </div>
+  );
+
+  if (embedded) return panelBody;
+
+  return (
+    <div
+      className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/80 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-label="System Diagnostics"
+      onClick={onClose}
+    >
+      {panelBody}
     </div>
   );
 }

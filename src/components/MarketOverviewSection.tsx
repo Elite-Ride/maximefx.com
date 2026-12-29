@@ -22,6 +22,11 @@ import {
 } from 'lucide-react';
 import { fetchMarketChart, fetchMarketQuotes } from '../lib/api';
 import { exportPriceAlertsCsv } from '../lib/csvExport';
+import {
+  isAlertPushEnabled,
+  requestAlertNotificationPermission,
+  setAlertPushPreference,
+} from '../lib/notifications';
 import { MARKET_SYMBOLS } from '../shared/catalog';
 import type {
   CandlePoint,
@@ -113,9 +118,7 @@ export function MarketOverviewSection({
   const [alertBusy, setAlertBusy] = useState(false);
   const [alertError, setAlertError] = useState<string | null>(null);
   const [triggeredBanner, setTriggeredBanner] = useState<string | null>(null);
-  const [browserNotifEnabled, setBrowserNotifEnabled] = useState(
-    () => typeof Notification !== 'undefined' && Notification.permission === 'granted',
-  );
+  const [browserNotifEnabled, setBrowserNotifEnabled] = useState(() => isAlertPushEnabled());
 
   // Track already-notified alert IDs in memory to avoid repeat triggers while Firestore updates
   const notifiedIdsRef = useRef<Set<string>>(new Set());
@@ -184,14 +187,6 @@ export function MarketOverviewSection({
         )} (now ${quote.price.toFixed(quote.decimals)})`;
         setTriggeredBanner(msg);
         playAlertTone();
-
-        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-          try {
-            new Notification('MaximeFX Price Alert', { body: msg });
-          } catch {
-            // Browser may block notifications in iframe contexts
-          }
-        }
         onTriggerAlert(alert, quote.price).catch((err) => {
           setAlertError(
             err instanceof Error
@@ -221,13 +216,13 @@ export function MarketOverviewSection({
     }));
 
   const handleEnableBrowserNotif = async () => {
-    if (typeof Notification === 'undefined') return;
-    try {
-      const permission = await Notification.requestPermission();
-      setBrowserNotifEnabled(permission === 'granted');
-    } catch {
+    if (browserNotifEnabled) {
+      setAlertPushPreference(false);
       setBrowserNotifEnabled(false);
+      return;
     }
+    const permission = await requestAlertNotificationPermission();
+    setBrowserNotifEnabled(permission === 'granted' && isAlertPushEnabled());
   };
 
   const handleQuickOffset = (pct: number) => {

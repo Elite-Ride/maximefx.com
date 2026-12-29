@@ -6,16 +6,20 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Heart,
+  Layers,
   LayoutGrid,
   List,
   Loader2,
   Lock,
   Search,
   ShoppingBag,
+  Sparkles,
   X,
 } from 'lucide-react';
 import type { BacktestSubject } from './BacktestModal';
-import { formatCurrencyCents } from '../shared/catalog';
+import { useCurrency } from '../lib/currency';
+import { MT4_STARTER_BUNDLES } from '../shared/catalog';
 import {
   INDICATOR_CATEGORIES,
   INDICATOR_LIBRARY,
@@ -41,6 +45,8 @@ interface IndicatorsLibrarySectionProps {
     licenseKey: string;
   }) => void;
   onBacktest?: (subject: BacktestSubject) => void;
+  favoriteIds?: string[];
+  onToggleFavorite?: (indicatorId: string) => void;
 }
 
 type SortMode = 'newest' | 'az' | 'za';
@@ -90,9 +96,13 @@ export function IndicatorsLibrarySection({
   onNotify,
   onDownloadRecorded,
   onBacktest,
+  favoriteIds = [],
+  onToggleFavorite,
 }: IndicatorsLibrarySectionProps) {
+  const { formatCents } = useCurrency();
   const [query, setQuery] = useState('');
-  const [category, setCategory] = useState<'all' | IndicatorCategory>('all');
+  const [category, setCategory] = useState<'all' | 'saved' | IndicatorCategory>('all');
+  const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
   const [sort, setSort] = useState<SortMode>('newest');
   const [viewMode, setViewMode] = useState<ViewMode>(compact ? 'list' : 'grid');
   const [page, setPage] = useState(1);
@@ -124,7 +134,11 @@ export function IndicatorsLibrarySection({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     const list = INDICATOR_LIBRARY.filter((item) => {
-      if (category !== 'all' && item.category !== category) return false;
+      if (category === 'saved') {
+        if (!favoriteSet.has(item.id)) return false;
+      } else if (category !== 'all' && item.category !== category) {
+        return false;
+      }
       if (!q) return true;
       return (
         item.title.toLowerCase().includes(q) ||
@@ -143,14 +157,14 @@ export function IndicatorsLibrarySection({
       sorted.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
     }
     return sorted;
-  }, [query, category, sort]);
+  }, [query, category, sort, favoriteSet]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
   const startIdx = (safePage - 1) * PAGE_SIZE;
   const pageItems = filtered.slice(startIdx, startIdx + PAGE_SIZE);
 
-  const handleFilterChange = (nextCategory: 'all' | IndicatorCategory) => {
+  const handleFilterChange = (nextCategory: 'all' | 'saved' | IndicatorCategory) => {
     setCategory(nextCategory);
     setPage(1);
   };
@@ -261,8 +275,8 @@ export function IndicatorsLibrarySection({
       >
         <Lock className="w-3 h-3" />
         {user
-          ? `Buy ${formatCurrencyCents(item.priceCents)}`
-          : `Sign In · ${formatCurrencyCents(item.priceCents)}`}
+          ? `Buy ${formatCents(item.priceCents)}`
+          : `Sign In · ${formatCents(item.priceCents)}`}
       </button>
     );
   };
@@ -279,7 +293,7 @@ export function IndicatorsLibrarySection({
               {INDICATOR_LIBRARY.length}
             </span>{' '}
             MetaTrader 4 indicators at{' '}
-            <span className="font-mono tabular-nums text-[#14B87A]">$49</span> each
+            <span className="font-mono tabular-nums text-[#14B87A]">{formatCents(4900)}</span> each
             <span aria-hidden="true"> · </span>
             <span className="text-[#A5AEBD]">
               Sign in and complete checkout to unlock instant .zip downloads &amp; license keys
@@ -355,8 +369,147 @@ export function IndicatorsLibrarySection({
         </div>
       </div>
 
+      {/* Curated MT4 Starter Bundles (Highlighted Storefront Packs) */}
+      {!compact && (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-2">
+              <Layers className="w-4 h-4 text-[#D99B26]" />
+              <h3 className="text-sm font-semibold text-[#F3F5F8] uppercase tracking-wider">
+                Curated MT4 Starter Bundles
+              </h3>
+            </div>
+            <span className="font-mono text-[11px] text-[#14B87A]">
+              Save up to 39% vs. individual packs · Lifetime &amp; Monthly
+            </span>
+          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            {MT4_STARTER_BUNDLES.map((bundle) => {
+              const isFeatured = Boolean(bundle.featured);
+              return (
+                <article
+                  key={bundle.id}
+                  className={`relative rounded-lg p-5 flex flex-col justify-between transition-colors ${
+                    isFeatured
+                      ? 'bg-[#121923] border border-[#14B87A]/55 shadow-[0_0_0_1px_rgba(20,184,122,0.18),0_12px_32px_rgba(20,184,122,0.08)]'
+                      : 'bg-[#111620] border border-[#D99B26]/35 hover:border-[#D99B26]/60'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <span
+                        className={`inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wider px-2 py-0.5 rounded border ${
+                          isFeatured
+                            ? 'text-[#14B87A] border-[#14B87A]/45 bg-[#14B87A]/12'
+                            : 'text-[#E8C068] border-[#D99B26]/40 bg-[#D99B26]/10'
+                        }`}
+                      >
+                        {isFeatured && <Sparkles className="w-3 h-3" />}
+                        {bundle.badge}
+                      </span>
+                      <span className="font-mono text-[11px] text-[#8E98A8] tabular-nums">
+                        {bundle.includedIds.length} Packs
+                      </span>
+                    </div>
+
+                    <h4 className="text-base font-semibold text-[#F3F5F8] mt-3">{bundle.name}</h4>
+                    <p className="text-xs text-[#9AA4B5] mt-1 leading-relaxed">{bundle.description}</p>
+
+                    <ul className="mt-3.5 space-y-1.5 border-t border-white/[0.08] pt-3">
+                      {bundle.includedNames.map((itemName) => (
+                        <li
+                          key={itemName}
+                          className="flex items-start gap-2 text-[11px] text-[#D6DCE6]"
+                        >
+                          <Check
+                            className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
+                              isFeatured ? 'text-[#14B87A]' : 'text-[#D99B26]'
+                            }`}
+                          />
+                          <span>{itemName}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+
+                  <div className="mt-4 pt-3.5 border-t border-white/[0.08] space-y-3">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <div>
+                        <span className="font-mono text-xl font-semibold text-[#F3F5F8] tabular-nums">
+                          {formatCents(bundle.bundlePriceCents)}
+                        </span>
+                        <span className="ml-2 font-mono text-xs text-[#6B7687] line-through tabular-nums">
+                          {formatCents(bundle.regularPriceCents)}
+                        </span>
+                      </div>
+                      <span className="font-mono text-[11px] text-[#8E98A8] tabular-nums">
+                        or {formatCents(bundle.monthlyPriceCents)}/mo
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onAddToCart({
+                            productId: bundle.id,
+                            planType: 'lifetime',
+                            platform: 'windows',
+                          })
+                        }
+                        className="px-3 py-2 text-xs font-medium text-[#F3F5F8] bg-[#1B2230] border border-white/[0.1] rounded-md hover:bg-[#232C3D] inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                      >
+                        <ShoppingBag className="w-3.5 h-3.5" />
+                        Add Pack
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onBuyNow({
+                            productId: bundle.id,
+                            planType: 'lifetime',
+                            platform: 'windows',
+                          });
+                        }}
+                        className={`flex-1 px-3 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                          isFeatured
+                            ? 'bg-[#14B87A] text-[#06140E] hover:bg-[#10A36C]'
+                            : 'bg-[#D99B26] text-[#110D03] hover:bg-[#C68B1D]'
+                        }`}
+                      >
+                        Buy Bundle
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Category Filter Strip */}
       <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        {onToggleFavorite && (
+          <button
+            type="button"
+            onClick={() => handleFilterChange('saved')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+              category === 'saved'
+                ? 'bg-[#1D2535] border-[#E05260]/50 text-[#F3F5F8]'
+                : 'bg-[#111620] border-white/[0.07] text-[#8E98A8] hover:text-[#F3F5F8]'
+            }`}
+          >
+            <Heart
+              className={`w-3.5 h-3.5 ${
+                favoriteIds.length > 0 ? 'fill-[#E05260] text-[#E05260]' : 'text-[#8E98A8]'
+              }`}
+            />
+            Saved
+            <span className="font-mono tabular-nums text-[11px] text-[#6B7687]">
+              {favoriteIds.length}
+            </span>
+          </button>
+        )}
         {INDICATOR_CATEGORIES.map((cat) => (
           <button
             key={cat.id}
@@ -438,8 +591,25 @@ export function IndicatorsLibrarySection({
                 onClick={() => setSelected(item)}
                 className="group bg-[#111620] border border-white/[0.08] rounded-lg overflow-hidden flex flex-col cursor-pointer hover:border-white/[0.16] transition-colors"
               >
-                <div className="aspect-[16/9] w-full overflow-hidden border-b border-white/[0.06] bg-[#0B0E14]">
+                <div className="relative aspect-[16/9] w-full overflow-hidden border-b border-white/[0.06] bg-[#0B0E14]">
                   <IndicatorThumb item={item} />
+                  {onToggleFavorite && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleFavorite(item.id);
+                      }}
+                      aria-label={favoriteSet.has(item.id) ? 'Remove from shortlist' : 'Save to shortlist'}
+                      className="absolute top-2 right-2 p-1.5 rounded-md bg-[#0B0E14]/85 border border-white/[0.12] hover:border-[#E05260]/60 transition-colors"
+                    >
+                      <Heart
+                        className={`w-3.5 h-3.5 ${
+                          favoriteSet.has(item.id) ? 'fill-[#E05260] text-[#E05260]' : 'text-[#A5AEBD]'
+                        }`}
+                      />
+                    </button>
+                  )}
                 </div>
 
                 <div className="p-4 flex-1 flex flex-col justify-between gap-3">
@@ -468,7 +638,7 @@ export function IndicatorsLibrarySection({
 
                   <div className="pt-3 border-t border-white/[0.06] flex items-center justify-between gap-2">
                     <span className="font-mono tabular-nums text-sm font-semibold text-[#F3F5F8]">
-                      {owned ? 'Unlocked' : formatCurrencyCents(item.priceCents)}
+                      {owned ? 'Unlocked' : formatCents(item.priceCents)}
                     </span>
                     {renderActionButton(item)}
                   </div>
@@ -528,11 +698,32 @@ export function IndicatorsLibrarySection({
                           <span className="text-[#14B87A] font-medium">Licensed</span>
                         ) : (
                           <span className="text-[#F3F5F8] font-semibold">
-                            {formatCurrencyCents(item.priceCents)}
+                            {formatCents(item.priceCents)}
                           </span>
                         )}
                       </td>
-                      <td className="py-3 px-4 text-right">{renderActionButton(item)}</td>
+                      <td className="py-3 px-4 text-right">
+                        <div className="inline-flex items-center justify-end gap-2">
+                          {onToggleFavorite && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onToggleFavorite(item.id);
+                              }}
+                              aria-label={favoriteSet.has(item.id) ? 'Remove from shortlist' : 'Save to shortlist'}
+                              className="p-1.5 rounded-md border border-white/[0.08] bg-[#0B0E14] hover:border-[#E05260]/60 transition-colors"
+                            >
+                              <Heart
+                                className={`w-3.5 h-3.5 ${
+                                  favoriteSet.has(item.id) ? 'fill-[#E05260] text-[#E05260]' : 'text-[#8E98A8]'
+                                }`}
+                              />
+                            </button>
+                          )}
+                          {renderActionButton(item)}
+                        </div>
+                      </td>
                     </tr>
                   );
                 })}
@@ -612,7 +803,7 @@ export function IndicatorsLibrarySection({
                       <span className="text-[#14B87A]">Licensed</span>
                     ) : (
                       <span className="font-mono tabular-nums text-[#F3F5F8]">
-                        {formatCurrencyCents(selected.priceCents)} Lifetime
+                        {formatCents(selected.priceCents)} Lifetime
                       </span>
                     )}
                   </p>

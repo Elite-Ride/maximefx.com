@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { Check, ChevronDown, Globe, Menu, X } from 'lucide-react';
 import { LOCALE_OPTIONS, useI18n } from '../lib/i18n';
+import { CURRENCY_OPTIONS, useCurrency } from '../lib/currency';
+import { PWAInstallButton } from './PwaControls';
 import type { HwidResetRequestRecord } from '../lib/api';
 import type {
   AppView,
@@ -44,23 +46,30 @@ export function TopBar({
   onOpenAdmin,
 }: TopBarProps) {
   const { locale, setLocale, t } = useI18n();
+  const { currency, option: activeCurrency, setCurrency } = useCurrency();
   const [langOpen, setLangOpen] = useState(false);
+  const [currencyOpen, setCurrencyOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const langRef = useRef<HTMLDivElement | null>(null);
+  const currencyRef = useRef<HTMLDivElement | null>(null);
 
   const activeOption =
     LOCALE_OPTIONS.find((opt) => opt.code === locale) || LOCALE_OPTIONS[0];
 
   useEffect(() => {
-    if (!langOpen && !mobileMenuOpen) return;
+    if (!langOpen && !currencyOpen && !mobileMenuOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
       if (langOpen && langRef.current && !langRef.current.contains(e.target as Node)) {
         setLangOpen(false);
+      }
+      if (currencyOpen && currencyRef.current && !currencyRef.current.contains(e.target as Node)) {
+        setCurrencyOpen(false);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setLangOpen(false);
+        setCurrencyOpen(false);
         setMobileMenuOpen(false);
       }
     };
@@ -70,7 +79,7 @@ export function TopBar({
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [langOpen, mobileMenuOpen]);
+  }, [langOpen, currencyOpen, mobileMenuOpen]);
 
   const scrollToSection = (id: string) => {
     setMobileMenuOpen(false);
@@ -177,10 +186,72 @@ export function TopBar({
             }}
             onSignIn={onSignIn}
           />
+          <div ref={currencyRef} className="relative hidden sm:block">
+            <button
+              type="button"
+              onClick={() => {
+                setLangOpen(false);
+                setCurrencyOpen((prev) => !prev);
+              }}
+              aria-haspopup="listbox"
+              aria-expanded={currencyOpen}
+              aria-label="Display currency"
+              className="px-2 py-2 text-xs font-mono font-medium text-[#D6DCE6] bg-[#111620] border border-white/[0.1] rounded-md hover:bg-[#192130] transition-colors inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+            >
+              <span>{activeCurrency.symbol}</span>
+              <span>{activeCurrency.code}</span>
+              <ChevronDown
+                className={`w-3 h-3 text-[#8E98A8] transition-transform ${
+                  currencyOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+            {currencyOpen && (
+              <div
+                role="listbox"
+                aria-label="Display currency"
+                className="absolute right-0 mt-2 w-40 bg-[#111620] border border-white/[0.12] rounded-md shadow-xl py-1 z-50"
+              >
+                {CURRENCY_OPTIONS.map((opt) => {
+                  const active = opt.code === currency;
+                  return (
+                    <button
+                      key={opt.code}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      onClick={() => {
+                        setCurrency(opt.code);
+                        setCurrencyOpen(false);
+                      }}
+                      className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between gap-2 transition-colors whitespace-nowrap ${
+                        active
+                          ? 'bg-[#1D2535] text-[#F3F5F8] font-medium'
+                          : 'text-[#A5AEBD] hover:bg-white/[0.04] hover:text-[#F3F5F8]'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2">
+                        <span className="font-mono text-[#14B87A] w-4">{opt.symbol}</span>
+                        <span>{opt.code}</span>
+                      </span>
+                      {active && <Check className="w-3.5 h-3.5 text-[#14B87A] shrink-0" />}
+                    </button>
+                  );
+                })}
+                <div className="border-t border-white/[0.08] mt-1 pt-1 px-3 pb-1 text-[10px] text-[#8E98A8]">
+                  Checkout billed in USD
+                </div>
+              </div>
+            )}
+          </div>
+
           <div ref={langRef} className="relative">
             <button
               type="button"
-              onClick={() => setLangOpen((prev) => !prev)}
+              onClick={() => {
+                setCurrencyOpen(false);
+                setLangOpen((prev) => !prev);
+              }}
               aria-haspopup="listbox"
               aria-expanded={langOpen}
               aria-label={t.nav.language}
@@ -325,6 +396,25 @@ export function TopBar({
                 Admin Console
               </button>
             )}
+            <div className="pt-2 mt-1 border-t border-white/[0.08] px-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1">
+                {CURRENCY_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.code}
+                    type="button"
+                    onClick={() => setCurrency(opt.code)}
+                    className={`px-2 py-1 text-[11px] font-mono rounded-sm border ${
+                      opt.code === currency
+                        ? 'border-[#14B87A]/50 bg-[#14B87A]/15 text-[#14B87A]'
+                        : 'border-white/10 text-[#8E98A8]'
+                    }`}
+                  >
+                    {opt.symbol} {opt.code}
+                  </button>
+                ))}
+              </div>
+              <PWAInstallButton compact />
+            </div>
           </div>
         </nav>
       )}

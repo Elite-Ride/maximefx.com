@@ -1,5 +1,10 @@
 import rawIndicators from './dadforexIndicators.json';
-import { getProductById, type SoftwareProduct } from './catalog';
+import {
+  getIndicatorBundleById,
+  getProductById,
+  indicatorBundleToSoftwareProduct,
+  type SoftwareProduct,
+} from './catalog';
 
 export type IndicatorCategory =
   | 'Oscillator'
@@ -98,6 +103,8 @@ export function indicatorToSoftwareProduct(item: IndicatorItem): SoftwareProduct
 export function findAnyProductById(id: string): SoftwareProduct | undefined {
   const desktop = getProductById(id);
   if (desktop) return desktop;
+  const bundle = getIndicatorBundleById(id);
+  if (bundle) return indicatorBundleToSoftwareProduct(bundle);
   const indicator = getIndicatorById(id);
   return indicator ? indicatorToSoftwareProduct(indicator) : undefined;
 }

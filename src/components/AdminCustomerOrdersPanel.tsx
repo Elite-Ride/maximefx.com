@@ -56,7 +56,7 @@ interface UnifiedOrderRow {
   billingName: string;
   itemsSummary: string;
   totalCents: number;
-  paymentMethod: 'whop' | 'stripe' | 'sandbox_card';
+  paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay';
   paymentStatus: 'paid' | 'refunded';
   receiptRef: string;
   last4: string;

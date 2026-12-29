@@ -3,14 +3,17 @@ import type { User } from 'firebase/auth';
 import {
   Activity,
   AlertTriangle,
+  BookOpen,
   Calculator,
   Check,
+  Clock,
   Copy,
   Download,
   Eye,
   EyeOff,
   FileJson,
   FileSpreadsheet,
+  Gift,
   KeyRound,
   LayoutGrid,
   LifeBuoy,
@@ -88,6 +91,8 @@ import { WebhookEndpointsPanel } from './WebhookEndpointsPanel';
 import { SystemBenchmarkWidget } from './SystemBenchmarkWidget';
 import { GettingStartedChecklist } from './GettingStartedChecklist';
 import { MemberSupportPanel } from './MemberSupportPanel';
+import { MemberReferralsTab } from './MemberReferralsTab';
+import { TradeJournalTab } from './TradeJournalTab';
 
 interface MemberDashboardProps {
   user: User;
@@ -115,6 +120,10 @@ interface MemberDashboardProps {
   onAddToCart: (item: CartItem) => void;
   onBuyNow: (item: CartItem) => void;
   onRequireSignIn: () => Promise<User | null>;
+  favoriteIds?: string[];
+  onToggleFavorite?: (indicatorId: string) => void;
+  preferredPlatform?: PlatformKey;
+  onChangePreferredPlatform?: (platform: PlatformKey) => void;
 }
 
 const NAV_GROUPS: {
@@ -135,12 +144,14 @@ const NAV_GROUPS: {
     items: [
       { id: 'markets', label: 'Live Markets', icon: LineChart },
       { id: 'calculator', label: 'Risk Calculator', icon: Calculator },
+      { id: 'journal', label: 'Trade Journal', icon: BookOpen },
     ],
   },
   {
     label: 'Account',
     items: [
       { id: 'billing', label: 'Billing & Receipts', icon: Receipt },
+      { id: 'referrals', label: 'Referrals', icon: Gift },
       { id: 'support', label: 'Support Tickets', icon: LifeBuoy },
       { id: 'webhooks', label: 'Webhooks', icon: Webhook },
     ],
@@ -173,6 +184,10 @@ export function MemberDashboard({
   onAddToCart,
   onBuyNow,
   onRequireSignIn,
+  favoriteIds = [],
+  onToggleFavorite,
+  preferredPlatform = 'windows',
+  onChangePreferredPlatform,
 }: MemberDashboardProps) {
   const [tab, setTab] = useState<DashboardTab>(initialTab || 'overview');
 
@@ -199,6 +214,18 @@ export function MemberDashboard({
   const [resetModalTicks, setResetModalTicks] = useState<Record<string, number>>({});
   const hwidResetsFetchedRef = useRef(false);
   const [webhookSubTab, setWebhookSubTab] = useState<'endpoints' | 'inspector'>('endpoints');
+
+  const renewalAlerts = licenses
+    .filter((lic) => lic.status === 'active' && lic.planType !== 'lifetime' && Boolean(lic.expiresAt))
+    .map((lic) => {
+      const dateObj = new Date(lic.expiresAt);
+      if (Number.isNaN(dateObj.getTime())) return null;
+      const daysLeft = Math.ceil((dateObj.getTime() - Date.now()) / (1000 * 60 * 60 * 24));
+      if (daysLeft > 14) return null;
+      return { lic, daysLeft, expired: daysLeft <= 0 };
+    })
+    .filter((x): x is { lic: LicenseRecord; daysLeft: number; expired: boolean } => x !== null)
+    .sort((a, b) => a.daysLeft - b.daysLeft);
 
   const loadCalcQuotes = useCallback(async () => {
     setCalcLoading(true);
@@ -502,6 +529,29 @@ export function MemberDashboard({
             <p className="text-xs text-[#14B87A] mt-2 capitalize">
               {profile?.memberTier === 'licensed' ? 'Licensed Member' : 'Starter Member'}
             </p>
+            {onChangePreferredPlatform && (
+              <div className="mt-3 pt-3 border-t border-white/[0.06]">
+                <p className="text-[10px] font-mono uppercase tracking-wider text-[#6B7687] mb-1.5">
+                  Default Installer OS
+                </p>
+                <div className="grid grid-cols-3 gap-1">
+                  {(['macos', 'windows', 'linux'] as PlatformKey[]).map((os) => (
+                    <button
+                      key={os}
+                      type="button"
+                      onClick={() => onChangePreferredPlatform(os)}
+                      className={`px-1.5 py-1 text-[10px] font-mono rounded-sm border transition-colors ${
+                        preferredPlatform === os
+                          ? 'border-[#14B87A]/50 bg-[#14B87A]/15 text-[#14B87A]'
+                          : 'border-white/10 text-[#8E98A8] hover:text-white'
+                      }`}
+                    >
+                      {os === 'macos' ? 'Mac' : os === 'windows' ? 'Win' : 'Linux'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           <nav className="flex lg:flex-col gap-3 overflow-x-auto pb-2 lg:pb-0">
@@ -599,6 +649,49 @@ export function MemberDashboard({
                 </button>
               </div>
             </div>
+
+            {renewalAlerts.length > 0 && (
+              <div
+                className={`p-4 rounded-lg border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                  renewalAlerts.some((r) => r.expired)
+                    ? 'border-[#E05260]/40 bg-[#E05260]/10 text-[#F3F5F8]'
+                    : 'border-[#D99B26]/40 bg-[#D99B26]/10 text-[#F3F5F8]'
+                }`}
+              >
+                <div className="flex items-start gap-2.5 text-xs">
+                  <Clock
+                    className={`w-4 h-4 shrink-0 mt-0.5 ${
+                      renewalAlerts.some((r) => r.expired) ? 'text-[#E05260]' : 'text-[#D99B26]'
+                    }`}
+                  />
+                  <div>
+                    <p className="font-semibold">
+                      {renewalAlerts.some((r) => r.expired)
+                        ? `${renewalAlerts.filter((r) => r.expired).length} license expired`
+                        : `${renewalAlerts.length} license${renewalAlerts.length > 1 ? 's' : ''} expiring soon`}
+                    </p>
+                    <p className="text-[#B5BECC] mt-0.5">
+                      {renewalAlerts
+                        .slice(0, 2)
+                        .map((r) =>
+                          r.expired
+                            ? `${r.lic.productName} (expired)`
+                            : `${r.lic.productName} (${r.daysLeft}d left)`,
+                        )
+                        .join(' · ')}
+                      {renewalAlerts.length > 2 ? ` · +${renewalAlerts.length - 2} more` : ''}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTab('billing')}
+                  className="px-3 py-1.5 text-xs font-medium bg-[#0B0E14] border border-white/[0.15] rounded-md hover:border-[#14B87A] text-[#F3F5F8] whitespace-nowrap shrink-0 self-start sm:self-auto"
+                >
+                  Review Renewals
+                </button>
+              </div>
+            )}
 
             <GettingStartedChecklist
               uid={user.uid}
@@ -1002,6 +1095,8 @@ export function MemberDashboard({
               onAddToCart={onAddToCart}
               onBuyNow={onBuyNow}
               onBacktest={setBacktestSubject}
+              favoriteIds={favoriteIds}
+              onToggleFavorite={onToggleFavorite}
               onDownloadRecorded={(entry) => {
                 const dlEntry = {
                   productId: entry.productId,
@@ -1025,6 +1120,43 @@ export function MemberDashboard({
 
         {tab === 'licenses' && (
           <div className="space-y-6">
+            {renewalAlerts.length > 0 && (
+              <div
+                className={`p-3.5 rounded-lg border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                  renewalAlerts.some((r) => r.expired)
+                    ? 'border-[#E05260]/40 bg-[#E05260]/10 text-[#F3F5F8]'
+                    : 'border-[#D99B26]/40 bg-[#D99B26]/10 text-[#F3F5F8]'
+                }`}
+              >
+                <div className="flex items-start gap-2.5 text-xs">
+                  <Clock
+                    className={`w-4 h-4 shrink-0 mt-0.5 ${
+                      renewalAlerts.some((r) => r.expired) ? 'text-[#E05260]' : 'text-[#D99B26]'
+                    }`}
+                  />
+                  <div>
+                    <span className="font-semibold">Renewal reminder: </span>
+                    <span className="text-[#D6DCE6]">
+                      {renewalAlerts
+                        .slice(0, 3)
+                        .map((r) =>
+                          r.expired
+                            ? `${r.lic.productName} expired`
+                            : `${r.lic.productName} expires in ${r.daysLeft}d`,
+                        )
+                        .join(' · ')}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTab('billing')}
+                  className="px-3 py-1.5 text-xs font-medium bg-[#0B0E14] border border-white/[0.15] rounded-md hover:border-[#14B87A] text-[#F3F5F8] whitespace-nowrap shrink-0 self-start sm:self-auto"
+                >
+                  Open Billing
+                </button>
+              </div>
+            )}
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
               <div>
                 <h1 className="text-2xl font-semibold text-[#F3F5F8]">License Keys</h1>
@@ -1409,6 +1541,21 @@ export function MemberDashboard({
               />
             )}
           </div>
+        )}
+
+        {tab === 'referrals' && (
+          <MemberReferralsTab
+            uid={user.uid}
+            email={user.email || ''}
+            onNotify={(text) => showNotice('ok', text)}
+          />
+        )}
+
+        {tab === 'journal' && (
+          <TradeJournalTab
+            uid={user.uid}
+            onNotify={(text) => showNotice('ok', text)}
+          />
         )}
 
         {tab === 'support' && (

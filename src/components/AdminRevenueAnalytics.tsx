@@ -10,8 +10,10 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { BarChart3, TrendingUp } from 'lucide-react';
+import { BarChart3, Download, TrendingUp } from 'lucide-react';
 import { formatCurrencyCents, getProductById } from '../shared/catalog';
+import { downloadCsv } from '../lib/csvExport';
+import { downloadJsonFile } from '../lib/xlsxExport';
 import type { BankOrderRecord } from '../lib/api';
 import type { OrderRecord } from '../types';
 
@@ -137,16 +139,73 @@ export function AdminRevenueAnalytics({
               Verified paid orders (Whop, Stripe, settled ACH &amp; confirmed wires)
             </p>
           </div>
-          <div className="text-left sm:text-right">
-            <p className="font-mono tabular-nums text-lg font-semibold text-[#14B87A]">
-              {formatCurrencyCents(analytics.totalRevenueCents)}
-            </p>
-            <p className="text-[10px] font-mono text-[#8E98A8]">
-              {analytics.paidOrderCount} settled
-              {analytics.pendingBankCents > 0
-                ? ` · ${formatCurrencyCents(analytics.pendingBankCents)} clearing`
-                : ''}
-            </p>
+          <div className="flex flex-col sm:items-end gap-2">
+            <div className="text-left sm:text-right">
+              <p className="font-mono tabular-nums text-lg font-semibold text-[#14B87A]">
+                {formatCurrencyCents(analytics.totalRevenueCents)}
+              </p>
+              <p className="text-[10px] font-mono text-[#8E98A8]">
+                {analytics.paidOrderCount} settled
+                {analytics.pendingBankCents > 0
+                  ? ` · ${formatCurrencyCents(analytics.pendingBankCents)} clearing`
+                  : ''}
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const rows = [
+                    ...firestoreOrders
+                      .filter((o) => o.paymentStatus === 'paid')
+                      .map((o) => [
+                        'card_or_wallet',
+                        o.id,
+                        toDateFromUnknown(o.createdAt)?.toISOString() || '',
+                        (o.totalCents / 100).toFixed(2),
+                        (o.productIds || []).join('; '),
+                        o.paymentStatus,
+                      ]),
+                    ...bankOrders
+                      .filter((o) => o.status === 'settled')
+                      .map((o) => [
+                        o.paymentMethod || 'bank',
+                        o.id,
+                        toDateFromUnknown(o.settledAt || o.createdAt)?.toISOString() || '',
+                        (o.totalCents / 100).toFixed(2),
+                        o.items.map((i) => i.productId).join('; '),
+                        o.status,
+                      ]),
+                  ];
+                  downloadCsv(
+                    'maximefx-revenue-report.csv',
+                    ['Channel', 'Order ID', 'Settled At', 'Amount USD', 'Product IDs', 'Status'],
+                    rows,
+                  );
+                }}
+                className="px-2.5 py-1 text-[11px] font-medium text-[#D6DCE6] bg-[#0B0E14] border border-white/[0.12] rounded hover:border-[#14B87A] inline-flex items-center gap-1 whitespace-nowrap"
+              >
+                <Download className="w-3 h-3 text-[#14B87A]" />
+                CSV
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  downloadJsonFile('maximefx-revenue-report.json', {
+                    generatedAt: new Date().toISOString(),
+                    totalRevenueCents: analytics.totalRevenueCents,
+                    pendingBankCents: analytics.pendingBankCents,
+                    paidOrderCount: analytics.paidOrderCount,
+                    monthlySeries: analytics.monthlySeries,
+                    topProducts: analytics.topProducts,
+                  });
+                }}
+                className="px-2.5 py-1 text-[11px] font-medium text-[#D6DCE6] bg-[#0B0E14] border border-white/[0.12] rounded hover:border-[#14B87A] inline-flex items-center gap-1 whitespace-nowrap"
+              >
+                <Download className="w-3 h-3 text-[#14B87A]" />
+                JSON
+              </button>
+            </div>
           </div>
         </div>
 

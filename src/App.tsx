@@ -3,7 +3,6 @@ import { onAuthStateChanged, type User } from 'firebase/auth';
 import { ArrowRight, Check } from 'lucide-react';
 import {
   SOFTWARE_CATALOG,
-  formatCurrencyCents,
   type AssetCategory,
   type BillingPlan,
   type PlatformKey,
@@ -38,6 +37,8 @@ import {
   rearmPriceAlert,
   setPriceAlertActive,
   syncWebhookFulfillmentsToFirestore,
+  updateMemberFavoriteIndicators,
+  updateMemberPreferredPlatform,
   updateMemberWatchlist,
 } from './lib/firestoreStore';
 import type {
@@ -53,6 +54,8 @@ import type {
 } from './types';
 import { TopBar } from './components/TopBar';
 import { AnnouncementBanner } from './components/AnnouncementBanner';
+import { AbandonedCartBanner } from './components/AbandonedCartBanner';
+import { OfflineIndicator, PWAInstallButton } from './components/PwaControls';
 import { SoftwareVisual } from './components/SoftwareVisual';
 import { PlanComparisonSection } from './components/PlanComparisonSection';
 import { FaqAndChangelogSection } from './components/FaqAndChangelogSection';
@@ -63,6 +66,9 @@ import {
   maskLicenseKeyForWebhook,
 } from './lib/webhookDispatcher';
 import { useI18n } from './lib/i18n';
+import { useCurrency } from './lib/currency';
+import { injectStorefrontJsonLd } from './lib/seoSchema';
+import { sendPriceAlertNotification } from './lib/notifications';
 
 const MarketOverviewSection = lazy(() =>
   import('./components/MarketOverviewSection').then((m) => ({ default: m.MarketOverviewSection })),
@@ -79,9 +85,6 @@ const ProductDetailModal = lazy(() =>
 const MemberDashboard = lazy(() =>
   import('./components/MemberDashboard').then((m) => ({ default: m.MemberDashboard })),
 );
-const DiagnosticsPanel = lazy(() =>
-  import('./components/DiagnosticsPanel').then((m) => ({ default: m.DiagnosticsPanel })),
-);
 const AdminLoginPortal = lazy(() =>
   import('./components/AdminLoginPortal').then((m) => ({ default: m.AdminLoginPortal })),
 );
@@ -93,6 +96,12 @@ const PrivacyPolicyPage = lazy(() =>
 );
 const LegalDocumentPage = lazy(() =>
   import('./components/LegalDocumentPage').then((m) => ({ default: m.LegalDocumentPage })),
+);
+const ContactUsPage = lazy(() =>
+  import('./components/ContactUsPage').then((m) => ({ default: m.ContactUsPage })),
+);
+const DocsPage = lazy(() =>
+  import('./components/DocsPage').then((m) => ({ default: m.DocsPage })),
 );
 
 const HERO_IMAGE = '/src/assets/images/hero_trading_desk_1798012499070.jpg';
@@ -107,6 +116,7 @@ const CATEGORY_TABS: { id: 'all' | AssetCategory; label: string }[] = [
 
 export default function App() {
   const { t } = useI18n();
+  const { formatCents } = useCurrency();
   const [view, setView] = useState<AppView>('store');
   const [dashboardTab, setDashboardTab] = useState<DashboardTab>('overview');
   const [authReady, setAuthReady] = useState(false);
@@ -119,6 +129,7 @@ export default function App() {
   const [isAdminUser, setIsAdminUser] = useState(false);
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [adminSession, setAdminSession] = useState<AdminSessionInfo | null>(null);
+  const [adminInitialTab, setAdminInitialTab] = useState<'overview' | 'merchant' | 'gpay' | 'status'>('overview');
   const [loadingMember, setLoadingMember] = useState(false);
 
   const [categoryFilter, setCategoryFilter] = useState<'all' | AssetCategory>('all');
@@ -136,9 +147,26 @@ export default function App() {
     }
   });
   const [cartOpen, setCartOpen] = useState(false);
+  const [cartReminderDismissed, setCartReminderDismissed] = useState(false);
+  const [favoriteIndicators, setFavoriteIndicators] = useState<string[]>(() => {
+    try {
+      const saved = window.localStorage.getItem('maximefx_indicator_favorites_v1');
+      return saved ? (JSON.parse(saved) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [preferredPlatform, setPreferredPlatform] = useState<PlatformKey>(() => {
+    try {
+      const saved = window.localStorage.getItem('maximefx_preferred_platform_v1');
+      if (saved === 'macos' || saved === 'windows' || saved === 'linux') return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 'windows';
+  });
   const [toast, setToast] = useState<string | null>(null);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
-  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<AuthModalMode>('login');
   const [authModalReason, setAuthModalReason] = useState<AuthModalReason>('account');
@@ -172,17 +200,6 @@ export default function App() {
     };
   }, []);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'd') {
-        e.preventDefault();
-        setDiagnosticsOpen((prev) => !prev);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
-
   const showToast = useCallback((text: string) => {
     setToast(text);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -196,6 +213,38 @@ export default function App() {
       // Ignore storage quota issues
     }
   }, [cart]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const refCode = params.get('ref');
+    if (refCode && /^[A-Za-z0-9_-]{4,24}$/.test(refCode.trim())) {
+      const cleaned = refCode.trim().toUpperCase();
+      try {
+        window.sessionStorage.setItem('maximefx_referral_code_v1', cleaned);
+      } catch {
+        // Ignore storage errors
+      }
+      showToast(`Referral code ${cleaned} applied (10% off at checkout).`);
+      params.delete('ref');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, document.title, nextUrl);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    if (profile?.favoriteIndicators && Array.isArray(profile.favoriteIndicators)) {
+      setFavoriteIndicators(profile.favoriteIndicators);
+    }
+    if (
+      profile?.preferredPlatform === 'macos' ||
+      profile?.preferredPlatform === 'windows' ||
+      profile?.preferredPlatform === 'linux'
+    ) {
+      setPreferredPlatform(profile.preferredPlatform);
+    }
+  }, [profile]);
 
   useEffect(() => {
     testFirestoreConnection();
@@ -272,6 +321,22 @@ export default function App() {
         title: 'Risk Disclosure — MaximeFX',
         path: '/risk-disclosure',
       },
+      contact: {
+        title: 'Contact Us — MaximeFX',
+        path: '/contact',
+      },
+      gpay: {
+        title: 'Google Pay Checkout — MaximeFX',
+        path: '/gpay',
+      },
+      status: {
+        title: 'System Status & Release Notes — MaximeFX',
+        path: '/status',
+      },
+      docs: {
+        title: 'Documentation & Setup Guide — MaximeFX',
+        path: '/docs',
+      },
     };
     const meta = seoByView[view];
     document.title = meta.title;
@@ -326,6 +391,36 @@ export default function App() {
         window.scrollTo({ top: 0, behavior: 'smooth' });
         return;
       }
+      if (p === '/contact' || p === '/contact-us') {
+        setAuthModalOpen(false);
+        setCartOpen(false);
+        setView('contact');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      if (p === '/gpay' || p === '/google-pay' || p === '/pay') {
+        setAuthModalOpen(false);
+        setCartOpen(false);
+        setAdminInitialTab('gpay');
+        setView('admin');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      if (p === '/status' || p === '/release-notes' || p === '/changelog') {
+        setAuthModalOpen(false);
+        setCartOpen(false);
+        setAdminInitialTab('status');
+        setView('admin');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      if (p === '/docs' || p === '/documentation' || p === '/guide') {
+        setAuthModalOpen(false);
+        setCartOpen(false);
+        setView('docs');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
       const routeMode = getRouteAuthMode();
       if (!routeMode) return;
       const params = new URLSearchParams(window.location.search);
@@ -377,6 +472,26 @@ export default function App() {
     navigateLegal('privacy');
   }, [navigateLegal]);
 
+  const openContactPage = useCallback(() => {
+    if (typeof window !== 'undefined' && window.location.pathname !== '/contact') {
+      window.history.pushState({}, document.title, '/contact');
+    }
+    setAuthModalOpen(false);
+    setCartOpen(false);
+    setView('contact');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const openDocsPage = useCallback(() => {
+    if (typeof window !== 'undefined' && window.location.pathname !== '/docs') {
+      window.history.pushState({}, document.title, '/docs');
+    }
+    setAuthModalOpen(false);
+    setCartOpen(false);
+    setView('docs');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
   const exitLegalPage = useCallback(() => {
     if (typeof window !== 'undefined') {
       const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
@@ -388,7 +503,18 @@ export default function App() {
         p === '/refunds' ||
         p === '/refund-policy' ||
         p === '/risk-disclosure' ||
-        p === '/risk'
+        p === '/risk' ||
+        p === '/contact' ||
+        p === '/contact-us' ||
+        p === '/gpay' ||
+        p === '/google-pay' ||
+        p === '/pay' ||
+        p === '/status' ||
+        p === '/release-notes' ||
+        p === '/changelog' ||
+        p === '/docs' ||
+        p === '/documentation' ||
+        p === '/guide'
       ) {
         window.history.pushState({}, document.title, '/');
       }
@@ -397,18 +523,36 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
-  const openAdminPortal = useCallback(() => {
-    if (typeof window !== 'undefined' && window.location.pathname !== '/admin') {
-      window.history.pushState({}, document.title, '/admin');
+  const openAdminPortalTab = useCallback((tab: 'overview' | 'merchant' | 'gpay' | 'status') => {
+    setAdminInitialTab(tab);
+    const nextPath = tab === 'gpay' ? '/gpay' : tab === 'status' ? '/status' : '/admin';
+    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+      window.history.pushState({}, document.title, nextPath);
     }
+    setAuthModalOpen(false);
+    setCartOpen(false);
     setView('admin');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
+  const openAdminPortal = useCallback(() => {
+    openAdminPortalTab('overview');
+  }, [openAdminPortalTab]);
+
   const exitAdminPortal = useCallback(() => {
     if (typeof window !== 'undefined') {
       const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
-      if (p === '/admin' || p === '/backend' || p === '/admin/login') {
+      if (
+        p === '/admin' ||
+        p === '/backend' ||
+        p === '/admin/login' ||
+        p === '/gpay' ||
+        p === '/google-pay' ||
+        p === '/pay' ||
+        p === '/status' ||
+        p === '/release-notes' ||
+        p === '/changelog'
+      ) {
         window.history.pushState({}, document.title, '/');
       }
     }
@@ -714,6 +858,44 @@ export default function App() {
     }
   };
 
+  const handleToggleFavoriteIndicator = useCallback(
+    (indicatorId: string) => {
+      setFavoriteIndicators((prev) => {
+        const exists = prev.includes(indicatorId);
+        const next = exists ? prev.filter((id) => id !== indicatorId) : [...prev, indicatorId];
+        try {
+          window.localStorage.setItem('maximefx_indicator_favorites_v1', JSON.stringify(next));
+        } catch {
+          // Ignore storage errors
+        }
+        if (user) {
+          void updateMemberFavoriteIndicators(user.uid, next).catch(() => undefined);
+        }
+        showToast(exists ? 'Removed from shortlist.' : 'Saved to indicator shortlist.');
+        return next;
+      });
+    },
+    [user, showToast],
+  );
+
+  const handleChangePreferredPlatform = useCallback(
+    (next: PlatformKey) => {
+      setPreferredPlatform(next);
+      try {
+        window.localStorage.setItem('maximefx_preferred_platform_v1', next);
+      } catch {
+        // Ignore storage errors
+      }
+      if (user) {
+        void updateMemberPreferredPlatform(user.uid, next).catch(() => undefined);
+      }
+      showToast(
+        `Default installer OS set to ${next === 'macos' ? 'macOS' : next === 'windows' ? 'Windows' : 'Linux'}.`,
+      );
+    },
+    [user, showToast],
+  );
+
   const handleCreateAlert = async (input: {
     symbol: string;
     displaySymbol: string;
@@ -737,6 +919,12 @@ export default function App() {
         ),
       );
       showToast(`Price alert hit: ${alert.displaySymbol} reached ${price}.`);
+      void sendPriceAlertNotification({
+        title: `MaximeFX Alert: ${alert.displaySymbol}`,
+        body: `Crossed ${alert.condition} ${alert.targetPrice} (hit ${price})`,
+        tag: `alert-${alert.id}`,
+        url: '/#markets',
+      });
       try {
         await markPriceAlertTriggered(alert.id, price);
       } catch {
@@ -786,6 +974,13 @@ export default function App() {
       };
     });
   }, [catalogOverrides]);
+
+  useEffect(() => {
+    injectStorefrontJsonLd({
+      catalog: effectiveCatalog,
+      reviews: Object.values(productReviews).flat(),
+    });
+  }, [effectiveCatalog, productReviews]);
 
   const filteredProducts =
     categoryFilter === 'all'
@@ -850,6 +1045,15 @@ export default function App() {
           }, 80);
         }}
       />
+
+      {view === 'store' && cart.length > 0 && !cartReminderDismissed && (
+        <AbandonedCartBanner
+          items={cart}
+          catalogOverrides={catalogOverrides}
+          onOpenCart={() => setCartOpen(true)}
+          onDismiss={() => setCartReminderDismissed(true)}
+        />
+      )}
 
       {user && !user.emailVerified && !authModalOpen && (
         <div className="bg-[#D99B26]/12 border-b border-[#D99B26]/30 px-4 sm:px-6 py-2.5 text-xs">
@@ -932,6 +1136,15 @@ export default function App() {
               isFirebaseAdmin={isAdminUser}
               adminToken={adminToken}
               adminSession={adminSession}
+              cartCount={cart.length}
+              cartItems={cart}
+              products={effectiveCatalog}
+              catalogOverrides={catalogOverrides}
+              initialTab={adminInitialTab}
+              onPurchaseComplete={async () => {
+                if (user) await refreshMemberData(user);
+                setCart([]);
+              }}
               onSignOutBackend={() => {
                 if (adminToken) {
                   handleAdminSignOut();
@@ -990,6 +1203,10 @@ export default function App() {
             onAddToCart={handleAddToCart}
             onBuyNow={handleBuyNow}
             onRequireSignIn={handleSignIn}
+            favoriteIds={favoriteIndicators}
+            onToggleFavorite={handleToggleFavoriteIndicator}
+            preferredPlatform={preferredPlatform}
+            onChangePreferredPlatform={handleChangePreferredPlatform}
           />
         </Suspense>
       ) : view === 'privacy' ? (
@@ -1019,6 +1236,40 @@ export default function App() {
             onNavigateLegal={navigateLegal}
             onBackToStore={exitLegalPage}
             onOpenSupport={handleOpenSupportFromLegal}
+          />
+        </Suspense>
+      ) : view === 'contact' ? (
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center py-24 text-sm text-[#8E98A8]">
+              Loading contact page...
+            </div>
+          }
+        >
+          <ContactUsPage
+            user={user}
+            onBackToStore={exitLegalPage}
+            onOpenSupport={handleOpenSupportFromLegal}
+            onNavigateLegal={navigateLegal}
+          />
+        </Suspense>
+      ) : view === 'docs' ? (
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center py-24 text-sm text-[#8E98A8]">
+              Loading documentation...
+            </div>
+          }
+        >
+          <DocsPage
+            onBack={exitLegalPage}
+            onNavigate={(next) => {
+              if (next === 'status') openAdminPortalTab('status');
+              else if (next === 'contact') openContactPage();
+              else if (next === 'gpay') openAdminPortalTab('gpay');
+              else if (next === 'docs') openDocsPage();
+              else exitLegalPage();
+            }}
           />
         </Suspense>
       ) : (
@@ -1129,8 +1380,8 @@ export default function App() {
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="flex items-center gap-1 p-1 bg-[#111620] border border-white/[0.08] rounded-md">
+              <div className="flex flex-wrap items-center gap-3 max-w-full">
+                <div className="flex items-center gap-1 p-1 bg-[#111620] border border-white/[0.08] rounded-md overflow-x-auto max-w-full">
                   {CATEGORY_TABS.map((tab) => {
                     const labelMap: Record<'all' | AssetCategory, string> = {
                       all: t.catalog.tabAll,
@@ -1193,10 +1444,16 @@ export default function App() {
                   billingPlan === 'lifetime'
                     ? product.seatLimitLifetime
                     : product.seatLimitMonthly;
+                const isBundle = product.category === 'bundle';
+                const overrideBadge = catalogOverrides[product.id]?.promoBadge;
                 return (
                   <article
                     key={product.id}
-                    className="group bg-[#111620] border border-white/[0.08] rounded-lg overflow-hidden flex flex-col transition-transform duration-200 hover:-translate-y-0.5"
+                    className={`group rounded-lg overflow-hidden flex flex-col transition-all duration-200 hover:-translate-y-0.5 ${
+                      isBundle
+                        ? 'bg-[#0F171A] border border-[#14B87A]/55 shadow-[0_0_0_1px_rgba(20,184,122,0.18),0_12px_32px_rgba(20,184,122,0.08)]'
+                        : 'bg-[#111620] border border-white/[0.08]'
+                    }`}
                   >
                     <button
                       type="button"
@@ -1219,11 +1476,15 @@ export default function App() {
                             <span aria-hidden="true"> · </span>
                             <span className="font-mono tabular-nums">{product.fileSizeMb} MB</span>
                           </p>
-                          {catalogOverrides[product.id]?.promoBadge && (
+                          {overrideBadge ? (
                             <span className="font-mono uppercase text-[10px] tracking-wider text-[#14B87A] border border-[#14B87A]/35 bg-[#14B87A]/10 px-1.5 py-0.5 rounded">
-                              {catalogOverrides[product.id].promoBadge}
+                              {overrideBadge}
                             </span>
-                          )}
+                          ) : isBundle ? (
+                            <span className="font-mono uppercase text-[10px] tracking-wider text-[#D99B26] border border-[#D99B26]/40 bg-[#D99B26]/10 px-1.5 py-0.5 rounded">
+                              Bundle · Save 55%
+                            </span>
+                          ) : null}
                         </div>
                         <button
                           type="button"
@@ -1265,7 +1526,7 @@ export default function App() {
                       <div className="pt-5 mt-5 border-t border-white/[0.08] flex items-center justify-between gap-3">
                         <div>
                           <div className="font-mono tabular-nums text-lg font-semibold text-[#F3F5F8]">
-                            {formatCurrencyCents(priceCents)}
+                            {formatCents(priceCents)}
                             {billingPlan === 'monthly' && (
                               <span className="text-xs font-normal text-[#8E98A8]">/mo</span>
                             )}
@@ -1292,7 +1553,7 @@ export default function App() {
                               handleAddToCart({
                                 productId: product.id,
                                 planType: billingPlan,
-                                platform: 'macos',
+                                platform: preferredPlatform,
                               })
                             }
                             className="px-4 py-2 text-xs font-medium text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] transition-colors whitespace-nowrap shrink-0"
@@ -1325,6 +1586,8 @@ export default function App() {
                   onAddToCart={handleAddToCart}
                   onBuyNow={handleBuyNow}
                   onNotify={showToast}
+                  favoriteIds={favoriteIndicators}
+                  onToggleFavorite={handleToggleFavoriteIndicator}
                 />
               </Suspense>
             </div>
@@ -1418,7 +1681,7 @@ export default function App() {
                         </span>
                       </td>
                       <td className="py-4 px-5 text-right font-mono tabular-nums text-[#F3F5F8]">
-                        $49
+                        {formatCents(4900)}
                       </td>
                     </tr>
                     <tr>
@@ -1516,21 +1779,16 @@ export default function App() {
             >
               {t.footer.cart} ({cart.length})
             </button>
-            <button
-              type="button"
-              onClick={async () => {
-                setDashboardTab('overview');
-                if (user) {
-                  setView('dashboard');
-                } else {
-                  const signedIn = await handleSignIn();
-                  if (signedIn) setView('dashboard');
-                }
+            <a
+              href="/contact"
+              onClick={(e) => {
+                e.preventDefault();
+                openContactPage();
               }}
               className="hover:text-[#F3F5F8] transition-colors whitespace-nowrap"
             >
-              {t.footer.memberDashboard}
-            </button>
+              Contact Us
+            </a>
             <a
               href="/privacy"
               onClick={(e) => {
@@ -1571,6 +1829,16 @@ export default function App() {
             >
               Risk Disclosure
             </a>
+            <a
+              href="/docs"
+              onClick={(e) => {
+                e.preventDefault();
+                openDocsPage();
+              }}
+              className="hover:text-[#14B87A] transition-colors whitespace-nowrap"
+            >
+              Docs
+            </a>
             <button
               type="button"
               onClick={openAdminPortal}
@@ -1578,18 +1846,13 @@ export default function App() {
             >
               Admin Portal
             </button>
-            <button
-              type="button"
-              onClick={() => setDiagnosticsOpen(true)}
-              className="text-[#6E788A] hover:text-[#F3F5F8] transition-colors whitespace-nowrap"
-              title="Open system diagnostics (Ctrl+Shift+D)"
-            >
-              Diagnostics
-            </button>
+            <PWAInstallButton compact />
             <span>© {new Date().getFullYear()}</span>
           </div>
         </div>
       </footer>
+
+      <OfflineIndicator />
 
       {selectedProduct && (
         <Suspense
@@ -1602,23 +1865,13 @@ export default function App() {
           <ProductDetailModal
             product={selectedProduct}
             defaultPlan={billingPlan}
+            defaultPlatform={preferredPlatform}
+            onPlatformChange={handleChangePreferredPlatform}
             initialTab={productModalTab}
             onClose={() => setSelectedProduct(null)}
             onAddToCart={handleAddToCart}
             onBuyNow={handleBuyNow}
             onReviewsChanged={handleReviewsChanged}
-          />
-        </Suspense>
-      )}
-
-      {diagnosticsOpen && (
-        <Suspense fallback={null}>
-          <DiagnosticsPanel
-            open={diagnosticsOpen}
-            onClose={() => setDiagnosticsOpen(false)}
-            currentView={view}
-            isSignedIn={Boolean(user)}
-            cartCount={cart.length}
           />
         </Suspense>
       )}
@@ -1631,6 +1884,8 @@ export default function App() {
             onClose={() => setCartOpen(false)}
             items={cart}
             catalogOverrides={catalogOverrides}
+            defaultPlatform={preferredPlatform}
+            onAddItem={handleAddToCart}
             onRemoveItem={(idx) => setCart((prev) => prev.filter((_, i) => i !== idx))}
             onClearCart={() => setCart([])}
             user={user}

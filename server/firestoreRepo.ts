@@ -47,7 +47,7 @@ export interface PersistedFulfillmentRecord {
     productIds: string[];
     totalCents: number;
     currency: 'USD';
-    paymentMethod: 'whop' | 'stripe' | 'sandbox_card';
+    paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay';
     paymentStatus: 'paid' | 'refunded';
     receiptRef: string;
     billingName: string;
@@ -89,21 +89,22 @@ export function initServerFirestore(params: {
   databaseId: string;
   hasServiceAccount: boolean;
   projectMatchesClient: boolean;
+  reasonOverride?: string;
 }): { active: boolean; mode: 'durable' | 'memory_fallback'; databaseId: string; reason?: string } {
   databaseIdInUse = params.databaseId || '(default)';
   if (!params.adminApp) {
     dbInstance = null;
-    disabledReason = 'admin_unconfigured';
+    disabledReason = params.reasonOverride || 'admin_unconfigured';
     return { active: false, mode: 'memory_fallback', databaseId: databaseIdInUse, reason: disabledReason };
   }
   if (!params.hasServiceAccount) {
     dbInstance = null;
-    disabledReason = 'missing_service_account';
+    disabledReason = params.reasonOverride || 'missing_service_account';
     return { active: false, mode: 'memory_fallback', databaseId: databaseIdInUse, reason: disabledReason };
   }
   if (!params.projectMatchesClient) {
     dbInstance = null;
-    disabledReason = 'project_mismatch';
+    disabledReason = params.reasonOverride || 'service_account_project_mismatch';
     return { active: false, mode: 'memory_fallback', databaseId: databaseIdInUse, reason: disabledReason };
   }
   try {
@@ -919,6 +920,100 @@ export async function findLicenseByKeyDoc(licenseKey: string): Promise<Record<st
     return snap.empty ? null : (snap.docs[0].data() as Record<string, unknown>);
   } catch (err) {
     handleRepoError('findLicenseByKeyDoc', err);
+    return null;
+  }
+}
+
+export interface PersistedReferralCode {
+  code: string;
+  ownerId: string;
+  ownerEmail: string;
+  buyerDiscountPct: number;
+  creditPct: number;
+  active: boolean;
+  totalUses: number;
+  totalCreditCents: number;
+}
+
+interface FirestoreRestValue {
+  stringValue?: string;
+  integerValue?: string;
+  doubleValue?: number;
+  booleanValue?: boolean;
+}
+
+function readRestString(fields: Record<string, FirestoreRestValue>, key: string): string {
+  const val = fields[key];
+  return typeof val?.stringValue === 'string' ? val.stringValue : '';
+}
+
+function readRestNumber(fields: Record<string, FirestoreRestValue>, key: string): number {
+  const val = fields[key];
+  if (typeof val?.doubleValue === 'number' && Number.isFinite(val.doubleValue)) return val.doubleValue;
+  if (typeof val?.integerValue === 'string') {
+    const parsed = Number(val.integerValue);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+export async function getReferralCodeDoc(
+  rawCode: string,
+  fallbackConfig?: { projectId: string; databaseId: string },
+): Promise<PersistedReferralCode | null> {
+  const normalized = rawCode.trim().toUpperCase();
+  if (!/^[A-Z0-9_-]{4,24}$/.test(normalized)) return null;
+
+  const db = getReadyDb();
+  if (db) {
+    try {
+      const snap = await db.collection('referralCodes').doc(normalized).get();
+      if (!snap.exists) return null;
+      const d = snap.data() as Record<string, unknown>;
+      return {
+        code: String(d.code || normalized),
+        ownerId: String(d.ownerId || ''),
+        ownerEmail: String(d.ownerEmail || ''),
+        buyerDiscountPct: Number(d.buyerDiscountPct ?? 10),
+        creditPct: Number(d.creditPct ?? 20),
+        active: Boolean(d.active),
+        totalUses: Number(d.totalUses ?? 0),
+        totalCreditCents: Number(d.totalCreditCents ?? 0),
+      };
+    } catch (err) {
+      handleRepoError('getReferralCodeDoc', err);
+    }
+  }
+
+  // Fallback single-document REST lookup (permitted by firestore.rules `allow get: if isValidId(code)`)
+  // so server-side checkout still verifies referral codes authoritatively when Admin SDK credentials are absent.
+  const projectId = fallbackConfig?.projectId?.trim();
+  const databaseId = fallbackConfig?.databaseId?.trim() || '(default)';
+  if (!projectId) return null;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/referralCodes/${encodeURIComponent(normalized)}`;
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    }).finally(() => clearTimeout(timer));
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as { fields?: Record<string, FirestoreRestValue> };
+    const fields = json.fields;
+    if (!fields) return null;
+    return {
+      code: readRestString(fields, 'code') || normalized,
+      ownerId: readRestString(fields, 'ownerId'),
+      ownerEmail: readRestString(fields, 'ownerEmail'),
+      buyerDiscountPct: readRestNumber(fields, 'buyerDiscountPct') || 10,
+      creditPct: readRestNumber(fields, 'creditPct') || 20,
+      active: Boolean(fields.active?.booleanValue),
+      totalUses: readRestNumber(fields, 'totalUses'),
+      totalCreditCents: readRestNumber(fields, 'totalCreditCents'),
+    };
+  } catch {
     return null;
   }
 }

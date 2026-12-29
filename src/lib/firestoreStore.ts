@@ -25,6 +25,9 @@ import {
 import type {
   AnnouncementBannerConfig,
   CatalogOverrideRecord,
+  ContactInquiryRecord,
+  ContactInquiryStatus,
+  ContactInquiryTopic,
   DownloadHistoryRecord,
   IssuedLicensePayload,
   LicenseRecord,
@@ -34,6 +37,7 @@ import type {
   SupportTicketCategory,
   SupportTicketRecord,
   SupportTicketStatus,
+  TradeJournalEntry,
   TradingPresetRecord,
   UserProfileRecord,
   WebhookEndpointRecord,
@@ -168,7 +172,7 @@ export async function persistCompletedPurchase(params: {
     productIds: string[];
     totalCents: number;
     currency: 'USD';
-    paymentMethod: 'whop' | 'stripe' | 'sandbox_card';
+    paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay';
     paymentStatus: 'paid';
     receiptRef: string;
     billingName: string;
@@ -1541,7 +1545,428 @@ export async function deleteMemberWorkspaceData(uid: string): Promise<number> {
   return deletedCount;
 }
 
+// ─── Contact Us Inquiries (Public Write / Admin Read & Manage) ──────────────
 
+export async function createContactInquiry(params: {
+  name: string;
+  email: string;
+  topic: ContactInquiryTopic;
+  subject: string;
+  message: string;
+  orderRef?: string;
+  ownerId?: string;
+}): Promise<ContactInquiryRecord> {
+  const cleanName = params.name.trim().slice(0, 100);
+  const cleanEmail = params.email.trim().toLowerCase().slice(0, 254);
+  const cleanSubject = params.subject.trim().slice(0, 140);
+  const cleanMessage = params.message.trim().slice(0, 2000);
+  const cleanOrderRef = (params.orderRef || '').trim().slice(0, 64);
 
+  const id = `inq_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const payload: Record<string, unknown> = {
+    id,
+    name: cleanName,
+    email: cleanEmail,
+    topic: params.topic,
+    subject: cleanSubject,
+    message: cleanMessage,
+    status: 'new',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (cleanOrderRef) payload.orderRef = cleanOrderRef;
+  if (params.ownerId) payload.ownerId = params.ownerId;
 
+  try {
+    await setDoc(doc(db, 'contactInquiries', id), payload);
+    return {
+      id,
+      name: cleanName,
+      email: cleanEmail,
+      topic: params.topic,
+      subject: cleanSubject,
+      message: cleanMessage,
+      ...(cleanOrderRef ? { orderRef: cleanOrderRef } : {}),
+      ...(params.ownerId ? { ownerId: params.ownerId } : {}),
+      status: 'new',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `contactInquiries/${id}`);
+  }
+}
 
+export async function loadAllContactInquiriesAdmin(): Promise<ContactInquiryRecord[]> {
+  try {
+    const snap = await getDocs(query(collection(db, 'contactInquiries'), limit(150)));
+    return snap.docs
+      .map((d) => d.data() as ContactInquiryRecord)
+      .sort((a, b) => {
+        const at =
+          a.createdAt instanceof Timestamp
+            ? a.createdAt.toMillis()
+            : Date.parse(String(a.createdAt || '')) || 0;
+        const bt =
+          b.createdAt instanceof Timestamp
+            ? b.createdAt.toMillis()
+            : Date.parse(String(b.createdAt || '')) || 0;
+        return bt - at;
+      });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'contactInquiries');
+  }
+}
+
+export async function updateContactInquiryStatusAdmin(params: {
+  id: string;
+  status: ContactInquiryStatus;
+  adminNote?: string;
+}): Promise<void> {
+  const payload: Record<string, unknown> = {
+    status: params.status,
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof params.adminNote === 'string') {
+    payload.adminNote = params.adminNote.trim().slice(0, 500);
+  }
+  try {
+    await updateDoc(doc(db, 'contactInquiries', params.id), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `contactInquiries/${params.id}`);
+  }
+}
+
+export async function deleteContactInquiryAdmin(id: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'contactInquiries', id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `contactInquiries/${id}`);
+  }
+}
+
+export async function updateMemberFavoriteIndicators(
+  uid: string,
+  favoriteIndicators: string[],
+): Promise<string[]> {
+  const safe = Array.from(
+    new Set(
+      favoriteIndicators
+        .map((id) => String(id || '').trim().slice(0, 80))
+        .filter(Boolean),
+    ),
+  ).slice(0, 60);
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      favoriteIndicators: safe,
+      updatedAt: serverTimestamp(),
+    });
+    return safe;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+export async function updateMemberPreferredPlatform(
+  uid: string,
+  platform: 'macos' | 'windows' | 'linux',
+): Promise<'macos' | 'windows' | 'linux'> {
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      preferredPlatform: platform,
+      updatedAt: serverTimestamp(),
+    });
+    return platform;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+function generateReferralCodeString(seed: string): string {
+  const cleanSeed = seed
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 5) || 'TRADER';
+  const rand = Math.random().toString(36).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4).padEnd(4, 'X');
+  return `MFX-${cleanSeed}${rand}`.slice(0, 16);
+}
+
+export async function getReferralCode(code: string): Promise<import('../types').ReferralCodeRecord | null> {
+  const normalized = code.trim().toUpperCase();
+  if (!/^[A-Z0-9_-]{4,24}$/.test(normalized)) return null;
+  try {
+    const snap = await getDoc(doc(db, 'referralCodes', normalized));
+    if (!snap.exists()) return null;
+    return snap.data() as import('../types').ReferralCodeRecord;
+  } catch {
+    return null;
+  }
+}
+
+export async function loadMemberReferralCodes(
+  uid: string,
+): Promise<import('../types').ReferralCodeRecord[]> {
+  try {
+    const q = query(collection(db, 'referralCodes'), where('ownerId', '==', uid), limit(10));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as import('../types').ReferralCodeRecord);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'referralCodes');
+  }
+}
+
+export async function createMemberReferralCode(params: {
+  uid: string;
+  email: string;
+  customCode?: string;
+}): Promise<import('../types').ReferralCodeRecord> {
+  const candidate = params.customCode
+    ? params.customCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24)
+    : generateReferralCodeString(params.email.split('@')[0] || 'MFX');
+  if (!/^[A-Z0-9_-]{4,24}$/.test(candidate)) {
+    throw new Error('Use 4–24 letters, numbers, hyphens, or underscores.');
+  }
+  const existing = await getReferralCode(candidate);
+  if (existing) {
+    throw new Error('That referral code is already taken. Try another.');
+  }
+  const payload = {
+    code: candidate,
+    ownerId: params.uid,
+    ownerEmail: params.email.trim().toLowerCase().slice(0, 254),
+    buyerDiscountPct: 10,
+    creditPct: 20,
+    active: true,
+    totalUses: 0,
+    totalCreditCents: 0,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    await setDoc(doc(db, 'referralCodes', candidate), payload);
+    return {
+      ...payload,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `referralCodes/${candidate}`);
+  }
+}
+
+export async function toggleReferralCodeActive(code: string, active: boolean): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'referralCodes', code), {
+      active,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `referralCodes/${code}`);
+  }
+}
+
+export async function loadMemberReferralConversions(
+  uid: string,
+): Promise<import('../types').ReferralConversionRecord[]> {
+  try {
+    const q = query(
+      collection(db, 'referralConversions'),
+      where('referrerUid', '==', uid),
+      limit(100),
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as import('../types').ReferralConversionRecord);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'referralConversions');
+  }
+}
+
+export async function recordReferralConversion(params: {
+  code: string;
+  buyerUid: string;
+  buyerEmail: string;
+  orderId: string;
+  orderTotalCents: number;
+}): Promise<void> {
+  const ref = await getReferralCode(params.code);
+  if (!ref || !ref.active || ref.ownerId === params.buyerUid) return;
+  const discountCents = Math.round(params.orderTotalCents * (ref.buyerDiscountPct / 100));
+  const creditCents = Math.round(params.orderTotalCents * (ref.creditPct / 100));
+  const convId = `refc_${params.orderId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'referralConversions', convId), {
+    id: convId,
+    code: ref.code,
+    referrerUid: ref.ownerId,
+    buyerUid: params.buyerUid,
+    buyerEmail: params.buyerEmail.slice(0, 254),
+    orderId: params.orderId,
+    orderTotalCents: params.orderTotalCents,
+    discountCents,
+    creditCents,
+    status: 'pending',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  batch.update(doc(db, 'referralCodes', ref.code), {
+    totalUses: ref.totalUses + 1,
+    totalCreditCents: ref.totalCreditCents + creditCents,
+    updatedAt: serverTimestamp(),
+  });
+  try {
+    await batch.commit();
+  } catch {
+    // Non-fatal if referral conversion logging encounters a permission/network blip
+  }
+}
+
+export async function loadAllReferralsAdmin(): Promise<{
+  codes: import('../types').ReferralCodeRecord[];
+  conversions: import('../types').ReferralConversionRecord[];
+}> {
+  try {
+    const [codesSnap, convSnap] = await Promise.all([
+      getDocs(query(collection(db, 'referralCodes'), limit(150))),
+      getDocs(query(collection(db, 'referralConversions'), limit(200))),
+    ]);
+    return {
+      codes: codesSnap.docs.map((d) => d.data() as import('../types').ReferralCodeRecord),
+      conversions: convSnap.docs.map((d) => d.data() as import('../types').ReferralConversionRecord),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'referralCodes');
+  }
+}
+
+export async function updateReferralConversionStatusAdmin(
+  id: string,
+  status: import('../types').ReferralConversionStatus,
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'referralConversions', id), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `referralConversions/${id}`);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Trading Journal & PnL Tracker (/tradeJournal/{entryId})                    */
+/* -------------------------------------------------------------------------- */
+
+export async function loadMemberTradeJournal(uid: string): Promise<TradeJournalEntry[]> {
+  try {
+    const q = query(collection(db, 'tradeJournal'), where('ownerId', '==', uid), limit(250));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as TradeJournalEntry)
+      .sort((a, b) => Date.parse(b.tradedAt) - Date.parse(a.tradedAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'tradeJournal');
+  }
+}
+
+export async function createTradeJournalEntry(params: {
+  ownerId: string;
+  symbol: string;
+  side: 'long' | 'short';
+  entryPrice: number;
+  exitPrice: number;
+  quantity: number;
+  feesUsd: number;
+  pnlUsd: number;
+  rMultiple?: number;
+  strategy?: string;
+  notes?: string;
+  tradedAt: string;
+}): Promise<TradeJournalEntry> {
+  const id = makeSafeId('trd');
+  const cleanSymbol = params.symbol.trim().toUpperCase().replace(/[^A-Z0-9/._-]/g, '').slice(0, 20);
+  const payload: Record<string, unknown> = {
+    id,
+    ownerId: params.ownerId,
+    symbol: cleanSymbol,
+    side: params.side,
+    entryPrice: Number(params.entryPrice),
+    exitPrice: Number(params.exitPrice),
+    quantity: Number(params.quantity),
+    feesUsd: Math.max(0, Number(params.feesUsd) || 0),
+    pnlUsd: Number(params.pnlUsd),
+    tradedAt: params.tradedAt.slice(0, 40),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof params.rMultiple === 'number' && Number.isFinite(params.rMultiple)) {
+    payload.rMultiple = Number(params.rMultiple.toFixed(2));
+  }
+  if (params.strategy && params.strategy.trim()) {
+    payload.strategy = params.strategy.trim().slice(0, 60);
+  }
+  if (params.notes && params.notes.trim()) {
+    payload.notes = params.notes.trim().slice(0, 1000);
+  }
+  try {
+    await setDoc(doc(db, 'tradeJournal', id), payload);
+    return {
+      ...payload,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    } as TradeJournalEntry;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `tradeJournal/${id}`);
+  }
+}
+
+export async function updateTradeJournalEntry(
+  id: string,
+  updates: {
+    symbol: string;
+    side: 'long' | 'short';
+    entryPrice: number;
+    exitPrice: number;
+    quantity: number;
+    feesUsd: number;
+    pnlUsd: number;
+    rMultiple?: number;
+    strategy?: string;
+    notes?: string;
+    tradedAt: string;
+  },
+): Promise<void> {
+  const cleanSymbol = updates.symbol.trim().toUpperCase().replace(/[^A-Z0-9/._-]/g, '').slice(0, 20);
+  const payload: Record<string, unknown> = {
+    symbol: cleanSymbol,
+    side: updates.side,
+    entryPrice: Number(updates.entryPrice),
+    exitPrice: Number(updates.exitPrice),
+    quantity: Number(updates.quantity),
+    feesUsd: Math.max(0, Number(updates.feesUsd) || 0),
+    pnlUsd: Number(updates.pnlUsd),
+    tradedAt: updates.tradedAt.slice(0, 40),
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof updates.rMultiple === 'number' && Number.isFinite(updates.rMultiple)) {
+    payload.rMultiple = Number(updates.rMultiple.toFixed(2));
+  }
+  if (typeof updates.strategy === 'string') {
+    payload.strategy = updates.strategy.trim().slice(0, 60);
+  }
+  if (typeof updates.notes === 'string') {
+    payload.notes = updates.notes.trim().slice(0, 1000);
+  }
+  try {
+    await updateDoc(doc(db, 'tradeJournal', id), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `tradeJournal/${id}`);
+  }
+}
+
+export async function deleteTradeJournalEntry(id: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'tradeJournal', id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `tradeJournal/${id}`);
+  }
+}

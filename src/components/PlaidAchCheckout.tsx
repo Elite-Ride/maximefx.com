@@ -26,6 +26,7 @@ interface PlaidAchCheckoutProps {
   items: CartItem[];
   totalCents: number;
   promoCode?: string;
+  referralCode?: string;
   defaultLegalName: string;
   plaidConfigured: boolean;
   plaidEnv: 'sandbox' | 'production';
@@ -47,6 +48,7 @@ export function PlaidAchCheckout({
   items,
   totalCents,
   promoCode,
+  referralCode,
   defaultLegalName,
   plaidConfigured,
   plaidEnv,
@@ -95,6 +97,7 @@ export function PlaidAchCheckout({
           consentAccepted: true,
           items,
           ...(promoCode ? { promoCode } : {}),
+          ...(referralCode ? { referralCode } : {}),
         });
         setActiveOrder(result.order);
         setInfoMsg(result.message);
@@ -106,7 +109,7 @@ export function PlaidAchCheckout({
         setLinkToken(null);
       }
     },
-    [items, legalName, onCartCleared, promoCode],
+    [items, legalName, onCartCleared, promoCode, referralCode],
   );
 
   const { open: openPlaidLink, ready: plaidReady } = usePlaidLink({
