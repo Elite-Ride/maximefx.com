@@ -228,11 +228,9 @@ export function PlaidAchCheckout({
         <div className="p-3 rounded-md border border-[#D99B26]/30 bg-[#D99B26]/10 text-[11px] text-[#E8C068] flex items-start gap-2 leading-relaxed">
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
           <div>
-            <strong>Plaid Sandbox credentials not set yet.</strong> Add{' '}
-            <code className="font-mono">PLAID_CLIENT_ID</code> and{' '}
-            <code className="font-mono">PLAID_SECRET</code> in server environment secrets (with{' '}
-            <code className="font-mono">PLAID_ENV=sandbox</code>) to launch Plaid Link, or switch to{' '}
-            <strong>Manual Bank Transfer</strong> below.
+            <strong>Instant US Bank linking is temporarily unavailable.</strong> You can complete
+            your order right now using <strong>Manual Bank Transfer</strong> below, or choose Card
+            or Google Pay for instant license delivery.
           </div>
         </div>
       )}

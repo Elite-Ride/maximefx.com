@@ -63,7 +63,7 @@ import {
   type AuditExportFormat,
 } from '../lib/csvExport';
 import { copyTextSafe } from '../lib/safeUtils';
-import { printOrderInvoiceReceipt } from '../lib/invoiceReceipt';
+import { printOrderInvoiceReceipt, printOrdersArchivePdf } from '../lib/invoiceReceipt';
 import {
   dispatchLifecycleEventToEndpoints,
   maskLicenseKeyForWebhook,
@@ -93,6 +93,10 @@ import { GettingStartedChecklist } from './GettingStartedChecklist';
 import { MemberSupportPanel } from './MemberSupportPanel';
 import { MemberReferralsTab } from './MemberReferralsTab';
 import { TradeJournalTab } from './TradeJournalTab';
+import { SessionClockWidget } from './SessionClockWidget';
+import { MonteCarloSimulator } from './MonteCarloSimulator';
+import { PreTradeChecklistWidget } from './PreTradeChecklistWidget';
+import { BrokerCostCalculator } from './BrokerCostCalculator';
 
 interface MemberDashboardProps {
   user: User;
@@ -599,7 +603,7 @@ export function MemberDashboard({
         </div>
       </aside>
 
-      <main className="lg:col-span-9 xl:col-span-10 min-w-0">
+      <main className="lg:col-span-9 xl:col-span-10 min-w-0 pb-20 md:pb-0">
         {notice && (
           <div
             className={`mb-6 px-4 py-3 text-sm rounded-md border ${
@@ -683,13 +687,33 @@ export function MemberDashboard({
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setTab('billing')}
-                  className="px-3 py-1.5 text-xs font-medium bg-[#0B0E14] border border-white/[0.15] rounded-md hover:border-[#14B87A] text-[#F3F5F8] whitespace-nowrap shrink-0 self-start sm:self-auto"
-                >
-                  Review Renewals
-                </button>
+                <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto flex-wrap">
+                  {renewalAlerts[0] && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onBuyNow({
+                          productId: renewalAlerts[0].lic.productId,
+                          planType:
+                            renewalAlerts[0].lic.planType === 'starter_trial'
+                              ? 'monthly'
+                              : renewalAlerts[0].lic.planType,
+                          platform: preferredPlatform,
+                        })
+                      }
+                      className="px-3 py-1.5 text-xs font-semibold bg-[#14B87A] hover:bg-[#10A36C] text-[#06140E] rounded-md whitespace-nowrap shrink-0"
+                    >
+                      Renew Now
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setTab('billing')}
+                    className="px-3 py-1.5 text-xs font-medium bg-[#0B0E14] border border-white/[0.15] rounded-md hover:border-[#14B87A] text-[#F3F5F8] whitespace-nowrap shrink-0"
+                  >
+                    Review Renewals
+                  </button>
+                </div>
               </div>
             )}
 
@@ -700,6 +724,8 @@ export function MemberDashboard({
               alerts={alerts}
               onNavigateTab={setTab}
             />
+
+            <PreTradeChecklistWidget uid={user.uid} />
 
             <div className="grid grid-cols-2 lg:grid-cols-4 border-y border-white/[0.08] divide-y lg:divide-y-0 lg:divide-x divide-white/[0.08]">
               <div className="py-5 pr-4">
@@ -727,6 +753,8 @@ export function MemberDashboard({
                 </p>
               </div>
             </div>
+
+            <SessionClockWidget />
 
             <section>
               <div className="flex items-center justify-between mb-4">
@@ -1148,13 +1176,33 @@ export function MemberDashboard({
                     </span>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setTab('billing')}
-                  className="px-3 py-1.5 text-xs font-medium bg-[#0B0E14] border border-white/[0.15] rounded-md hover:border-[#14B87A] text-[#F3F5F8] whitespace-nowrap shrink-0 self-start sm:self-auto"
-                >
-                  Open Billing
-                </button>
+                <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto flex-wrap">
+                  {renewalAlerts[0] && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onBuyNow({
+                          productId: renewalAlerts[0].lic.productId,
+                          planType:
+                            renewalAlerts[0].lic.planType === 'starter_trial'
+                              ? 'monthly'
+                              : renewalAlerts[0].lic.planType,
+                          platform: preferredPlatform,
+                        })
+                      }
+                      className="px-3 py-1.5 text-xs font-semibold bg-[#14B87A] hover:bg-[#10A36C] text-[#06140E] rounded-md whitespace-nowrap shrink-0"
+                    >
+                      Renew Now
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setTab('billing')}
+                    className="px-3 py-1.5 text-xs font-medium bg-[#0B0E14] border border-white/[0.15] rounded-md hover:border-[#14B87A] text-[#F3F5F8] whitespace-nowrap shrink-0"
+                  >
+                    Open Billing
+                  </button>
+                </div>
               </div>
             )}
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
@@ -1376,6 +1424,30 @@ export function MemberDashboard({
                             <Copy className="w-3.5 h-3.5" />
                           )}
                         </button>
+                        {lic.planType !== 'lifetime' &&
+                          (() => {
+                            const expMs = lic.expiresAt ? Date.parse(lic.expiresAt) : NaN;
+                            const needsRenewal =
+                              !isActive ||
+                              (Number.isFinite(expMs) && expMs - Date.now() <= 14 * 24 * 60 * 60 * 1000);
+                            if (!needsRenewal) return null;
+                            return (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onBuyNow({
+                                    productId: lic.productId,
+                                    planType:
+                                      lic.planType === 'starter_trial' ? 'monthly' : lic.planType,
+                                    platform: preferredPlatform,
+                                  })
+                                }
+                                className="px-3 py-2 text-xs font-semibold text-[#06140E] bg-[#14B87A] hover:bg-[#10A36C] rounded whitespace-nowrap shrink-0 transition-colors"
+                              >
+                                Renew Now
+                              </button>
+                            );
+                          })()}
                         {isActive && (
                           <button
                             type="button"
@@ -1418,6 +1490,7 @@ export function MemberDashboard({
 
         {tab === 'markets' && (
           <div className="space-y-6">
+            <SessionClockWidget />
             <MarketOverviewSection
               watchlist={watchlist}
               onToggleWatchlist={onToggleWatchlist}
@@ -1477,6 +1550,10 @@ export function MemberDashboard({
               isAuthenticated
               onRequireSignIn={onRequireSignIn}
             />
+
+            <BrokerCostCalculator />
+
+            <MonteCarloSimulator />
           </div>
         )}
 
@@ -1594,13 +1671,29 @@ export function MemberDashboard({
                   {busyId === 'sync-payments' ? 'Syncing...' : 'Sync Payments'}
                 </button>
                 {orders.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleExportOrdersCsv}
-                    className="px-4 py-2 text-xs font-medium text-[#F3F5F8] bg-[#161C28] border border-white/[0.1] rounded-md hover:bg-[#1F2738] whitespace-nowrap shrink-0"
-                  >
-                    Download CSV
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        printOrdersArchivePdf({
+                          orders,
+                          customerEmail: user.email || '',
+                          licenses,
+                        })
+                      }
+                      className="px-3.5 py-2 text-xs font-medium text-[#F3F5F8] bg-[#161C28] border border-white/[0.1] rounded-md hover:border-[#14B87A] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <Printer className="w-3.5 h-3.5 text-[#14B87A]" />
+                      Save PDF Archive
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportOrdersCsv}
+                      className="px-3.5 py-2 text-xs font-medium text-[#F3F5F8] bg-[#161C28] border border-white/[0.1] rounded-md hover:bg-[#1F2738] whitespace-nowrap shrink-0"
+                    >
+                      Download CSV
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -1661,25 +1754,25 @@ export function MemberDashboard({
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="border-b border-white/[0.08] text-xs font-medium text-[#8E98A8]">
-                        <th className="py-3 px-4">Receipt</th>
-                        <th className="py-3 px-4">Items</th>
-                        <th className="py-3 px-4">Payment</th>
-                        <th className="py-3 px-4">Date</th>
-                        <th className="py-3 px-4 text-right">Amount</th>
-                        <th className="py-3 px-4 text-right">Invoice</th>
+                      <tr className="border-b border-white/[0.08] text-[11px] font-medium text-[#8E98A8]">
+                        <th className="py-2 px-3">Receipt</th>
+                        <th className="py-2 px-3">Items</th>
+                        <th className="py-2 px-3">Payment</th>
+                        <th className="py-2 px-3">Date</th>
+                        <th className="py-2 px-3 text-right">Amount</th>
+                        <th className="py-2 px-3 text-right">Invoice</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-white/[0.06] text-sm">
+                    <tbody className="divide-y divide-white/[0.06] text-xs">
                       {orders.map((order) => (
-                        <tr key={order.id}>
-                          <td className="py-3.5 px-4 font-mono text-xs text-[#F3F5F8] whitespace-nowrap">
+                        <tr key={order.id} className="hover:bg-white/[0.02]">
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-[#F3F5F8] whitespace-nowrap">
                             {order.receiptRef}
                           </td>
-                          <td className="py-3.5 px-4 text-[#D6DCE6] max-w-[300px] truncate">
+                          <td className="py-2.5 px-3 text-[#D6DCE6] max-w-[300px] truncate">
                             {order.itemsSummary}
                           </td>
-                          <td className="py-3.5 px-4 text-xs text-[#8E98A8] whitespace-nowrap">
+                          <td className="py-2.5 px-3 text-[11px] text-[#8E98A8] whitespace-nowrap">
                             {order.paymentMethod === 'whop'
                               ? 'Whop.com'
                               : order.paymentMethod === 'stripe'
@@ -1690,10 +1783,10 @@ export function MemberDashboard({
                               {order.paymentStatus === 'refunded' ? 'Refunded' : 'Paid'}
                             </span>
                           </td>
-                          <td className="py-3.5 px-4 text-xs text-[#8E98A8] whitespace-nowrap">
+                          <td className="py-2.5 px-3 text-[11px] text-[#8E98A8] whitespace-nowrap">
                             {formatFirestoreDate(order.createdAt)}
                           </td>
-                          <td className="py-3.5 px-4 text-right font-mono tabular-nums text-[#F3F5F8] whitespace-nowrap">
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#F3F5F8] whitespace-nowrap">
                             {formatCurrencyCents(order.totalCents)}
                           </td>
                           <td className="py-3.5 px-4 text-right whitespace-nowrap">
@@ -1733,6 +1826,39 @@ export function MemberDashboard({
           </div>
         )}
       </main>
+
+      {/* Mobile Bottom Quick-Nav Bar */}
+      <nav
+        aria-label="Member quick navigation"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-[#0B0E14]/95 backdrop-blur border-t border-white/[0.1] grid grid-cols-6"
+      >
+        {(
+          [
+            { id: 'overview', label: 'Home', icon: LayoutGrid },
+            { id: 'licenses', label: 'Keys', icon: KeyRound },
+            { id: 'markets', label: 'Markets', icon: LineChart },
+            { id: 'journal', label: 'Journal', icon: BookOpen },
+            { id: 'calculator', label: 'Risk', icon: Calculator },
+            { id: 'billing', label: 'Billing', icon: Receipt },
+          ] as Array<{ id: DashboardTab; label: string; icon: typeof LayoutGrid }>
+        ).map((item) => {
+          const Icon = item.icon;
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              className={`py-2.5 flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
+                active ? 'text-[#14B87A]' : 'text-[#8E98A8]'
+              }`}
+            >
+              <Icon className="w-4 h-4" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
 
       {backtestSubject && (
         <BacktestModal

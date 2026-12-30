@@ -19,13 +19,21 @@ import {
   RotateCcw,
   Star,
   Trash2,
+  Volume2,
 } from 'lucide-react';
 import { fetchMarketChart, fetchMarketQuotes } from '../lib/api';
-import { exportPriceAlertsCsv } from '../lib/csvExport';
+import { downloadCsv, exportPriceAlertsCsv } from '../lib/csvExport';
+import { CorrelationMatrixWidget } from './CorrelationMatrixWidget';
 import {
+  getAlertCooldownSeconds,
+  getAlertSoundPreset,
   isAlertPushEnabled,
+  playConfiguredAlertSound,
   requestAlertNotificationPermission,
+  setAlertCooldownSeconds,
   setAlertPushPreference,
+  setAlertSoundPreset,
+  type AlertSoundPreset,
 } from '../lib/notifications';
 import { MARKET_SYMBOLS } from '../shared/catalog';
 import type {
@@ -64,26 +72,6 @@ type CategoryTab = 'all' | 'stocks' | 'forex' | 'indices';
 type CandleTf = '1H' | '1D' | '1W';
 type ChartView = 'candles' | 'area';
 
-function playAlertTone() {
-  try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(880, ctx.currentTime);
-    gain.gain.setValueAtTime(0.05, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.32);
-  } catch {
-    // Audio playback may be blocked until user interaction
-  }
-}
-
 export function MarketOverviewSection({
   compact = false,
   watchlist = [],
@@ -119,9 +107,37 @@ export function MarketOverviewSection({
   const [alertError, setAlertError] = useState<string | null>(null);
   const [triggeredBanner, setTriggeredBanner] = useState<string | null>(null);
   const [browserNotifEnabled, setBrowserNotifEnabled] = useState(() => isAlertPushEnabled());
+  const [alertSound, setAlertSound] = useState<AlertSoundPreset>(() => getAlertSoundPreset());
+  const [alertCooldownSec, setAlertCooldownSec] = useState<number>(() => getAlertCooldownSeconds());
+  const [watchlistGroups, setWatchlistGroups] = useState<Record<string, string[]>>(() => {
+    try {
+      const raw = window.localStorage.getItem('maximefx_watchlist_groups_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, string[]>;
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return {
+      'FX Majors': ['EURUSD', 'GBPUSD', 'USDJPY'],
+      'US Indices': ['SPX', 'NDX'],
+    };
+  });
+  const [activeGroup, setActiveGroup] = useState<string>('all');
+  const [newGroupName, setNewGroupName] = useState('');
 
-  // Track already-notified alert IDs in memory to avoid repeat triggers while Firestore updates
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('maximefx_watchlist_groups_v1', JSON.stringify(watchlistGroups));
+    } catch {
+      // ignore
+    }
+  }, [watchlistGroups]);
+
+  // Track already-notified alert IDs & cooldown timestamps in memory
   const notifiedIdsRef = useRef<Set<string>>(new Set());
+  const lastAlertAtRef = useRef<Map<string, number>>(new Map());
 
   const loadQuotes = async () => {
     setLoadingQuotes(true);
@@ -170,8 +186,14 @@ export function MarketOverviewSection({
   useEffect(() => {
     if (!quotes.length || !alerts.length || !onTriggerAlert) return;
 
+    const nowMs = Date.now();
     for (const alert of alerts) {
-      if (!alert.active || alert.triggered || notifiedIdsRef.current.has(alert.id)) {
+      if (!alert.active || alert.triggered) continue;
+      if (alertCooldownSec === 0 && notifiedIdsRef.current.has(alert.id)) {
+        continue;
+      }
+      const lastFiredAt = lastAlertAtRef.current.get(alert.id) || 0;
+      if (alertCooldownSec > 0 && nowMs - lastFiredAt < alertCooldownSec * 1000) {
         continue;
       }
       const quote = quotes.find((q) => q.symbol === alert.symbol);
@@ -182,11 +204,12 @@ export function MarketOverviewSection({
 
       if (crossed) {
         notifiedIdsRef.current.add(alert.id);
+        lastAlertAtRef.current.set(alert.id, nowMs);
         const msg = `${alert.displaySymbol} crossed ${alert.condition} ${alert.targetPrice.toFixed(
           quote.decimals,
         )} (now ${quote.price.toFixed(quote.decimals)})`;
         setTriggeredBanner(msg);
-        playAlertTone();
+        playConfiguredAlertSound(alertSound);
         onTriggerAlert(alert, quote.price).catch((err) => {
           setAlertError(
             err instanceof Error
@@ -196,10 +219,16 @@ export function MarketOverviewSection({
         });
       }
     }
-  }, [quotes, alerts, onTriggerAlert]);
+  }, [quotes, alerts, onTriggerAlert, alertSound, alertCooldownSec]);
 
-  const filtered =
+  const baseFiltered =
     category === 'all' ? quotes : quotes.filter((q) => q.category === category);
+  const filtered =
+    activeGroup === 'all'
+      ? baseFiltered
+      : activeGroup === '__saved__'
+        ? baseFiltered.filter((q) => watchlist.includes(q.symbol))
+        : baseFiltered.filter((q) => (watchlistGroups[activeGroup] || []).includes(q.symbol));
   const visibleQuotes = compact ? filtered.slice(0, 8) : filtered;
   const activeQuote = quotes.find((q) => q.symbol === selectedSymbol) || quotes[0];
   const activeDef =
@@ -318,6 +347,29 @@ export function MarketOverviewSection({
 
           <button
             type="button"
+            onClick={() => {
+              downloadCsv(
+                `maximefx-watchlist-${activeGroup === 'all' ? category : activeGroup.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.csv`,
+                ['Symbol', 'Name', 'Category', 'Price', 'Change', 'Change %'],
+                filtered.map((q) => [
+                  q.displaySymbol,
+                  q.name,
+                  q.category,
+                  q.price.toFixed(q.decimals),
+                  q.change.toFixed(q.decimals),
+                  `${q.changePct.toFixed(2)}%`,
+                ]),
+              );
+            }}
+            className="px-2.5 py-2 text-xs font-medium text-[#D6DCE6] bg-[#111620] border border-white/[0.08] rounded-md hover:border-[#14B87A] inline-flex items-center gap-1.5 whitespace-nowrap"
+            title="Export active watchlist CSV"
+          >
+            <Download className="w-3.5 h-3.5 text-[#14B87A]" />
+            CSV
+          </button>
+
+          <button
+            type="button"
             onClick={loadQuotes}
             className="p-2 text-[#8E98A8] hover:text-[#F3F5F8] bg-[#111620] border border-white/[0.08] rounded-md transition-colors"
             aria-label="Refresh quotes"
@@ -325,6 +377,98 @@ export function MarketOverviewSection({
             <RefreshCw className={`w-4 h-4 ${loadingQuotes ? 'animate-spin' : ''}`} />
           </button>
         </div>
+      </div>
+
+      {/* Custom Watchlist Groups Bar */}
+      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+        <button
+          type="button"
+          onClick={() => setActiveGroup('all')}
+          className={`px-2.5 py-1 rounded border whitespace-nowrap ${
+            activeGroup === 'all'
+              ? 'border-[#14B87A] bg-[#14B87A]/15 text-[#F3F5F8]'
+              : 'border-white/[0.08] bg-[#111620] text-[#8E98A8] hover:text-[#F3F5F8]'
+          }`}
+        >
+          All Groups
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveGroup('__saved__')}
+          className={`px-2.5 py-1 rounded border whitespace-nowrap ${
+            activeGroup === '__saved__'
+              ? 'border-[#14B87A] bg-[#14B87A]/15 text-[#F3F5F8]'
+              : 'border-white/[0.08] bg-[#111620] text-[#8E98A8] hover:text-[#F3F5F8]'
+          }`}
+        >
+          Saved ({watchlist.length})
+        </button>
+        {Object.keys(watchlistGroups).map((g) => (
+          <div key={g} className="inline-flex items-center">
+            <button
+              type="button"
+              onClick={() => setActiveGroup(g)}
+              className={`px-2.5 py-1 rounded-l border whitespace-nowrap ${
+                activeGroup === g
+                  ? 'border-[#14B87A] bg-[#14B87A]/15 text-[#F3F5F8]'
+                  : 'border-white/[0.08] bg-[#111620] text-[#8E98A8] hover:text-[#F3F5F8]'
+              }`}
+            >
+              {g} ({watchlistGroups[g].length})
+            </button>
+            <button
+              type="button"
+              title={
+                activeQuote && watchlistGroups[g].includes(activeQuote.symbol)
+                  ? `Remove ${activeQuote.displaySymbol} from ${g}`
+                  : `Add ${activeQuote?.displaySymbol || 'symbol'} to ${g}`
+              }
+              onClick={() => {
+                if (!activeQuote) return;
+                setWatchlistGroups((prev) => {
+                  const cur = prev[g] || [];
+                  const next = cur.includes(activeQuote.symbol)
+                    ? cur.filter((s) => s !== activeQuote.symbol)
+                    : [...cur, activeQuote.symbol];
+                  return { ...prev, [g]: next };
+                });
+              }}
+              className="px-1.5 py-1 rounded-r border-y border-r border-white/[0.08] bg-[#0B0E14] text-[#8E98A8] hover:text-[#14B87A] text-[10px] font-mono"
+            >
+              {activeQuote && watchlistGroups[g].includes(activeQuote.symbol) ? '−' : '+'}
+            </button>
+          </div>
+        ))}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const name = newGroupName.trim().slice(0, 24);
+            if (!name || watchlistGroups[name]) return;
+            setWatchlistGroups((prev) => ({
+              ...prev,
+              [name]: activeQuote ? [activeQuote.symbol] : [],
+            }));
+            setActiveGroup(name);
+            setNewGroupName('');
+          }}
+          className="inline-flex items-center gap-1 ml-1"
+        >
+          <input
+            type="text"
+            value={newGroupName}
+            onChange={(e) => setNewGroupName(e.target.value)}
+            placeholder="New group..."
+            maxLength={24}
+            className="w-28 px-2 py-1 text-[11px] bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8] placeholder:text-[#5A6475]"
+          />
+          <button
+            type="submit"
+            disabled={!newGroupName.trim()}
+            className="px-2 py-1 text-[11px] bg-[#161C28] border border-white/[0.1] rounded text-[#D6DCE6] hover:border-[#14B87A] disabled:opacity-40"
+          >
+            + Add
+          </button>
+        </form>
       </div>
 
       {triggeredBanner && (
@@ -689,6 +833,48 @@ export function MarketOverviewSection({
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0 flex-wrap">
+              <div className="inline-flex items-center gap-1 bg-[#0B0E14] border border-white/[0.1] rounded-md px-2 py-1 text-[11px] text-[#B5BECC]">
+                <Volume2 className="w-3.5 h-3.5 text-[#14B87A] shrink-0" />
+                <select
+                  aria-label="Alert sound preset"
+                  value={alertSound}
+                  onChange={(e) => {
+                    const next = e.target.value as AlertSoundPreset;
+                    setAlertSound(next);
+                    setAlertSoundPreset(next);
+                    if (next !== 'silent') playConfiguredAlertSound(next);
+                  }}
+                  className="bg-transparent text-[#F3F5F8] outline-none cursor-pointer"
+                >
+                  <option value="classic" className="bg-[#0B0E14]">Classic</option>
+                  <option value="ping" className="bg-[#0B0E14]">Ping</option>
+                  <option value="pulse" className="bg-[#0B0E14]">Pulse</option>
+                  <option value="silent" className="bg-[#0B0E14]">Silent</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => playConfiguredAlertSound(alertSound)}
+                  className="ml-1 pl-1.5 border-l border-white/[0.1] text-[#14B87A] hover:underline whitespace-nowrap"
+                >
+                  Test
+                </button>
+              </div>
+              <select
+                aria-label="Alert cooldown rule"
+                value={String(alertCooldownSec)}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  setAlertCooldownSec(next);
+                  setAlertCooldownSeconds(next);
+                }}
+                className="bg-[#0B0E14] border border-white/[0.1] rounded-md px-2 py-1.5 text-[11px] text-[#F3F5F8] outline-none cursor-pointer"
+              >
+                <option value="0">Cooldown: Once</option>
+                <option value="60">Cooldown: 1m</option>
+                <option value="300">Cooldown: 5m</option>
+                <option value="900">Cooldown: 15m</option>
+                <option value="3600">Cooldown: 1h</option>
+              </select>
               {alerts.length > 0 && (
                 <button
                   type="button"
@@ -897,6 +1083,8 @@ export function MarketOverviewSection({
           )}
         </div>
       )}
+
+      {!compact && <CorrelationMatrixWidget />}
     </div>
   );
 }

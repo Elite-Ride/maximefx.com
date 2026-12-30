@@ -42,7 +42,8 @@ export interface SecurityAuditEntry {
     | 'plaid.transfer_declined'
     | 'plaid.webhook_verified'
     | 'plaid.webhook_invalid'
-    | 'csrf.origin_blocked';
+    | 'csrf.origin_blocked'
+    | 'cart.recovery_opt_in';
   ip: string;
   route: string;
   uid?: string;

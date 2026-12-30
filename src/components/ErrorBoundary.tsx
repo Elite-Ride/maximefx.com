@@ -27,7 +27,29 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
     );
   }
 
+  private clearStaleCachesAndReload = async () => {
+    try {
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(
+          keys.filter((k) => k.startsWith('maximefx-shell-')).map((k) => caches.delete(k)),
+        );
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    window.location.reload();
+  };
+
   private handleReset = () => {
+    if (/reading 'useState'|reading 'useEffect'|reading 'useContext'|reading 'useRef'/.test(this.state.message)) {
+      void this.clearStaleCachesAndReload();
+      return;
+    }
     this.setState({ hasError: false, message: '' });
   };
 
@@ -50,7 +72,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
               </button>
               <button
                 type="button"
-                onClick={() => window.location.reload()}
+                onClick={() => void this.clearStaleCachesAndReload()}
                 className="px-4 py-2 text-sm font-medium bg-[#14B87A] text-[#06140E] rounded-md hover:bg-[#10A36C] transition-colors"
               >
                 Reload application

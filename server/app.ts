@@ -5712,6 +5712,102 @@ export function createApiApp(): express.Express {
     });
   });
 
+  const cartRecoveryReminderSchema = z.object({
+    email: z.string().trim().email().max(180),
+    items: z
+      .array(
+        z.object({
+          productId: z.string().trim().min(1).max(80),
+          planType: z.enum(['lifetime', 'monthly', 'starter_trial']),
+          platform: z.enum(['macos', 'windows', 'linux']),
+        }),
+      )
+      .min(1)
+      .max(20),
+    locale: z.enum(['en', 'es', 'de', 'ja']).optional(),
+  });
+
+  const cartRecoveryCooldown = new Map<string, number>();
+
+  app.post('/api/cart/recovery-reminder', async (req: Request, res: Response) => {
+    const parsed = cartRecoveryReminderSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Enter a valid email address and non-empty cart.' });
+      return;
+    }
+    const emailLower = parsed.data.email.toLowerCase();
+    const lastSent = cartRecoveryCooldown.get(emailLower) || 0;
+    if (Date.now() - lastSent < 60_000) {
+      res.json({ ok: true, queued: true, forwarded: false, deduplicated: true });
+      return;
+    }
+    cartRecoveryCooldown.set(emailLower, Date.now());
+    const catalogLines = parsed.data.items
+      .map((item) => {
+        const direct = getProductById(item.productId);
+        if (direct) {
+          return {
+            productId: direct.id,
+            name: direct.name,
+            planType: item.planType,
+            platform: item.platform,
+          };
+        }
+        const bundle = getIndicatorBundleById(item.productId);
+        if (bundle) {
+          const prod = indicatorBundleToSoftwareProduct(bundle);
+          return {
+            productId: prod.id,
+            name: prod.name,
+            planType: item.planType,
+            platform: item.platform,
+          };
+        }
+        const ind = indicatorAllowlist.get(item.productId);
+        if (ind) {
+          return {
+            productId: ind.id,
+            name: ind.shortTitle,
+            planType: item.planType,
+            platform: item.platform,
+          };
+        }
+        return null;
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+    if (catalogLines.length === 0) {
+      res.status(400).json({ error: 'No recognized products in cart.' });
+      return;
+    }
+    const webhookUrl = String(process.env.CART_RECOVERY_WEBHOOK_URL || '').trim();
+    let forwarded = false;
+    if (webhookUrl && /^https:\/\//i.test(webhookUrl)) {
+      try {
+        const resp = await fetch(webhookUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            event: 'cart.recovery_reminder',
+            email: emailLower,
+            items: catalogLines,
+            locale: parsed.data.locale || 'en',
+            requestedAt: new Date().toISOString(),
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        forwarded = resp.ok;
+      } catch {
+        forwarded = false;
+      }
+    }
+    recordSecurityEvent({
+      event: 'cart.recovery_opt_in',
+      req,
+      detail: `Recovery reminder queued (${catalogLines.length} items, forwarded=${forwarded})`,
+    });
+    res.json({ ok: true, queued: true, forwarded });
+  });
+
   app.post('/api/payments/plaid/sync-events', async (req: Request, res: Response) => {
     const caller = await verifyBearerUser(req, res);
     if (!caller) return;

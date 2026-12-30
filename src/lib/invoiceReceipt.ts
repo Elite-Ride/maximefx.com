@@ -175,3 +175,118 @@ export function printOrderInvoiceReceipt(params: {
     iframe.remove();
   }
 }
+
+/**
+ * Prints or saves a consolidated multi-order PDF receipt ledger archive via a hidden iframe.
+ */
+export function printOrdersArchivePdf(params: {
+  orders: OrderRecord[];
+  customerEmail: string;
+  licenses: LicenseRecord[];
+}): void {
+  const { orders, customerEmail, licenses } = params;
+  if (orders.length === 0) return;
+  const totalNetCents = orders.reduce(
+    (sum, o) => sum + (o.paymentStatus === 'refunded' ? 0 : o.totalCents),
+    0,
+  );
+  const rows = orders
+    .map((order) => {
+      const relatedCount = licenses.filter((l) => l.orderId === order.id).length;
+      const statusColor = order.paymentStatus === 'refunded' ? '#b91c1c' : '#047857';
+      return `
+      <tr>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;font-family:monospace;font-size:11px;">${escapeHtml(order.receiptRef)}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;font-size:12px;">${escapeHtml(formatFirestoreDate(order.createdAt))}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;font-size:12px;">${escapeHtml(order.itemsSummary)}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;font-family:monospace;font-size:11px;color:${statusColor};">${escapeHtml((order.paymentStatus || 'paid').toUpperCase())}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;text-align:center;font-family:monospace;font-size:11px;">${relatedCount}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;text-align:right;font-family:monospace;font-size:12px;">${escapeHtml(formatCurrencyCents(order.totalCents))}</td>
+      </tr>`;
+    })
+    .join('');
+
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>MaximeFX Order Receipt Archive</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #111827; margin: 32px; line-height: 1.45; }
+    .header { display: flex; justify-content: space-between; border-bottom: 2px solid #111827; padding-bottom: 14px; margin-bottom: 20px; }
+    .brand { font-size: 20px; font-weight: 700; }
+    .sub { font-size: 12px; color: #6b7280; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+    th { text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: #6b7280; padding: 8px 10px; border-bottom: 1px solid #111827; }
+    .summary { display: flex; justify-content: flex-end; margin-top: 18px; }
+    .summary-box { border-top: 2px solid #111827; padding-top: 8px; min-width: 240px; display: flex; justify-content: space-between; font-family: monospace; font-size: 14px; font-weight: 700; }
+    .footer { margin-top: 28px; font-size: 11px; color: #6b7280; border-top: 1px solid #e5e7eb; padding-top: 12px; }
+    @media print { body { margin: 16px; } }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <div class="brand">MaximeFX Trading Systems</div>
+      <div class="sub">Consolidated Order Receipt Archive</div>
+    </div>
+    <div style="text-align:right;font-size:12px;">
+      <div style="font-family:monospace;">${escapeHtml(customerEmail)}</div>
+      <div class="sub">Generated ${escapeHtml(new Date().toLocaleDateString('en-US'))}</div>
+    </div>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th>Receipt</th>
+        <th>Date</th>
+        <th>Items</th>
+        <th>Status</th>
+        <th style="text-align:center;">Keys</th>
+        <th style="text-align:right;">Amount (USD)</th>
+      </tr>
+    </thead>
+    <tbody>${rows}</tbody>
+  </table>
+  <div class="summary">
+    <div class="summary-box">
+      <span>Net Paid (${orders.length} orders)</span>
+      <span>${escapeHtml(formatCurrencyCents(totalNetCents))}</span>
+    </div>
+  </div>
+  <div class="footer">
+    Save as PDF from your browser print dialog for tax and bookkeeping records.
+  </div>
+</body>
+</html>`;
+
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  iframe.setAttribute('aria-hidden', 'true');
+  document.body.appendChild(iframe);
+
+  const doc = iframe.contentDocument || iframe.contentWindow?.document;
+  if (doc) {
+    doc.open();
+    doc.write(html);
+    doc.close();
+    window.setTimeout(() => {
+      try {
+        iframe.contentWindow?.focus();
+        iframe.contentWindow?.print();
+      } catch {
+        // Print dialog blocked
+      }
+      window.setTimeout(() => {
+        iframe.remove();
+      }, 1500);
+    }, 150);
+  } else {
+    iframe.remove();
+  }
+}

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { Building2, Check, Copy, CreditCard, Gift, Landmark, Lock, ShieldCheck, Smartphone, Sparkles, Tag, Trash2, X } from 'lucide-react';
+import { Building2, Check, Copy, CreditCard, FileText, Gift, Landmark, Lock, ShieldCheck, Smartphone, Sparkles, Tag, Trash2, X } from 'lucide-react';
 import {
   SOFTWARE_CATALOG,
   type PlatformKey,
@@ -12,6 +12,8 @@ import {
   createCheckoutSession,
   createManualBankOrder,
   fetchCheckoutConfig,
+  fetchMyBankOrders,
+  submitCartRecoveryReminder,
   validateCheckoutPromo,
   validateCheckoutReferral,
   type BankOrderRecord,
@@ -23,6 +25,7 @@ import {
   persistCompletedPurchase,
   recordReferralConversion,
 } from '../lib/firestoreStore';
+import { printCartQuotePdf } from '../lib/tradingReportPdf';
 import { copyTextSafe } from '../lib/safeUtils';
 import {
   dispatchLifecycleEventToEndpoints,
@@ -42,6 +45,7 @@ interface CartCheckoutDrawerProps {
   onClose: () => void;
   items: CartItem[];
   catalogOverrides?: Record<string, CatalogOverrideRecord>;
+  ownedProductIds?: string[];
   defaultPlatform?: PlatformKey;
   onAddItem?: (item: CartItem) => void;
   onRemoveItem: (index: number) => void;
@@ -63,6 +67,7 @@ export function CartCheckoutDrawer({
   onClose,
   items,
   catalogOverrides,
+  ownedProductIds = [],
   defaultPlatform = 'windows',
   onAddItem,
   onRemoveItem,
@@ -125,6 +130,56 @@ export function CartCheckoutDrawer({
   }, []);
 
   const [configRefreshing, setConfigRefreshing] = useState(false);
+  const [bankPollPaused, setBankPollPaused] = useState(false);
+  const [bankPollChecking, setBankPollChecking] = useState(false);
+  const [bankPollCheckedAt, setBankPollCheckedAt] = useState<string | null>(null);
+  const [recoveryEmail, setRecoveryEmail] = useState(user?.email || '');
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [recoveryMsg, setRecoveryMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (user?.email && !recoveryEmail) setRecoveryEmail(user.email);
+  }, [user?.email, recoveryEmail]);
+
+  const checkManualBankStatus = async () => {
+    if (!manualOrderResult || !user) return;
+    setBankPollChecking(true);
+    try {
+      const res = await fetchMyBankOrders();
+      const matched = res.orders.find(
+        (o) =>
+          o.id === manualOrderResult.order.id ||
+          o.receiptRef === manualOrderResult.instructions.reference,
+      );
+      setBankPollCheckedAt(new Date().toLocaleTimeString('en-US', { hour12: false }));
+      if (matched) {
+        setManualOrderResult((prev) => (prev ? { ...prev, order: matched } : prev));
+        if (matched.status === 'settled') {
+          try {
+            window.sessionStorage.removeItem(BANK_RECOVERY_STORAGE_KEY);
+          } catch {
+            // ignore
+          }
+          onClearCart();
+          onPurchaseComplete((matched.releasedLicenses || []) as IssuedLicensePayload[]);
+        }
+      }
+    } catch {
+      // Quiet retry on next poll
+    } finally {
+      setBankPollChecking(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!open || !manualOrderResult || !user || bankPollPaused) return;
+    if (manualOrderResult.order.status === 'settled') return;
+    const id = window.setInterval(() => {
+      void checkManualBankStatus();
+    }, 15_000);
+    return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, manualOrderResult?.order.id, manualOrderResult?.order.status, user?.uid, bankPollPaused]);
 
   const BANK_RECOVERY_STORAGE_KEY = 'maximefx_pending_bank_order_v1';
 
@@ -236,7 +291,27 @@ export function CartCheckoutDrawer({
   const finalTotalCents = Math.max(0, subtotalCents - effectiveDiscountCents);
 
   const inCartIds = new Set(items.map((i) => i.productId));
+  const ownedSet = new Set(ownedProductIds);
   const bundleProduct = SOFTWARE_CATALOG.find((p) => p.category === 'bundle');
+  const bundleUpgradeModules =
+    bundleProduct && inCartIds.has(bundleProduct.id)
+      ? (bundleProduct.includedModules || [])
+          .filter((id) => ownedSet.has(id))
+          .map((id) => SOFTWARE_CATALOG.find((p) => p.id === id))
+          .filter((p): p is NonNullable<typeof p> => Boolean(p))
+      : [];
+  const bundleUpgradeCreditCents = bundleUpgradeModules.reduce((sum, p) => {
+    const ov = catalogOverrides?.[p.id];
+    return sum + (ov?.lifetimePriceCents ?? p.lifetimePriceCents);
+  }, 0);
+  const bundleCartPriceCents =
+    bundleProduct
+      ? (catalogOverrides?.[bundleProduct.id]?.lifetimePriceCents ?? bundleProduct.lifetimePriceCents)
+      : 0;
+  const indicativeUpgradeCreditCents =
+    bundleUpgradeModules.length > 0
+      ? Math.min(bundleUpgradeCreditCents, Math.max(0, bundleCartPriceCents - 4900))
+      : 0;
   const firstSuggestedSoftware = SOFTWARE_CATALOG.find(
     (p) => p.id !== bundleProduct?.id && !inCartIds.has(p.id),
   );
@@ -763,6 +838,27 @@ export function CartCheckoutDrawer({
                     </div>
                   )}
 
+                  {bundleUpgradeModules.length > 0 && indicativeUpgradeCreditCents > 0 && (
+                    <div className="p-3.5 rounded-md border border-[#14B87A]/35 bg-[#14B87A]/10 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[#14B87A] inline-flex items-center gap-1.5">
+                          <Sparkles className="w-3.5 h-3.5" />
+                          Bundle Upgrade Credit Eligible
+                        </span>
+                        <span className="font-mono tabular-nums font-semibold text-[#F3F5F8]">
+                          Up to {formatCents(indicativeUpgradeCreditCents)}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#D6DCE6] leading-relaxed">
+                        You already hold {bundleUpgradeModules.length} included module
+                        {bundleUpgradeModules.length === 1 ? '' : 's'} (
+                        {bundleUpgradeModules.map((m) => m.name).join(', ')}). Apply your upgrade
+                        promo code below or contact support after review for server-verified credit
+                        on your Full Desk Bundle order. Checkout totals remain server-verified.
+                      </p>
+                    </div>
+                  )}
+
                   {/* Upsells & Bundle Suggestions */}
                   {onAddItem && detailed.length > 0 && upsellCandidates.length > 0 && (
                     <div className="pt-4 border-t border-white/[0.08] space-y-2.5">
@@ -819,7 +915,7 @@ export function CartCheckoutDrawer({
                             label: 'Credit / Debit Card (Stripe)',
                             desc: stripeConfigured
                               ? 'Instant card checkout confirmed via verified Stripe webhook'
-                              : 'Sandbox card simulator until STRIPE_SECRET_KEY is configured',
+                              : 'Test card checkout simulator — no live card is charged',
                             icon: CreditCard,
                           },
                           {
@@ -1020,7 +1116,111 @@ export function CartCheckoutDrawer({
                           <p className="text-[11px] text-[#8E98A8] leading-relaxed">
                             {manualOrderResult.instructions.note}
                           </p>
+                          <div className="pt-2 border-t border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <span className="font-mono text-[#B5BECC]">
+                              Status:{' '}
+                              <strong
+                                className={
+                                  manualOrderResult.order.status === 'settled'
+                                    ? 'text-[#14B87A]'
+                                    : manualOrderResult.order.status === 'failed' ||
+                                        manualOrderResult.order.status === 'declined'
+                                      ? 'text-[#E05260]'
+                                      : 'text-[#D99B26]'
+                                }
+                              >
+                                {manualOrderResult.order.status.toUpperCase()}
+                              </strong>
+                              {bankPollCheckedAt ? ` · ${bankPollCheckedAt}` : ''}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={bankPollChecking || !user}
+                                onClick={() => void checkManualBankStatus()}
+                                className="px-2 py-1 bg-[#111620] border border-white/[0.12] rounded text-[#F3F5F8] hover:border-[#14B87A] disabled:opacity-50"
+                              >
+                                {bankPollChecking ? 'Checking...' : 'Check Now'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setBankPollPaused((p) => !p)}
+                                className="px-2 py-1 bg-[#111620] border border-white/[0.12] rounded text-[#8E98A8] hover:text-[#F3F5F8]"
+                              >
+                                {bankPollPaused ? 'Resume Auto' : 'Pause Auto'}
+                              </button>
+                            </div>
+                          </div>
                         </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Abandoned-Cart Email Recovery & Quote Export */}
+                  {detailed.length > 0 && (
+                    <div className="p-3 rounded-md border border-white/[0.08] bg-[#0B0E14] space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-[11px] font-medium text-[#D6DCE6]">
+                          Email cart reminder or export formal quote
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            printCartQuotePdf({
+                              items: detailed.map(({ product, item, unitCents }) => ({
+                                name: product.name,
+                                planLabel: item.planType === 'lifetime' ? 'Lifetime' : 'Monthly',
+                                platformLabel: PLATFORM_LABELS[item.platform],
+                                priceCents: unitCents,
+                              })),
+                              subtotalCents,
+                              discountCents: effectiveDiscountCents,
+                              totalCents: finalTotalCents,
+                              promoCode: appliedPromo?.code,
+                              recipientEmail: recoveryEmail.trim() || undefined,
+                            })
+                          }
+                          className="px-2 py-1 text-[10px] font-medium text-[#D6DCE6] bg-[#161C28] border border-white/[0.12] rounded hover:border-[#14B87A] inline-flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <FileText className="w-3 h-3 text-[#14B87A]" />
+                          PDF Quote
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="email"
+                          value={recoveryEmail}
+                          onChange={(e) => setRecoveryEmail(e.target.value)}
+                          placeholder="you@domain.com"
+                          className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-[#111620] border border-white/[0.1] rounded text-[#F3F5F8] placeholder:text-[#5A6475]"
+                        />
+                        <button
+                          type="button"
+                          disabled={recoveryBusy || !recoveryEmail.trim()}
+                          onClick={async () => {
+                            setRecoveryBusy(true);
+                            setRecoveryMsg(null);
+                            try {
+                              await submitCartRecoveryReminder({
+                                email: recoveryEmail.trim(),
+                                items,
+                              });
+                              setRecoveryMsg('Quote & reminder saved for this cart.');
+                            } catch (err) {
+                              setRecoveryMsg(
+                                err instanceof Error ? err.message : 'Unable to save reminder.',
+                              );
+                            } finally {
+                              setRecoveryBusy(false);
+                            }
+                          }}
+                          className="px-2.5 py-1.5 text-[11px] font-medium text-[#F3F5F8] bg-[#161C28] border border-white/[0.12] rounded hover:border-[#14B87A] whitespace-nowrap disabled:opacity-50"
+                        >
+                          {recoveryBusy ? 'Sending...' : 'Email Quote'}
+                        </button>
+                      </div>
+                      {recoveryMsg && (
+                        <p className="text-[11px] text-[#14B87A]">{recoveryMsg}</p>
                       )}
                     </div>
                   )}

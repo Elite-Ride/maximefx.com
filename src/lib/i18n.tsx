@@ -470,6 +470,10 @@ const I18nContext = createContext<I18nContextValue>({
 
 function detectInitialLocale(): SupportedLocale {
   try {
+    const path = (window.location.pathname || '').toLowerCase().replace(/\/+$/, '');
+    if (path === '/es' || path.startsWith('/es/')) return 'es';
+    if (path === '/de' || path.startsWith('/de/')) return 'de';
+    if (path === '/ja' || path.startsWith('/ja/')) return 'ja';
     const saved = window.localStorage.getItem(STORAGE_KEY) as SupportedLocale | null;
     if (saved && saved in TRANSLATIONS) {
       return saved;
@@ -484,6 +488,14 @@ function detectInitialLocale(): SupportedLocale {
   return 'en';
 }
 
+const HREFLANG_MAP: Array<{ hreflang: string; path: string }> = [
+  { hreflang: 'en', path: '/' },
+  { hreflang: 'es', path: '/es' },
+  { hreflang: 'de', path: '/de' },
+  { hreflang: 'ja', path: '/ja' },
+  { hreflang: 'x-default', path: '/' },
+];
+
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [locale, setLocaleState] = useState<SupportedLocale>(() =>
     typeof window !== 'undefined' ? detectInitialLocale() : 'en',
@@ -495,6 +507,22 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       window.localStorage.setItem(STORAGE_KEY, locale);
     } catch {
       // Ignore quota errors
+    }
+    try {
+      const origin = window.location.origin;
+      for (const entry of HREFLANG_MAP) {
+        const selector = `link[rel="alternate"][hreflang="${entry.hreflang}"]`;
+        let link = document.querySelector<HTMLLinkElement>(selector);
+        if (!link) {
+          link = document.createElement('link');
+          link.rel = 'alternate';
+          link.hreflang = entry.hreflang;
+          document.head.appendChild(link);
+        }
+        link.href = `${origin}${entry.path}`;
+      }
+    } catch {
+      // Ignore DOM access issues
     }
   }, [locale]);
 

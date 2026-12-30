@@ -1,4 +1,4 @@
-const CACHE_NAME = 'maximefx-shell-v2';
+const CACHE_NAME = 'maximefx-shell-v3';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -8,6 +8,19 @@ const APP_SHELL = [
   '/apple-touch-icon.png',
   '/assets/aistudio/Main_1x_3b8ee56e.png',
 ];
+
+function isDevOrDynamicModule(url) {
+  const p = url.pathname;
+  return (
+    p.startsWith('/api/') ||
+    p.startsWith('/@') ||
+    p.startsWith('/src/') ||
+    p.startsWith('/node_modules/') ||
+    p.startsWith('/__vite') ||
+    url.searchParams.has('v') ||
+    url.searchParams.has('t')
+  );
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -22,9 +35,9 @@ self.addEventListener('activate', (event) => {
       .keys()
       .then((keys) =>
         Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))),
-      ),
+      )
+      .then(() => self.clients.claim()),
   );
-  self.clients.claim();
 });
 
 self.addEventListener('fetch', (event) => {
@@ -34,8 +47,8 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Always network-first for API routes (never serve stale payment/auth/health responses)
-  if (url.pathname.startsWith('/api/')) {
+  // Never intercept API calls, Vite dev modules, or versioned dependency bundles
+  if (isDevOrDynamicModule(url)) {
     return;
   }
 
@@ -55,7 +68,27 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static assets: cache-first with background network fill
+  // Scripts & stylesheets: network-first so updated bundles never split React/deps
+  if (
+    url.pathname.endsWith('.js') ||
+    url.pathname.endsWith('.mjs') ||
+    url.pathname.endsWith('.css')
+  ) {
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          if (res.ok && res.type === 'basic') {
+            const clone = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+          }
+          return res;
+        })
+        .catch(() => caches.match(req)),
+    );
+    return;
+  }
+
+  // Static images/icons/manifest: cache-first with background network fill
   event.respondWith(
     caches.match(req).then((cached) => {
       if (cached) return cached;

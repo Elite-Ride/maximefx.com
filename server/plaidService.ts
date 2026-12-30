@@ -84,10 +84,15 @@ export function getPlaidEnv(): 'sandbox' | 'production' {
   return raw === 'production' ? 'production' : 'sandbox';
 }
 
+export function isValidPlaidClientIdFormat(val: string): boolean {
+  return /^[a-f0-9]{24}$/i.test(val);
+}
+
 export interface PlaidCredentialDiagnostics {
   env: 'sandbox' | 'production';
   clientIdExists: boolean;
   clientIdLength: number;
+  clientIdFormatValid: boolean;
   secretExists: boolean;
   secretLength: number;
   configured: boolean;
@@ -109,19 +114,23 @@ export function getPlaidCredentialDiagnostics(): PlaidCredentialDiagnostics {
   const missing: ('PLAID_CLIENT_ID' | 'PLAID_SECRET')[] = [];
   if (!clientId) missing.push('PLAID_CLIENT_ID');
   if (!secret) missing.push('PLAID_SECRET');
+  const clientIdFormatValid = clientId.length > 0 && isValidPlaidClientIdFormat(clientId);
   const missingError =
     missing.length === 2
       ? 'Plaid is not configured: PLAID_CLIENT_ID and PLAID_SECRET are missing or empty in server environment variables.'
       : missing.length === 1
         ? `Plaid is not configured: ${missing[0]} is missing or empty in server environment variables.`
-        : null;
+        : !clientIdFormatValid
+          ? 'Plaid is not properly configured: PLAID_CLIENT_ID must be a 24-character hexadecimal Client ID from dashboard.plaid.com.'
+          : null;
   return {
     env,
     clientIdExists: clientId.length > 0,
     clientIdLength: clientId.length,
+    clientIdFormatValid,
     secretExists: secret.length > 0,
     secretLength: secret.length,
-    configured: missing.length === 0,
+    configured: missing.length === 0 && clientIdFormatValid,
     missing,
     missingError,
   };
@@ -131,18 +140,22 @@ export function logPlaidCredentialDiagnostics(
   context: string,
   diag: PlaidCredentialDiagnostics,
 ): void {
-  // Never log credential values — only whether each exists and its trimmed length.
+  // Never log credential values — only whether each exists, its trimmed length, and format validity.
   console.log('[Plaid credentials]', {
     context,
     env: diag.env,
-    PLAID_CLIENT_ID: { exists: diag.clientIdExists, length: diag.clientIdLength },
+    PLAID_CLIENT_ID: {
+      exists: diag.clientIdExists,
+      length: diag.clientIdLength,
+      formatValid: diag.clientIdFormatValid,
+    },
     PLAID_SECRET: { exists: diag.secretExists, length: diag.secretLength },
   });
 }
 
 export function isPlaidConfigured(): boolean {
   const { clientId, secret } = getPlaidCredentials();
-  return Boolean(clientId && secret);
+  return Boolean(clientId && secret && isValidPlaidClientIdFormat(clientId));
 }
 
 let cachedClient: PlaidClient | null = null;
@@ -160,9 +173,11 @@ function buildPlaidClient(clientId: string, secret: string, env: 'sandbox' | 'pr
     environment: env === 'production' ? PlaidEnvironment.Production : PlaidEnvironment.Sandbox,
     clientId,
     secret,
+    version: '2020-09-14',
     headers: {
       'PLAID-CLIENT-ID': clientId,
       'PLAID-SECRET': secret,
+      'Plaid-Version': '2020-09-14',
     },
   });
   cachedClientFingerprint = fingerprint;
@@ -171,7 +186,7 @@ function buildPlaidClient(clientId: string, secret: string, env: 'sandbox' | 'pr
 
 export function getPlaidClient(): PlaidClient | null {
   const { clientId, secret, env } = getPlaidCredentials();
-  if (!clientId || !secret) {
+  if (!clientId || !secret || !isValidPlaidClientIdFormat(clientId)) {
     cachedClient = null;
     cachedClientFingerprint = '';
     return null;
@@ -199,34 +214,17 @@ export type PlaidRequestContext =
 
 export function getPlaidRequestContext(context: string): PlaidRequestContext {
   const { clientId, secret, env } = getPlaidCredentials();
-  const missing: ('PLAID_CLIENT_ID' | 'PLAID_SECRET')[] = [];
-  if (!clientId) missing.push('PLAID_CLIENT_ID');
-  if (!secret) missing.push('PLAID_SECRET');
-  const diagnostics: PlaidCredentialDiagnostics = {
-    env,
-    clientIdExists: clientId.length > 0,
-    clientIdLength: clientId.length,
-    secretExists: secret.length > 0,
-    secretLength: secret.length,
-    configured: missing.length === 0,
-    missing,
-    missingError:
-      missing.length === 2
-        ? 'Plaid is not configured: PLAID_CLIENT_ID and PLAID_SECRET are missing or empty in server environment variables.'
-        : missing.length === 1
-          ? `Plaid is not configured: ${missing[0]} is missing or empty in server environment variables.`
-          : null,
-  };
+  const diagnostics = getPlaidCredentialDiagnostics();
   logPlaidCredentialDiagnostics(context, diagnostics);
 
-  if (missing.length > 0) {
+  if (!diagnostics.configured) {
     cachedClient = null;
     cachedClientFingerprint = '';
     return {
       ok: false,
       env,
       diagnostics,
-      error: diagnostics.missingError || 'Plaid credentials are missing.',
+      error: diagnostics.missingError || 'Plaid credentials are missing or invalid.',
     };
   }
 

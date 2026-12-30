@@ -199,7 +199,8 @@ export type AppView =
   | 'contact'
   | 'gpay'
   | 'status'
-  | 'docs';
+  | 'docs'
+  | 'faq';
 export type DashboardTab =
   | 'overview'
   | 'software'
@@ -313,7 +314,7 @@ export interface ContactInquiryRecord {
   updatedAt?: unknown;
 }
 
-export type DisplayCurrency = 'USD' | 'EUR' | 'GBP' | 'JPY';
+export type DisplayCurrency = 'USD' | 'EUR' | 'GBP' | 'JPY' | 'CAD' | 'AUD';
 
 export interface ReferralCodeRecord {
   code: string;

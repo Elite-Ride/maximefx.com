@@ -1886,4 +1886,30 @@ export async function chargeGooglePay(params: {
   };
 }
 
+export async function submitCartRecoveryReminder(params: {
+  email: string;
+  items: CartItem[];
+  locale?: string;
+}): Promise<{ ok: boolean; queued: boolean; forwarded: boolean }> {
+  const res = await fetch('/api/cart/recovery-reminder', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    queued?: boolean;
+    forwarded?: boolean;
+    error?: string;
+  }>(res, 'Unable to save cart recovery reminder.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to save cart recovery reminder.');
+  }
+  return {
+    ok: Boolean(data.ok),
+    queued: Boolean(data.queued),
+    forwarded: Boolean(data.forwarded),
+  };
+}
+
 

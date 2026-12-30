@@ -59,6 +59,7 @@ import { OfflineIndicator, PWAInstallButton } from './components/PwaControls';
 import { SoftwareVisual } from './components/SoftwareVisual';
 import { PlanComparisonSection } from './components/PlanComparisonSection';
 import { FaqAndChangelogSection } from './components/FaqAndChangelogSection';
+import { SeatVolumeCalculator } from './components/SeatVolumeCalculator';
 import { StarDisplay } from './components/ProductReviewsSection';
 import { AuthModal, type AuthModalMode, type AuthModalReason } from './components/AuthModal';
 import {
@@ -103,6 +104,9 @@ const ContactUsPage = lazy(() =>
 const DocsPage = lazy(() =>
   import('./components/DocsPage').then((m) => ({ default: m.DocsPage })),
 );
+const FaqPage = lazy(() =>
+  import('./components/FaqPage').then((m) => ({ default: m.FaqPage })),
+);
 
 const HERO_IMAGE = '/src/assets/images/hero_trading_desk_1798012499070.jpg';
 
@@ -115,7 +119,7 @@ const CATEGORY_TABS: { id: 'all' | AssetCategory; label: string }[] = [
 ];
 
 export default function App() {
-  const { t } = useI18n();
+  const { locale, setLocale, t } = useI18n();
   const { formatCents } = useCurrency();
   const [view, setView] = useState<AppView>('store');
   const [dashboardTab, setDashboardTab] = useState<DashboardTab>('overview');
@@ -295,7 +299,7 @@ export default function App() {
     const seoByView: Record<AppView, { title: string; path: string }> = {
       store: {
         title: 'MaximeFX — Institutional Trading Software & MT4 Indicators',
-        path: '/',
+        path: locale === 'en' ? '/' : `/${locale}`,
       },
       dashboard: {
         title: 'Member Dashboard — MaximeFX',
@@ -337,6 +341,10 @@ export default function App() {
         title: 'Documentation & Setup Guide — MaximeFX',
         path: '/docs',
       },
+      faq: {
+        title: 'FAQ & Troubleshooting — MaximeFX',
+        path: '/faq',
+      },
     };
     const meta = seoByView[view];
     document.title = meta.title;
@@ -350,7 +358,7 @@ export default function App() {
     canonical.href = canonicalUrl;
     const ogUrl = document.querySelector<HTMLMetaElement>('meta[property="og:url"]');
     if (ogUrl) ogUrl.content = canonicalUrl;
-  }, [view]);
+  }, [view, locale]);
 
   useEffect(() => {
     const syncAuthRoute = () => {
@@ -421,6 +429,18 @@ export default function App() {
         window.scrollTo({ top: 0, behavior: 'smooth' });
         return;
       }
+      if (p === '/faq' || p === '/help' || p === '/troubleshooting') {
+        setAuthModalOpen(false);
+        setCartOpen(false);
+        setView('faq');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      if (p === '/es' || p === '/de' || p === '/ja') {
+        setLocale(p.slice(1) as 'es' | 'de' | 'ja');
+        setView('store');
+        return;
+      }
       const routeMode = getRouteAuthMode();
       if (!routeMode) return;
       const params = new URLSearchParams(window.location.search);
@@ -449,7 +469,7 @@ export default function App() {
     syncAuthRoute();
     window.addEventListener('popstate', syncAuthRoute);
     return () => window.removeEventListener('popstate', syncAuthRoute);
-  }, [authReady, user, getRouteAuthMode, clearAuthRoute]);
+  }, [authReady, user, getRouteAuthMode, clearAuthRoute, setLocale]);
 
   const navigateLegal = useCallback((doc: 'privacy' | 'terms' | 'refund' | 'risk') => {
     const pathMap: Record<'privacy' | 'terms' | 'refund' | 'risk', string> = {
@@ -492,6 +512,16 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
+  const openFaqPage = useCallback(() => {
+    if (typeof window !== 'undefined' && window.location.pathname !== '/faq') {
+      window.history.pushState({}, document.title, '/faq');
+    }
+    setAuthModalOpen(false);
+    setCartOpen(false);
+    setView('faq');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
   const exitLegalPage = useCallback(() => {
     if (typeof window !== 'undefined') {
       const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
@@ -514,7 +544,10 @@ export default function App() {
         p === '/changelog' ||
         p === '/docs' ||
         p === '/documentation' ||
-        p === '/guide'
+        p === '/guide' ||
+        p === '/faq' ||
+        p === '/help' ||
+        p === '/troubleshooting'
       ) {
         window.history.pushState({}, document.title, '/');
       }
@@ -1272,6 +1305,20 @@ export default function App() {
             }}
           />
         </Suspense>
+      ) : view === 'faq' ? (
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center py-24 text-sm text-[#8E98A8]">
+              Loading FAQ...
+            </div>
+          }
+        >
+          <FaqPage
+            onBack={exitLegalPage}
+            onOpenDocs={openDocsPage}
+            onOpenContact={openContactPage}
+          />
+        </Suspense>
       ) : (
         <main className="flex-1">
           {/* Hero */}
@@ -1451,7 +1498,7 @@ export default function App() {
                     key={product.id}
                     className={`group rounded-lg overflow-hidden flex flex-col transition-all duration-200 hover:-translate-y-0.5 ${
                       isBundle
-                        ? 'bg-[#0F171A] border border-[#14B87A]/55 shadow-[0_0_0_1px_rgba(20,184,122,0.18),0_12px_32px_rgba(20,184,122,0.08)]'
+                        ? 'bg-[#0E1A18] border-2 border-[#14B87A]/70 ring-1 ring-[#D99B26]/30 shadow-[0_0_0_1px_rgba(20,184,122,0.22),0_18px_42px_rgba(20,184,122,0.14)]'
                         : 'bg-[#111620] border border-white/[0.08]'
                     }`}
                   >
@@ -1567,6 +1614,12 @@ export default function App() {
                 );
               })}
             </div>
+            <SeatVolumeCalculator
+              billingPlan={billingPlan}
+              preferredPlatform={preferredPlatform}
+              onAddToCart={handleAddToCart}
+              onNotify={showToast}
+            />
           </section>
 
           {/* Paid MT4 Indicator Store (395 Downloads) */}
@@ -1839,6 +1892,16 @@ export default function App() {
             >
               Docs
             </a>
+            <a
+              href="/faq"
+              onClick={(e) => {
+                e.preventDefault();
+                openFaqPage();
+              }}
+              className="hover:text-[#14B87A] transition-colors whitespace-nowrap"
+            >
+              FAQ
+            </a>
             <button
               type="button"
               onClick={openAdminPortal}
@@ -1884,6 +1947,9 @@ export default function App() {
             onClose={() => setCartOpen(false)}
             items={cart}
             catalogOverrides={catalogOverrides}
+            ownedProductIds={licenses
+              .filter((l) => l.status === 'active')
+              .map((l) => l.productId)}
             defaultPlatform={preferredPlatform}
             onAddItem={handleAddToCart}
             onRemoveItem={(idx) => setCart((prev) => prev.filter((_, i) => i !== idx))}

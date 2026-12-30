@@ -280,7 +280,7 @@ export function GooglePayCheckoutWidget({
       <p className="text-[11px] text-[#A5AEBD] leading-relaxed">
         {isLive
           ? 'Pay swiftly with a card saved in your Google Wallet. Your card number is never shared with MaximeFX.'
-          : 'Google Pay portal is running in TEST sandbox mode until GOOGLE_PAY_MERCHANT_ID and STRIPE_SECRET_KEY are set for production. Completing this flow issues HMAC-signed sandbox license keys.'}
+          : 'Google Pay is running in test sandbox mode. No real card is charged, and completing this flow issues test license keys.'}
       </p>
 
       <div>

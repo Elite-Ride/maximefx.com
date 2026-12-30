@@ -6,6 +6,8 @@ import {
   ArrowLeft,
   Building2,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   Gift,
@@ -14,6 +16,9 @@ import {
   Loader2,
   LogOut,
   Mail,
+  Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   RefreshCw,
   Search,
@@ -76,6 +81,7 @@ import { AdminRevenueAnalytics } from './AdminRevenueAnalytics';
 import { AdminSupportQueue } from './AdminSupportQueue';
 import { AdminWebhookActivityViewer } from './AdminWebhookActivityViewer';
 import { AdminMerchantDashboard } from './AdminMerchantDashboard';
+import { AdminSecretsChecklist } from './AdminSecretsChecklist';
 import { DiagnosticsPanel } from './DiagnosticsPanel';
 import { GooglePayPortalPage } from './GooglePayPortal';
 import { SystemStatusPage } from './SystemStatusPage';
@@ -154,10 +160,32 @@ export function AdminConsole({
   onNotify,
 }: AdminConsoleProps) {
   const [tab, setTab] = useState<AdminTab>(initialTab || 'overview');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('maximefx_admin_sidebar_collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
+    overview: true,
+    commerce: true,
+    customers: true,
+    systems: true,
+  });
 
   useEffect(() => {
     if (initialTab) setTab(initialTab);
   }, [initialTab]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('maximefx_admin_sidebar_collapsed', sidebarCollapsed ? '1' : '0');
+    } catch {
+      // Ignore storage errors
+    }
+  }, [sidebarCollapsed]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [backendOffline, setBackendOffline] = useState(false);
@@ -424,31 +452,144 @@ export function AdminConsole({
   const openTicketCount = supportTickets.filter((t) => t.status === 'open').length;
   const newInquiryCount = inquiries.filter((i) => i.status === 'new').length;
 
-  const navItems: Array<{ id: AdminTab; label: string; icon: typeof Server; badge?: number }> = [
-    { id: 'overview', label: 'Overview & Health', icon: Server },
-    { id: 'merchant', label: 'Merchant Dashboard', icon: Store },
-    { id: 'gpay', label: 'Google Pay', icon: Smartphone },
-    { id: 'status', label: 'System Status', icon: Activity },
-    { id: 'orders', label: 'Orders & Refunds', icon: Building2, badge: pendingBankCount || undefined },
-    { id: 'customers', label: 'Customers & LTV', icon: Users },
-    { id: 'catalog', label: 'Catalog & Pricing', icon: Tag },
-    { id: 'referrals', label: 'Referrals', icon: Gift },
-    { id: 'support', label: 'Support Queue', icon: LifeBuoy, badge: openTicketCount || undefined },
-    { id: 'inquiries', label: 'Contact Inquiries', icon: Mail, badge: newInquiryCount || undefined },
-    { id: 'workspace', label: 'Members & Licenses', icon: KeyRound },
-    { id: 'resets', label: 'HWID Reset Queue', icon: RefreshCw, badge: pendingTotal || undefined },
-    { id: 'audit', label: 'Security Audit', icon: ShieldCheck },
-    { id: 'webhooks', label: 'Webhooks', icon: Webhook },
-    { id: 'diagnostics', label: 'Diagnostics', icon: Terminal },
+  const navGroups: Array<{
+    key: string;
+    label: string;
+    items: Array<{ id: AdminTab; label: string; icon: typeof Server; badge?: number }>;
+  }> = [
+    {
+      key: 'overview',
+      label: 'Operations',
+      items: [
+        { id: 'overview', label: 'Overview & Health', icon: Server },
+        { id: 'merchant', label: 'Merchant Dashboard', icon: Store },
+      ],
+    },
+    {
+      key: 'commerce',
+      label: 'Commerce & Payments',
+      items: [
+        { id: 'orders', label: 'Orders & Refunds', icon: Building2, badge: pendingBankCount || undefined },
+        { id: 'gpay', label: 'Google Pay', icon: Smartphone },
+        { id: 'catalog', label: 'Catalog & Pricing', icon: Tag },
+        { id: 'referrals', label: 'Referrals', icon: Gift },
+      ],
+    },
+    {
+      key: 'customers',
+      label: 'Customers & Licensing',
+      items: [
+        { id: 'customers', label: 'Customers & LTV', icon: Users },
+        { id: 'workspace', label: 'Members & Licenses', icon: KeyRound },
+        { id: 'resets', label: 'HWID Reset Queue', icon: RefreshCw, badge: pendingTotal || undefined },
+        { id: 'support', label: 'Support Queue', icon: LifeBuoy, badge: openTicketCount || undefined },
+        { id: 'inquiries', label: 'Contact Inquiries', icon: Mail, badge: newInquiryCount || undefined },
+      ],
+    },
+    {
+      key: 'systems',
+      label: 'Security & Systems',
+      items: [
+        { id: 'status', label: 'System Status', icon: Activity },
+        { id: 'audit', label: 'Security Audit', icon: ShieldCheck },
+        { id: 'webhooks', label: 'Webhooks', icon: Webhook },
+        { id: 'diagnostics', label: 'Diagnostics', icon: Terminal },
+      ],
+    },
   ];
 
+  const activeNavItem = navGroups.flatMap((g) => g.items).find((i) => i.id === tab);
+
+  const toggleGroup = (key: string) => {
+    setOpenGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const renderSidebarNav = (mobile = false) => (
+    <div className="space-y-4">
+      {navGroups.map((group) => {
+        const isOpen = mobile ? true : openGroups[group.key] !== false;
+        const groupBadge = group.items.reduce((sum, item) => sum + (item.badge || 0), 0);
+        return (
+          <div key={group.key} className="space-y-1">
+            {!sidebarCollapsed || mobile ? (
+              <button
+                type="button"
+                onClick={() => toggleGroup(group.key)}
+                className="w-full px-2.5 py-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[#6E788A] hover:text-[#A5AEBD] transition-colors"
+              >
+                <span className="truncate">{group.label}</span>
+                <span className="inline-flex items-center gap-1.5 shrink-0">
+                  {!isOpen && groupBadge > 0 && (
+                    <span className="font-mono tabular-nums text-[9px] px-1.5 py-0.5 rounded bg-[#D99B26]/20 text-[#E8C068]">
+                      {groupBadge}
+                    </span>
+                  )}
+                  {isOpen ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                </span>
+              </button>
+            ) : (
+              <div className="h-px bg-white/[0.06] mx-2 my-2" aria-hidden="true" />
+            )}
+
+            {isOpen && (
+              <div className="space-y-0.5">
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = tab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      title={sidebarCollapsed && !mobile ? item.label : undefined}
+                      onClick={() => {
+                        setTab(item.id);
+                        if (mobile) setMobileNavOpen(false);
+                      }}
+                      className={`w-full flex items-center ${
+                        sidebarCollapsed && !mobile ? 'justify-center px-2 py-2' : 'justify-between px-2.5 py-2'
+                      } text-xs font-medium rounded-md border transition-colors ${
+                        active
+                          ? 'text-[#F3F5F8] bg-[#161C28] border-[#14B87A]/40'
+                          : 'text-[#9AA4B5] border-transparent hover:text-[#F3F5F8] hover:bg-white/[0.03]'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-2 min-w-0">
+                        <Icon className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-[#14B87A]' : 'text-[#6E788A]'}`} />
+                        {(!sidebarCollapsed || mobile) && <span className="truncate">{item.label}</span>}
+                      </span>
+                      {(!sidebarCollapsed || mobile) && item.badge !== undefined && (
+                        <span className="font-mono tabular-nums text-[10px] px-1.5 py-0.5 rounded bg-[#D99B26]/20 text-[#E8C068] shrink-0">
+                          {item.badge}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+
   return (
-    <main className="flex-1 bg-[#0B0E14] py-8 px-4 sm:px-6">
-      <div className="max-w-[1200px] mx-auto space-y-6">
+    <main className="flex-1 bg-[#0B0E14] py-6 sm:py-8 px-4 sm:px-6">
+      <div className="max-w-[1360px] mx-auto space-y-6">
         {/* Top Admin Header */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-white/[0.08]">
           <div className="space-y-1">
             <div className="flex items-center gap-2.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen((prev) => !prev)}
+                aria-label="Toggle admin navigation"
+                className="lg:hidden p-1.5 text-[#D6DCE6] bg-[#111620] border border-white/[0.1] rounded-md"
+              >
+                {mobileNavOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+              </button>
               <ShieldCheck className="w-5 h-5 text-[#14B87A]" />
               <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-[#F3F5F8]">
                 MaximeFX Admin Console
@@ -462,6 +603,7 @@ export function AdminConsole({
               {overview?.readiness.checkoutMode
                 ? ` · Mode: ${overview.readiness.checkoutMode.toUpperCase()}`
                 : ''}
+              {activeNavItem ? ` · ${activeNavItem.label}` : ''}
             </p>
           </div>
 
@@ -494,39 +636,48 @@ export function AdminConsole({
           </div>
         </div>
 
-        {/* Navigation Tabs */}
+        {/* Mobile Collapsible Nav Drawer */}
+        {mobileNavOpen && (
+          <div
+            role="tablist"
+            aria-label="Admin console mobile sections"
+            className="lg:hidden p-3 bg-[#111620] border border-white/[0.08] rounded-lg"
+          >
+            {renderSidebarNav(true)}
+          </div>
+        )}
+
+        {/* Desktop Sidebar + Main Content Grid */}
         <div
-          role="tablist"
-          aria-label="Admin console sections"
-          className="flex items-center gap-1 overflow-x-auto pb-1 border-b border-white/[0.06]"
+          className={`grid grid-cols-1 gap-6 items-start ${
+            sidebarCollapsed ? 'lg:grid-cols-[64px_minmax(0,1fr)]' : 'lg:grid-cols-[240px_minmax(0,1fr)]'
+          }`}
         >
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.id;
-            return (
+          <aside
+            role="tablist"
+            aria-label="Admin console sections"
+            className="hidden lg:block sticky top-20 p-3 bg-[#111620] border border-white/[0.08] rounded-lg space-y-3"
+          >
+            <div className={`flex items-center ${sidebarCollapsed ? 'justify-center' : 'justify-between px-1'}`}>
+              {!sidebarCollapsed && (
+                <span className="font-mono text-[10px] uppercase tracking-wider text-[#8E98A8]">
+                  Navigation (15)
+                </span>
+              )}
               <button
-                key={item.id}
                 type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setTab(item.id)}
-                className={`px-3.5 py-2 text-xs font-medium rounded-t-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 border-b-2 transition-colors ${
-                  active
-                    ? 'text-[#F3F5F8] border-[#14B87A] bg-[#111620]'
-                    : 'text-[#8E98A8] border-transparent hover:text-[#F3F5F8]'
-                }`}
+                onClick={() => setSidebarCollapsed((prev) => !prev)}
+                aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                className="p-1 text-[#8E98A8] hover:text-[#F3F5F8] hover:bg-white/[0.05] rounded"
               >
-                <Icon className="w-3.5 h-3.5 text-[#14B87A]" />
-                {item.label}
-                {item.badge !== undefined && (
-                  <span className="font-mono tabular-nums text-[10px] px-1.5 py-0.5 rounded bg-[#D99B26]/20 text-[#E8C068]">
-                    {item.badge}
-                  </span>
-                )}
+                {sidebarCollapsed ? <PanelLeftOpen className="w-3.5 h-3.5" /> : <PanelLeftClose className="w-3.5 h-3.5" />}
               </button>
-            );
-          })}
-        </div>
+            </div>
+            {renderSidebarNav(false)}
+          </aside>
+
+          <div className="min-w-0 space-y-6">
 
         {errorMsg && (
           <div
@@ -756,6 +907,9 @@ export function AdminConsole({
               firestoreOrders={workspace?.orders || []}
               bankOrders={bankOrders}
             />
+
+            {/* Guided Secrets Checklist */}
+            <AdminSecretsChecklist overview={overview} />
 
             {overview && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1498,6 +1652,8 @@ export function AdminConsole({
             cartCount={cartCount}
           />
         )}
+          </div>
+        </div>
       </div>
     </main>
   );

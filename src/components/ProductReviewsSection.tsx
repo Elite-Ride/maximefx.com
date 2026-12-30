@@ -52,6 +52,9 @@ export function ProductReviewsSection({
   const [authorName, setAuthorName] = useState<string>('');
   const [title, setTitle] = useState<string>('');
   const [body, setBody] = useState<string>('');
+  const [reviewSort, setReviewSort] = useState<'newest' | 'highest' | 'lowest'>('newest');
+  const [verifiedOnly, setVerifiedOnly] = useState(false);
+  const [starFilter, setStarFilter] = useState<number | null>(null);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (current) => {
@@ -113,6 +116,21 @@ export function ProductReviewsSection({
       dist,
     };
   }, [reviews]);
+
+  const visibleReviews = useMemo(() => {
+    const filtered = reviews.filter((r) => {
+      if (verifiedOnly && !r.verifiedBuyer) return false;
+      if (starFilter !== null && Math.round(r.rating) !== starFilter) return false;
+      return true;
+    });
+    const sorted = [...filtered];
+    if (reviewSort === 'highest') {
+      sorted.sort((a, b) => b.rating - a.rating);
+    } else if (reviewSort === 'lowest') {
+      sorted.sort((a, b) => a.rating - b.rating);
+    }
+    return sorted;
+  }, [reviews, verifiedOnly, starFilter, reviewSort]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -319,6 +337,63 @@ export function ProductReviewsSection({
         </button>
       </form>
 
+      {/* Sort & Filter Bar */}
+      {reviews.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setVerifiedOnly((v) => !v)}
+              className={`px-2.5 py-1 text-[11px] font-medium rounded border transition-colors inline-flex items-center gap-1 ${
+                verifiedOnly
+                  ? 'border-[#14B87A]/45 bg-[#14B87A]/15 text-[#14B87A]'
+                  : 'border-white/[0.1] bg-[#0B0E14] text-[#A5AEBD] hover:text-[#F3F5F8]'
+              }`}
+            >
+              <CheckCircle2 className="w-3 h-3" />
+              Verified Only
+            </button>
+            <button
+              type="button"
+              onClick={() => setStarFilter(null)}
+              className={`px-2 py-1 text-[11px] font-mono rounded border transition-colors ${
+                starFilter === null
+                  ? 'border-white/[0.25] bg-[#1D2535] text-[#F3F5F8]'
+                  : 'border-white/[0.08] bg-[#0B0E14] text-[#8E98A8] hover:text-[#F3F5F8]'
+              }`}
+            >
+              All Stars
+            </button>
+            {[5, 4, 3, 2, 1].map((s) => (
+              <button
+                key={s}
+                type="button"
+                onClick={() => setStarFilter((prev) => (prev === s ? null : s))}
+                className={`px-2 py-1 text-[11px] font-mono rounded border transition-colors ${
+                  starFilter === s
+                    ? 'border-[#D99B26]/50 bg-[#D99B26]/15 text-[#E8C068]'
+                    : 'border-white/[0.08] bg-[#0B0E14] text-[#8E98A8] hover:text-[#F3F5F8]'
+                }`}
+              >
+                {s}★
+              </button>
+            ))}
+          </div>
+          <label className="inline-flex items-center gap-2 text-[11px] text-[#8E98A8]">
+            <span>Sort:</span>
+            <select
+              value={reviewSort}
+              onChange={(e) => setReviewSort(e.target.value as 'newest' | 'highest' | 'lowest')}
+              className="px-2.5 py-1 text-[11px] bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8]"
+            >
+              <option value="newest">Newest</option>
+              <option value="highest">Highest Rated</option>
+              <option value="lowest">Lowest Rated</option>
+            </select>
+          </label>
+        </div>
+      )}
+
       {/* Review List */}
       {loading ? (
         <div className="py-6 flex items-center justify-center gap-2 text-xs text-[#8E98A8]">
@@ -329,9 +404,13 @@ export function ProductReviewsSection({
         <div className="p-6 text-center text-xs text-[#8E98A8] bg-[#0B0E14] border border-white/[0.06] rounded-lg">
           No customer reviews yet for {productName}. Be the first verified member to share your experience.
         </div>
+      ) : visibleReviews.length === 0 ? (
+        <div className="p-6 text-center text-xs text-[#8E98A8] bg-[#0B0E14] border border-white/[0.06] rounded-lg">
+          No reviews match the selected filters.
+        </div>
       ) : (
         <div className="space-y-3">
-          {reviews.map((rev) => (
+          {visibleReviews.map((rev) => (
             <div
               key={rev.id}
               className="p-4 bg-[#0B0E14] border border-white/[0.08] rounded-lg space-y-2"

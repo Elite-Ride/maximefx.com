@@ -13,6 +13,8 @@ export const CURRENCY_OPTIONS: CurrencyOption[] = [
   { code: 'USD', symbol: '$', label: 'US Dollar', rateFromUsd: 1, decimals: 0 },
   { code: 'EUR', symbol: '€', label: 'Euro', rateFromUsd: 0.92, decimals: 0 },
   { code: 'GBP', symbol: '£', label: 'British Pound', rateFromUsd: 0.79, decimals: 0 },
+  { code: 'CAD', symbol: 'C$', label: 'Canadian Dollar', rateFromUsd: 1.38, decimals: 0 },
+  { code: 'AUD', symbol: 'A$', label: 'Australian Dollar', rateFromUsd: 1.52, decimals: 0 },
   { code: 'JPY', symbol: '¥', label: 'Japanese Yen', rateFromUsd: 154, decimals: 0 },
 ];
 
@@ -32,7 +34,14 @@ function loadInitialCurrency(): DisplayCurrency {
   if (typeof window === 'undefined') return 'USD';
   try {
     const saved = window.localStorage.getItem(STORAGE_KEY);
-    if (saved === 'USD' || saved === 'EUR' || saved === 'GBP' || saved === 'JPY') {
+    if (
+      saved === 'USD' ||
+      saved === 'EUR' ||
+      saved === 'GBP' ||
+      saved === 'JPY' ||
+      saved === 'CAD' ||
+      saved === 'AUD'
+    ) {
       return saved;
     }
   } catch {

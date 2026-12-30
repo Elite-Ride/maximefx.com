@@ -11,7 +11,26 @@ installDiagnosticsCapture();
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     try {
-      void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+      if (import.meta.env.PROD) {
+        void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+      } else {
+        void navigator.serviceWorker
+          .getRegistrations()
+          .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+          .catch(() => undefined);
+        if ('caches' in window) {
+          void caches
+            .keys()
+            .then((keys) =>
+              Promise.all(
+                keys
+                  .filter((k) => k.startsWith('maximefx-shell-'))
+                  .map((k) => caches.delete(k)),
+              ),
+            )
+            .catch(() => undefined);
+        }
+      }
     } catch {
       // Ignore service worker registration errors in restricted previews
     }

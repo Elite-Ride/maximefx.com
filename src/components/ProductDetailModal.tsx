@@ -19,6 +19,7 @@ import {
 import { useCurrency } from '../lib/currency';
 import { fetchMarketChart, fetchMarketQuotes } from '../lib/api';
 import { downloadCsv } from '../lib/csvExport';
+import { downloadGuestDemoPack } from '../lib/demoPack';
 import type { CandlePoint, ChartTimeframe, MarketQuote, ProductReviewRecord } from '../types';
 import { SoftwareVisual } from './SoftwareVisual';
 import { MiniCandlestickChart } from './MiniCandlestickChart';
@@ -654,7 +655,15 @@ export function ProductDetailModal({
                     {plan === 'monthly' ? '/mo' : ''}
                   </span>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => downloadGuestDemoPack(product.name)}
+                    className="px-3 py-2 text-xs font-medium text-[#D6DCE6] bg-[#0B0E14] border border-white/[0.12] rounded-md hover:border-[#14B87A] inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5 text-[#14B87A]" />
+                    Demo Pack
+                  </button>
                   <button
                     type="button"
                     onClick={() =>

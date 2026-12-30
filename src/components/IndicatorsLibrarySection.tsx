@@ -2,10 +2,12 @@ import { useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   Activity,
+  Bell,
   Check,
   ChevronLeft,
   ChevronRight,
   Download,
+  GitCompare,
   Heart,
   Layers,
   LayoutGrid,
@@ -14,11 +16,17 @@ import {
   Lock,
   Search,
   ShoppingBag,
+  SlidersHorizontal,
   Sparkles,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type { BacktestSubject } from './BacktestModal';
 import { useCurrency } from '../lib/currency';
+import { downloadGuestDemoPack } from '../lib/demoPack';
+import { buildIndicatorAlertTemplate, downloadMt4PresetFile } from '../lib/mt4Presets';
+import { copyTextSafe } from '../lib/safeUtils';
 import { MT4_STARTER_BUNDLES } from '../shared/catalog';
 import {
   INDICATOR_CATEGORIES,
@@ -107,18 +115,43 @@ export function IndicatorsLibrarySection({
   const [viewMode, setViewMode] = useState<ViewMode>(compact ? 'list' : 'grid');
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<IndicatorItem | null>(null);
+  const [galleryZoomed, setGalleryZoomed] = useState(false);
+  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [compareOpen, setCompareOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [downloadedIds, setDownloadedIds] = useState<Record<string, boolean>>({});
   const [errorById, setErrorById] = useState<Record<string, string>>({});
 
+  const toggleCompare = (id: string) => {
+    setCompareIds((prev) => {
+      if (prev.includes(id)) return prev.filter((x) => x !== id);
+      if (prev.length >= 4) {
+        onNotify?.('Compare up to 4 indicators side-by-side.');
+        return prev;
+      }
+      return [...prev, id];
+    });
+  };
+
+  const comparedItems = useMemo(
+    () =>
+      compareIds
+        .map((id) => INDICATOR_LIBRARY.find((it) => it.id === id))
+        .filter((it): it is IndicatorItem => Boolean(it)),
+    [compareIds],
+  );
+
   useEffect(() => {
-    if (!selected) return;
+    if (!selected && !compareOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSelected(null);
+      if (e.key === 'Escape') {
+        if (compareOpen) setCompareOpen(false);
+        else setSelected(null);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selected]);
+  }, [selected, compareOpen]);
 
   const licensedByProductId = useMemo(() => {
     const map = new Map<string, LicenseRecord>();
@@ -343,6 +376,29 @@ export function IndicatorsLibrarySection({
             <option value="az">Name A–Z</option>
             <option value="za">Name Z–A</option>
           </select>
+
+          <button
+            type="button"
+            onClick={() => {
+              downloadGuestDemoPack('MT4 Indicator Library');
+              onNotify?.('Downloaded free guest MT4 Demo Pack (.zip).');
+            }}
+            className="px-3 py-2 text-xs font-medium text-[#D6DCE6] bg-[#111620] border border-white/[0.1] rounded-md hover:border-[#14B87A]/60 inline-flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5 text-[#14B87A]" />
+            Demo Pack
+          </button>
+
+          {compareIds.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setCompareOpen(true)}
+              className="px-3 py-2 text-xs font-semibold text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <GitCompare className="w-3.5 h-3.5" />
+              Compare ({compareIds.length})
+            </button>
+          )}
 
           <div className="flex items-center p-1 bg-[#111620] border border-white/[0.08] rounded-md">
             <button
@@ -637,9 +693,55 @@ export function IndicatorsLibrarySection({
                   </div>
 
                   <div className="pt-3 border-t border-white/[0.06] flex items-center justify-between gap-2">
-                    <span className="font-mono tabular-nums text-sm font-semibold text-[#F3F5F8]">
-                      {owned ? 'Unlocked' : formatCents(item.priceCents)}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono tabular-nums text-sm font-semibold text-[#F3F5F8]">
+                        {owned ? 'Unlocked' : formatCents(item.priceCents)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          downloadMt4PresetFile(item);
+                          onNotify?.(`Downloaded MT4 preset (.set) for ${item.shortTitle}.`);
+                        }}
+                        title="Download MT4 .set preset"
+                        className="p-1 rounded border border-white/[0.08] bg-[#0B0E14] text-[#8E98A8] hover:border-[#14B87A]/50 hover:text-[#14B87A] transition-colors"
+                      >
+                        <SlidersHorizontal className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          const ok = await copyTextSafe(buildIndicatorAlertTemplate(item));
+                          onNotify?.(
+                            ok
+                              ? `Copied alert template for ${item.shortTitle}.`
+                              : 'Clipboard blocked while copying alert template.',
+                          );
+                        }}
+                        title="Copy indicator alert template"
+                        className="p-1 rounded border border-white/[0.08] bg-[#0B0E14] text-[#8E98A8] hover:border-[#D99B26]/50 hover:text-[#D99B26] transition-colors"
+                      >
+                        <Bell className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleCompare(item.id);
+                        }}
+                        aria-pressed={compareIds.includes(item.id)}
+                        title="Compare side-by-side"
+                        className={`p-1 rounded border transition-colors ${
+                          compareIds.includes(item.id)
+                            ? 'border-[#14B87A]/60 bg-[#14B87A]/15 text-[#14B87A]'
+                            : 'border-white/[0.08] bg-[#0B0E14] text-[#8E98A8] hover:text-[#F3F5F8]'
+                        }`}
+                      >
+                        <GitCompare className="w-3 h-3" />
+                      </button>
+                    </div>
                     {renderActionButton(item)}
                   </div>
                 </div>
@@ -704,6 +806,22 @@ export function IndicatorsLibrarySection({
                       </td>
                       <td className="py-3 px-4 text-right">
                         <div className="inline-flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleCompare(item.id);
+                            }}
+                            aria-label="Compare indicator"
+                            aria-pressed={compareIds.includes(item.id)}
+                            className={`p-1.5 rounded-md border transition-colors ${
+                              compareIds.includes(item.id)
+                                ? 'border-[#14B87A]/60 bg-[#14B87A]/15 text-[#14B87A]'
+                                : 'border-white/[0.08] bg-[#0B0E14] text-[#8E98A8] hover:text-[#F3F5F8]'
+                            }`}
+                          >
+                            <GitCompare className="w-3.5 h-3.5" />
+                          </button>
                           {onToggleFavorite && (
                             <button
                               type="button"
@@ -786,8 +904,72 @@ export function IndicatorsLibrarySection({
                 <X className="w-4 h-4" />
               </button>
 
-              <div className="aspect-[16/9] w-full overflow-hidden border-b border-white/[0.08] bg-[#0B0E14]">
-                <IndicatorThumb item={selected} />
+              <div className="relative aspect-[16/9] w-full overflow-hidden border-b border-white/[0.08] bg-[#0B0E14]">
+                <div
+                  className={`w-full h-full transition-transform duration-300 ${
+                    galleryZoomed ? 'scale-150 cursor-zoom-out' : 'scale-100 cursor-zoom-in'
+                  }`}
+                  onClick={() => setGalleryZoomed((z) => !z)}
+                >
+                  <IndicatorThumb item={selected} />
+                </div>
+                {(() => {
+                  const idx = filtered.findIndex((it) => it.id === selected.id);
+                  if (idx < 0 || filtered.length <= 1) return null;
+                  const prevItem = filtered[(idx - 1 + filtered.length) % filtered.length];
+                  const nextItem = filtered[(idx + 1) % filtered.length];
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setGalleryZoomed(false);
+                          setSelected(prevItem);
+                        }}
+                        aria-label="Previous indicator preview"
+                        className="absolute left-3 top-1/2 -translate-y-1/2 p-2 rounded-full bg-[#0B0E14]/85 border border-white/[0.15] text-[#F3F5F8] hover:border-[#14B87A]"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setGalleryZoomed(false);
+                          setSelected(nextItem);
+                        }}
+                        aria-label="Next indicator preview"
+                        className="absolute right-3 top-1/2 -translate-y-1/2 p-2 rounded-full bg-[#0B0E14]/85 border border-white/[0.15] text-[#F3F5F8] hover:border-[#14B87A]"
+                      >
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                      <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between pointer-events-none">
+                        <span className="font-mono text-[10px] px-2 py-1 rounded bg-[#0B0E14]/85 border border-white/[0.12] text-[#D6DCE6] tabular-nums">
+                          {idx + 1} / {filtered.length}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setGalleryZoomed((z) => !z);
+                          }}
+                          className="pointer-events-auto font-mono text-[10px] px-2 py-1 rounded bg-[#0B0E14]/85 border border-white/[0.12] text-[#D6DCE6] hover:border-[#14B87A] inline-flex items-center gap-1"
+                        >
+                          {galleryZoomed ? (
+                            <>
+                              <ZoomOut className="w-3 h-3" /> Reset
+                            </>
+                          ) : (
+                            <>
+                              <ZoomIn className="w-3 h-3" /> Zoom
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
 
               <div className="p-6 space-y-5">
@@ -883,6 +1065,178 @@ export function IndicatorsLibrarySection({
           </div>
         );
       })()}
+
+      {/* Sticky Comparison Tray */}
+      {comparedItems.length > 0 && !compareOpen && (
+        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 px-4 py-2.5 bg-[#111620]/95 border border-[#14B87A]/45 rounded-lg shadow-2xl flex items-center gap-3 flex-wrap max-w-[92vw]">
+          <span className="text-xs font-medium text-[#F3F5F8] inline-flex items-center gap-1.5 whitespace-nowrap">
+            <GitCompare className="w-3.5 h-3.5 text-[#14B87A]" />
+            {comparedItems.length} selected for comparison
+          </span>
+          <button
+            type="button"
+            onClick={() => setCompareOpen(true)}
+            className="px-3 py-1.5 text-xs font-semibold text-[#06140E] bg-[#14B87A] rounded hover:bg-[#10A36C] whitespace-nowrap"
+          >
+            Open Table
+          </button>
+          <button
+            type="button"
+            onClick={() => setCompareIds([])}
+            className="text-xs text-[#8E98A8] hover:text-[#F3F5F8]"
+          >
+            Clear
+          </button>
+        </div>
+      )}
+
+      {/* Side-by-Side Comparison Modal */}
+      {compareOpen && comparedItems.length > 0 && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Compare MT4 Indicators"
+          onClick={() => setCompareOpen(false)}
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-5xl max-h-[88vh] overflow-y-auto bg-[#111620] border border-white/[0.12] rounded-xl shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-4 px-5 py-4 border-b border-white/[0.08]">
+              <h3 className="text-base font-semibold text-[#F3F5F8] inline-flex items-center gap-2">
+                <GitCompare className="w-4 h-4 text-[#14B87A]" />
+                MT4 Indicator Comparison ({comparedItems.length})
+              </h3>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCompareIds([]);
+                    setCompareOpen(false);
+                  }}
+                  className="text-xs text-[#8E98A8] hover:text-[#F3F5F8]"
+                >
+                  Clear All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCompareOpen(false)}
+                  aria-label="Close comparison table"
+                  className="p-1.5 text-[#8E98A8] hover:text-[#F3F5F8] rounded hover:bg-white/[0.06]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto p-5">
+              <table className="w-full text-left text-xs border-collapse min-w-[640px]">
+                <thead>
+                  <tr className="border-b border-white/[0.08]">
+                    <th className="py-3 pr-4 text-[#8E98A8] font-medium w-36">Attribute</th>
+                    {comparedItems.map((it) => (
+                      <th key={it.id} className="py-3 px-3 align-top">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="text-sm font-semibold text-[#F3F5F8]">{it.shortTitle}</span>
+                          <button
+                            type="button"
+                            onClick={() => toggleCompare(it.id)}
+                            aria-label={`Remove ${it.shortTitle}`}
+                            className="text-[#8E98A8] hover:text-[#E05260] shrink-0"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.06]">
+                  <tr>
+                    <td className="py-3 pr-4 text-[#8E98A8]">Preview</td>
+                    {comparedItems.map((it) => (
+                      <td key={it.id} className="py-3 px-3">
+                        <div className="h-24 w-full rounded overflow-hidden border border-white/[0.08] bg-[#0B0E14]">
+                          <IndicatorThumb item={it} />
+                        </div>
+                      </td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td className="py-3 pr-4 text-[#8E98A8]">Category</td>
+                    {comparedItems.map((it) => (
+                      <td key={it.id} className="py-3 px-3 font-medium text-[#D6DCE6]">
+                        {it.category}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td className="py-3 pr-4 text-[#8E98A8]">Price</td>
+                    {comparedItems.map((it) => (
+                      <td key={it.id} className="py-3 px-3 font-mono tabular-nums font-semibold text-[#14B87A]">
+                        {licensedByProductId.has(it.id) ? 'Licensed' : formatCents(it.priceCents)}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td className="py-3 pr-4 text-[#8E98A8]">Archive File</td>
+                    {comparedItems.map((it) => (
+                      <td key={it.id} className="py-3 px-3 font-mono text-[11px] text-[#A5AEBD]">
+                        {it.fileName}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td className="py-3 pr-4 text-[#8E98A8]">Release Date</td>
+                    {comparedItems.map((it) => (
+                      <td key={it.id} className="py-3 px-3 font-mono text-[#A5AEBD]">
+                        {it.date || '—'}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td className="py-3 pr-4 text-[#8E98A8]">Overview</td>
+                    {comparedItems.map((it) => (
+                      <td key={it.id} className="py-3 px-3 text-[#B5BECC] leading-relaxed align-top">
+                        {it.shortDesc}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td className="py-3 pr-4 text-[#8E98A8]">Action</td>
+                    {comparedItems.map((it) => (
+                      <td key={it.id} className="py-3 px-3">
+                        <div className="flex flex-col gap-2">
+                          {renderActionButton(it, true)}
+                          {onBacktest && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCompareOpen(false);
+                                onBacktest({
+                                  id: it.id,
+                                  name: it.shortTitle,
+                                  categoryLabel: `MT4 · ${it.category}`,
+                                  itemType: 'indicator',
+                                  categoryHint: `${it.category} ${it.shortTitle}`,
+                                });
+                              }}
+                              className="w-full px-3 py-1.5 text-xs font-medium text-[#D6DCE6] bg-[#161C28] border border-white/[0.1] rounded hover:bg-[#1F2738]"
+                            >
+                              Backtest
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    ))}
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
