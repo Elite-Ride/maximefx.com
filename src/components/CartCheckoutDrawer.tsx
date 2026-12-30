@@ -11,6 +11,7 @@ import {
   confirmSandboxCheckout,
   createCheckoutSession,
   createManualBankOrder,
+  createStripePaymentIntent,
   fetchCheckoutConfig,
   fetchMyBankOrders,
   submitCartRecoveryReminder,
@@ -19,12 +20,14 @@ import {
   type BankOrderRecord,
   type PromoValidationResult,
   type ReferralValidationResult,
+  type VerifiedCheckoutPayload,
 } from '../lib/api';
 import { auth, isRunningInIframe } from '../lib/firebase';
 import {
   persistCompletedPurchase,
   recordReferralConversion,
 } from '../lib/firestoreStore';
+import { StripeElementsForm } from './StripeElementsForm';
 import { printCartQuotePdf } from '../lib/tradingReportPdf';
 import { copyTextSafe } from '../lib/safeUtils';
 import {
@@ -77,10 +80,19 @@ export function CartCheckoutDrawer({
   onPurchaseComplete,
 }: CartCheckoutDrawerProps) {
   const { currency, formatCents, formatUsdExact } = useCurrency();
-  const [step, setStep] = useState<'cart' | 'payment' | '3ds' | 'confirmed'>('cart');
+  const [step, setStep] = useState<'cart' | 'payment' | 'stripe_elements' | '3ds' | 'confirmed'>('cart');
   const [selectedMethod, setSelectedMethod] = useState<'card' | 'google_pay' | 'plaid_ach' | 'manual_bank'>('card');
   const [gatewayMode, setGatewayMode] = useState<'whop' | 'stripe' | 'sandbox'>('sandbox');
   const [stripeConfigured, setStripeConfigured] = useState(false);
+  const [stripePublishableKey, setStripePublishableKey] = useState('');
+  const [stripeElementsEnabled, setStripeElementsEnabled] = useState(false);
+  const [stripeIntentState, setStripeIntentState] = useState<{
+    clientSecret: string;
+    paymentIntentId: string;
+    amountCents: number;
+    publishableKey: string;
+  } | null>(null);
+  const [stripeElementsBusy, setStripeElementsBusy] = useState(false);
   const [plaidConfigured, setPlaidConfigured] = useState(false);
   const [plaidEnv, setPlaidEnv] = useState<'sandbox' | 'production'>('sandbox');
   const [googlePayConfigured, setGooglePayConfigured] = useState(false);
@@ -190,6 +202,8 @@ export function CartCheckoutDrawer({
       setApiOffline(cfg.apiReachable === false);
       setGatewayMode(cfg.mode);
       setStripeConfigured(Boolean(cfg.stripeConfigured));
+      setStripePublishableKey(cfg.stripePublishableKey || '');
+      setStripeElementsEnabled(Boolean(cfg.stripeElementsEnabled && cfg.stripePublishableKey));
       setPlaidConfigured(Boolean(cfg.plaidConfigured));
       if (cfg.plaidEnv) setPlaidEnv(cfg.plaidEnv);
       setGooglePayConfigured(Boolean(cfg.googlePayConfigured));
@@ -201,6 +215,8 @@ export function CartCheckoutDrawer({
       setApiOffline(true);
       setGatewayMode('sandbox');
       setStripeConfigured(false);
+      setStripePublishableKey('');
+      setStripeElementsEnabled(false);
       setPlaidConfigured(false);
       setPlaidEnv('sandbox');
       setGooglePayConfigured(false);
@@ -397,6 +413,8 @@ export function CartCheckoutDrawer({
     setErrorMsg(null);
     setHostedCheckoutUrl(null);
     setManualOrderResult(null);
+    setStripeIntentState(null);
+    setStripeElementsBusy(false);
     setCardNumber('');
     setCvc('');
     setThreeDsPassword('');
@@ -412,6 +430,58 @@ export function CartCheckoutDrawer({
     return Boolean(activeUser);
   };
 
+  const handleStripeElementsSuccess = async (verified: {
+    order: NonNullable<VerifiedCheckoutPayload['order']>;
+    licenses: IssuedLicensePayload[];
+    eventType?: string;
+  }) => {
+    const activeUser = user || auth.currentUser;
+    if (!activeUser) return;
+    await persistCompletedPurchase({
+      uid: activeUser.uid,
+      order: verified.order,
+      licenses: verified.licenses,
+    });
+    if (appliedReferral && promoDiscountCents === 0 && referralDiscountCents > 0) {
+      void recordReferralConversion({
+        code: appliedReferral.code,
+        buyerUid: activeUser.uid,
+        buyerEmail: activeUser.email || '',
+        orderId: verified.order.id,
+        orderTotalCents: verified.order.totalCents,
+      });
+    }
+    void dispatchLifecycleEventToEndpoints(activeUser.uid, 'order.paid', {
+      order_id: verified.order.id,
+      receipt_ref: verified.order.receiptRef,
+      amount_cents: verified.order.totalCents,
+      currency: verified.order.currency,
+      payment_method: verified.order.paymentMethod,
+      status: 'paid',
+    });
+    for (const lic of verified.licenses) {
+      void dispatchLifecycleEventToEndpoints(activeUser.uid, 'license.issued', {
+        license_id: lic.id,
+        order_id: verified.order.id,
+        product_id: lic.productId,
+        product_name: lic.productName,
+        plan_type: lic.planType,
+        license_key_masked: maskLicenseKeyForWebhook(lic.licenseKey),
+        seat_limit: lic.seatLimit,
+        status: 'active',
+      });
+    }
+    setConfirmedReceipt({
+      receiptRef: verified.order.receiptRef,
+      totalCents: verified.order.totalCents,
+      licenses: verified.licenses,
+    });
+    setStripeIntentState(null);
+    onClearCart();
+    setStep('confirmed');
+    onPurchaseComplete(verified.licenses);
+  };
+
   const handleProceed = async () => {
     setErrorMsg(null);
     setHostedCheckoutUrl(null);
@@ -422,6 +492,25 @@ export function CartCheckoutDrawer({
     }
     setSubmitting(true);
     try {
+      // Preferred in-modal Stripe Elements flow when both secret & matching publishable key are active.
+      if (selectedMethod === 'card' && stripeElementsEnabled && stripePublishableKey) {
+        const intent = await createStripePaymentIntent({
+          items,
+          ...(appliedPromo && promoDiscountCents > 0 ? { promoCode: appliedPromo.code } : {}),
+          ...(appliedReferral && promoDiscountCents === 0 && referralDiscountCents > 0
+            ? { referralCode: appliedReferral.code }
+            : {}),
+        });
+        setStripeIntentState({
+          clientSecret: intent.clientSecret,
+          paymentIntentId: intent.paymentIntentId,
+          amountCents: intent.amountCents,
+          publishableKey: intent.publishableKey,
+        });
+        setStep('stripe_elements');
+        return;
+      }
+
       const session = await createCheckoutSession({
         items,
         provider: stripeConfigured ? 'stripe' : 'auto',
@@ -913,9 +1002,11 @@ export function CartCheckoutDrawer({
                           {
                             id: 'card',
                             label: 'Credit / Debit Card (Stripe)',
-                            desc: stripeConfigured
-                              ? 'Instant card checkout confirmed via verified Stripe webhook'
-                              : 'Test card checkout simulator — no live card is charged',
+                            desc: stripeElementsEnabled
+                              ? 'Seamless in-modal card checkout powered by Stripe Elements'
+                              : stripeConfigured
+                                ? 'Instant card checkout confirmed via verified Stripe webhook'
+                                : 'Test card checkout simulator — no live card is charged',
                             icon: CreditCard,
                           },
                           {
@@ -1227,6 +1318,32 @@ export function CartCheckoutDrawer({
                 </div>
               )}
             </>
+          )}
+
+          {step === 'stripe_elements' && stripeIntentState && (
+            <div className="space-y-4">
+              <StripeElementsForm
+                publishableKey={stripeIntentState.publishableKey}
+                clientSecret={stripeIntentState.clientSecret}
+                amountCents={stripeIntentState.amountCents}
+                defaultBillingName={billingName || user?.displayName || ''}
+                onSuccess={handleStripeElementsSuccess}
+                onError={setErrorMsg}
+                onSubmittingChange={setStripeElementsBusy}
+              />
+              <div className="pt-3 border-t border-white/[0.08] space-y-1.5 text-xs">
+                {detailed.map(({ idx, product, item, unitCents }) => (
+                  <div key={idx} className="flex justify-between text-[#A5AEBD]">
+                    <span>
+                      {product.name} ({item.planType === 'lifetime' ? 'Lifetime' : 'Monthly'})
+                    </span>
+                    <span className="font-mono tabular-nums text-[#F3F5F8]">
+                      {formatCents(unitCents)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
           )}
 
           {step === 'payment' && (
@@ -1616,6 +1733,32 @@ export function CartCheckoutDrawer({
                   above.
                 </p>
               )
+            ) : step === 'stripe_elements' && stripeIntentState ? (
+              <div className="space-y-2">
+                <button
+                  type="submit"
+                  form="stripe-elements-form"
+                  disabled={stripeElementsBusy}
+                  className="w-full py-2.5 px-4 text-sm font-medium text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] disabled:opacity-60 transition-colors inline-flex items-center justify-center gap-2"
+                >
+                  <Lock className="w-4 h-4" />
+                  {stripeElementsBusy
+                    ? 'Confirming with Stripe...'
+                    : `Pay ${formatUsdExact(stripeIntentState.amountCents)}`}
+                </button>
+                <button
+                  type="button"
+                  disabled={stripeElementsBusy}
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setStripeIntentState(null);
+                    setStep('cart');
+                  }}
+                  className="w-full py-2 text-xs text-[#8E98A8] hover:text-[#F3F5F8] disabled:opacity-50"
+                >
+                  Back to Cart
+                </button>
+              </div>
             ) : step === '3ds' ? (
               <div className="space-y-2">
                 <button

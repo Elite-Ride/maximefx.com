@@ -79,6 +79,8 @@ export async function fetchCheckoutConfig(): Promise<{
   whopApiBase?: string;
   whopWebhookConfigured: boolean;
   stripeConfigured: boolean;
+  stripePublishableKey?: string;
+  stripeElementsEnabled?: boolean;
   stripeWebhookConfigured?: boolean;
   plaidConfigured?: boolean;
   plaidEnv?: 'sandbox' | 'production';
@@ -111,6 +113,8 @@ export async function fetchCheckoutConfig(): Promise<{
       whopEnvironment: 'sandbox',
       whopWebhookConfigured: false,
       stripeConfigured: false,
+      stripePublishableKey: '',
+      stripeElementsEnabled: false,
       stripeWebhookConfigured: false,
       plaidConfigured: false,
       plaidEnv: 'sandbox',
@@ -815,6 +819,73 @@ export async function verifyWhopCheckout(params: { ref: string }): Promise<Verif
     throw new Error(data?.error || 'Unable to verify Whop.com payment.');
   }
   return data;
+}
+
+export async function createStripePaymentIntent(params: {
+  items: CartItem[];
+  promoCode?: string;
+  referralCode?: string;
+}): Promise<{
+  clientSecret: string;
+  paymentIntentId: string;
+  amountCents: number;
+  currency: 'USD';
+  publishableKey: string;
+}> {
+  const res = await fetchAuthed('/api/checkout/stripe-payment-intent', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<{
+    clientSecret?: string;
+    paymentIntentId?: string;
+    amountCents?: number;
+    currency?: 'USD';
+    publishableKey?: string;
+    error?: string;
+  }>(res, 'Unable to initialize Stripe card payment.');
+  if (
+    !res.ok ||
+    !data.clientSecret ||
+    !data.paymentIntentId ||
+    !data.publishableKey ||
+    typeof data.amountCents !== 'number'
+  ) {
+    throw new Error(data?.error || 'Unable to initialize Stripe card payment.');
+  }
+  return {
+    clientSecret: data.clientSecret,
+    paymentIntentId: data.paymentIntentId,
+    amountCents: data.amountCents,
+    currency: 'USD',
+    publishableKey: data.publishableKey,
+  };
+}
+
+export async function verifyStripePaymentIntent(params: {
+  paymentIntentId: string;
+  billingName?: string;
+}): Promise<{
+  order: NonNullable<VerifiedCheckoutPayload['order']>;
+  licenses: IssuedLicensePayload[];
+  eventType?: string;
+}> {
+  const res = await fetchAuthed('/api/checkout/verify-stripe', {
+    method: 'POST',
+    body: JSON.stringify({
+      paymentIntentId: params.paymentIntentId,
+      ...(params.billingName ? { billingName: params.billingName } : {}),
+    }),
+  });
+  const data = await parseJsonSafe<VerifiedCheckoutPayload>(res, 'Unable to verify payment.');
+  if (!res.ok || !data.order || !data.licenses) {
+    throw new Error(data?.error || 'Unable to verify payment.');
+  }
+  return {
+    order: data.order,
+    licenses: data.licenses,
+    eventType: data.eventType,
+  };
 }
 
 export async function verifyStripeCheckout(params: { sessionId: string }): Promise<{

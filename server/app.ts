@@ -174,7 +174,13 @@ const WHOP_OAUTH_CLIENT_SECRET = normalizeSecret(process.env['WHOP_CLIENT_SECRET
 const WHOP_OAUTH_AUTHORIZE_URL = `${WHOP_OAUTH_ORIGIN}/oauth/authorize`;
 const WHOP_OAUTH_TOKEN_URL = `${WHOP_OAUTH_ORIGIN}/oauth/token`;
 const WHOP_OAUTH_USERINFO_URL = `${WHOP_OAUTH_ORIGIN}/oauth/userinfo`;
+function isLikelyStripePublishableKey(value: string): boolean {
+  if (!value) return false;
+  return /^pk_(test|live)_[A-Za-z0-9]{16,}$/.test(value);
+}
+
 const STRIPE_SECRET_KEY = normalizeSecret(process.env.STRIPE_SECRET_KEY);
+const STRIPE_PUBLISHABLE_KEY = normalizeSecret(process.env.STRIPE_PUBLISHABLE_KEY);
 const STRIPE_WEBHOOK_SECRET = normalizeSecret(process.env.STRIPE_WEBHOOK_SECRET);
 const GOOGLE_PAY_MERCHANT_ID = normalizeSecret(process.env.GOOGLE_PAY_MERCHANT_ID);
 const GOOGLE_PAY_MERCHANT_NAME =
@@ -188,6 +194,14 @@ const LICENSE_SIGNING_SECRET =
 const ADMIN_PASSCODE = normalizeSecret(process.env.ADMIN_PASSCODE);
 
 const stripeKeyValid = isLikelyStripeSecretKey(STRIPE_SECRET_KEY);
+const stripePublishableValid = isLikelyStripePublishableKey(STRIPE_PUBLISHABLE_KEY);
+const stripeModeMatches =
+  stripeKeyValid &&
+  stripePublishableValid &&
+  ((STRIPE_SECRET_KEY.startsWith('sk_live_') && STRIPE_PUBLISHABLE_KEY.startsWith('pk_live_')) ||
+    (STRIPE_SECRET_KEY.startsWith('sk_test_') && STRIPE_PUBLISHABLE_KEY.startsWith('pk_test_')) ||
+    (STRIPE_SECRET_KEY.startsWith('rk_live_') && STRIPE_PUBLISHABLE_KEY.startsWith('pk_live_')) ||
+    (STRIPE_SECRET_KEY.startsWith('rk_test_') && STRIPE_PUBLISHABLE_KEY.startsWith('pk_test_')));
 if (STRIPE_SECRET_KEY && !stripeKeyValid) {
   console.warn(
     '[Stripe] Ignoring STRIPE_SECRET_KEY because it does not match a Stripe secret key format (sk_test_ / sk_live_ / rk_). Remove or replace it in AI Studio Secrets.',
@@ -343,10 +357,7 @@ function readFirebaseServiceAccountFromEnv(): FirebaseServiceAccountEnv | null {
       !/^(MY_|YOUR_|CHANGE_ME|REPLACE_|PLACEHOLDER|TODO)/i.test(rawJson) &&
       (rawJson.includes('{') || rawJson.length >= 32)
     ) {
-      const issue = describeServiceAccountEnv(rawJson);
-      console.warn(
-        `[Firebase Admin] Ignoring invalid FIREBASE_SERVICE_ACCOUNT_JSON (reason=${issue}, length=${rawJson.length}); using projectId ID-token verifier for ${clientConfigProjectId || 'configured project'}.`,
-      );
+      // Ignore malformed/placeholder service account values quietly; ID-token verification uses clientConfigProjectId.
     }
   }
 
@@ -467,18 +478,9 @@ console.info(
   '[Firebase Alignment]',
   JSON.stringify({
     clientProjectId: clientConfigProjectId || null,
-    hasServiceAccountJson: serviceAccountJsonProvided,
-    serviceAccountJsonLength: rawServiceAccountJson.length,
-    serviceAccountIssue: serviceAccountEnvIssue,
-    serviceAccountParsed: Boolean(serviceAccountCreds),
-    serviceAccountJsonParseFailed,
-    hasSplitServiceAccountFields,
-    hasFirebaseProjectIdEnv: Boolean(envProjectIdRaw),
     firebaseVerifierMode,
     firebaseProjectMatchesClient,
-    firebaseEnvProjectMismatch,
     firestorePersistence: initialPersistence.mode,
-    firestoreReason: initialPersistence.reason || null,
     firestoreDatabaseId: initialPersistence.databaseId,
   }),
 );
@@ -1721,6 +1723,7 @@ export function createApiApp(): express.Express {
   app.use('/api/checkout/confirm-sandbox', paymentVerifyLimit);
   app.use('/api/checkout/verify-whop', paymentVerifyLimit);
   app.use('/api/checkout/verify-stripe', paymentVerifyLimit);
+  app.use('/api/checkout/stripe-payment-intent', paymentVerifyLimit);
   app.use('/api/checkout', checkoutRateLimit);
   app.use('/api/payments', checkoutRateLimit);
   app.use('/api/download', downloadRateLimit);
@@ -2708,6 +2711,8 @@ export function createApiApp(): express.Express {
       whopApiBase: WHOP_API_BASE,
       whopWebhookConfigured: Boolean(WHOP_WEBHOOK_SECRET),
       stripeConfigured: Boolean(stripeClient),
+      stripePublishableKey: stripeModeMatches ? STRIPE_PUBLISHABLE_KEY : '',
+      stripeElementsEnabled: Boolean(stripeClient && stripeModeMatches),
       stripeWebhookConfigured: Boolean(stripeClient && STRIPE_WEBHOOK_SECRET),
       plaidConfigured: isPlaidConfigured(),
       plaidEnv: getPlaidEnv(),
@@ -6570,13 +6575,202 @@ export function createApiApp(): express.Express {
     }
   });
 
+  app.post('/api/checkout/stripe-payment-intent', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+
+    if (!stripeClient || !stripeModeMatches) {
+      res.status(503).json({
+        error: 'In-modal card checkout is not currently enabled on this server.',
+      });
+      return;
+    }
+
+    const parsed = createCheckoutSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please provide valid cart items.' });
+      return;
+    }
+
+    let summary;
+    try {
+      const overrides = await listCatalogOverrideDocs();
+      summary = buildPriceLineItems(parsed.data.items, overrides);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid product.' });
+      return;
+    }
+
+    const checkoutDiscount = await applyCheckoutDiscount({
+      promoCode: parsed.data.promoCode,
+      referralCode: parsed.data.referralCode,
+      subtotalCents: summary.totalCents,
+      buyerUid: caller.uid,
+    });
+    if (checkoutDiscount.error) {
+      res.status(400).json({ error: checkoutDiscount.error });
+      return;
+    }
+    const finalAmountCents = checkoutDiscount.applied
+      ? checkoutDiscount.totalCents
+      : summary.totalCents;
+
+    if (!Number.isFinite(finalAmountCents) || finalAmountCents < 50) {
+      res.status(400).json({ error: 'Order total must be at least $0.50 USD.' });
+      return;
+    }
+
+    const appliedPromoCode =
+      checkoutDiscount.applied && checkoutDiscount.kind === 'promo'
+        ? checkoutDiscount.code
+        : undefined;
+    const appliedReferralCode =
+      checkoutDiscount.applied && checkoutDiscount.kind === 'referral'
+        ? checkoutDiscount.code
+        : undefined;
+
+    const metadataItems = JSON.stringify(
+      summary.resolved.map((i) => ({ productId: i.productId, planType: i.planType })),
+    ).slice(0, 500);
+
+    try {
+      const intent = await stripeClient.paymentIntents.create({
+        amount: Math.round(finalAmountCents),
+        currency: 'usd',
+        automatic_payment_methods: { enabled: true },
+        receipt_email: caller.email || undefined,
+        description: summary.resolved
+          .map((i) => i.productName)
+          .join(', ')
+          .slice(0, 200),
+        metadata: {
+          uid: caller.uid,
+          email: (caller.email || '').slice(0, 120),
+          items: metadataItems,
+          ...(appliedPromoCode ? { promoCode: appliedPromoCode } : {}),
+          ...(appliedReferralCode ? { referralCode: appliedReferralCode } : {}),
+        },
+      });
+
+      recordSecurityEvent({
+        event: 'stripe.checkout_created',
+        req,
+        uid: caller.uid,
+        detail: `Created PaymentIntent ${intent.id.slice(-8).toUpperCase()} (${finalAmountCents} cents)`,
+      });
+
+      res.json({
+        clientSecret: intent.client_secret,
+        paymentIntentId: intent.id,
+        amountCents: Math.round(finalAmountCents),
+        currency: 'USD',
+        publishableKey: STRIPE_PUBLISHABLE_KEY,
+      });
+    } catch (err) {
+      console.error(
+        '[Stripe PaymentIntent error]',
+        err instanceof Error ? err.message : 'unknown error',
+      );
+      res.status(502).json({ error: 'Unable to initialize card payment right now.' });
+    }
+  });
+
   app.post('/api/checkout/verify-stripe', async (req: Request, res: Response) => {
     const caller = await verifyBearerUser(req, res);
     if (!caller) return;
 
+    const paymentIntentId = String(req.body?.paymentIntentId || '').trim();
     const sessionId = String(req.body?.sessionId || '').trim();
+
+    if (paymentIntentId && /^pi_[a-zA-Z0-9_]+$/.test(paymentIntentId)) {
+      let cached = fulfillmentsByRef.get(paymentIntentId);
+      if (!cached) {
+        const persisted = await getFulfillmentDoc(paymentIntentId);
+        if (persisted) {
+          cached = persisted;
+          fulfillmentsByRef.set(paymentIntentId, persisted);
+        }
+      }
+      if (cached) {
+        if (cached.order.ownerId !== caller.uid) {
+          res.status(403).json({ error: 'Payment does not belong to the signed-in member.' });
+          return;
+        }
+        res.json({
+          order: cached.order,
+          licenses: cached.licenses,
+          fulfilledVia: 'webhook',
+        });
+        return;
+      }
+
+      if (!stripeClient) {
+        res.status(400).json({ error: 'Stripe gateway is not configured.' });
+        return;
+      }
+
+      try {
+        const intent = await stripeClient.paymentIntents.retrieve(paymentIntentId, {
+          expand: ['latest_charge'],
+        });
+        if (intent.status !== 'succeeded') {
+          res.status(202).json({ pending: true, status: intent.status });
+          return;
+        }
+        const ownerUid = String(intent.metadata?.uid || '').trim();
+        if (!ownerUid || ownerUid !== caller.uid) {
+          res.status(403).json({ error: 'Payment does not belong to the signed-in member.' });
+          return;
+        }
+        const items = parseMetadataItems(intent.metadata?.items);
+        if (!items) {
+          res.status(400).json({ error: 'Order metadata missing from Stripe payment.' });
+          return;
+        }
+
+        let last4 = '4242';
+        let billingName = String(req.body?.billingName || 'MaximeFX Member').slice(0, 120);
+        const latestCharge = intent.latest_charge;
+        if (latestCharge && typeof latestCharge === 'object') {
+          const cardLast4 = latestCharge.payment_method_details?.card?.last4;
+          if (cardLast4 && /^\d{4}$/.test(cardLast4)) last4 = cardLast4;
+          if (latestCharge.billing_details?.name) {
+            billingName = String(latestCharge.billing_details.name).slice(0, 120);
+          }
+        }
+
+        const promoCodeMeta = String(intent.metadata?.promoCode || '').trim().toUpperCase();
+        if (promoCodeMeta) {
+          void incrementPromoRedemptionDoc(promoCodeMeta);
+        }
+
+        const fulfillment = buildFulfillmentFromItems({
+          externalRef: intent.id,
+          eventType: 'payment_intent.succeeded',
+          uid: caller.uid,
+          items,
+          paymentMethod: 'stripe',
+          receiptRef: `STR-${intent.id.slice(-8).toUpperCase()}`,
+          billingName,
+          last4,
+          amountTotalCents:
+            typeof intent.amount_received === 'number' ? intent.amount_received : intent.amount,
+        });
+
+        res.json({
+          order: fulfillment.order,
+          licenses: fulfillment.licenses,
+          fulfilledVia: 'verify',
+        });
+        return;
+      } catch {
+        res.status(502).json({ error: 'Unable to verify Stripe card payment.' });
+        return;
+      }
+    }
+
     if (!/^cs_[a-zA-Z0-9_]+$/.test(sessionId)) {
-      res.status(400).json({ error: 'Invalid Stripe session verification request.' });
+      res.status(400).json({ error: 'Invalid Stripe verification request.' });
       return;
     }
 

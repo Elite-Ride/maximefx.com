@@ -70,11 +70,11 @@ export function AdminSecretsChecklist({ overview }: AdminSecretsChecklistProps) 
           : r.stripeConfigured
             ? 'warn'
             : 'missing',
-      vars: ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET'],
+      vars: ['STRIPE_SECRET_KEY', 'STRIPE_PUBLISHABLE_KEY', 'STRIPE_WEBHOOK_SECRET'],
       guidance:
         r.stripeConfigured && r.stripeWebhookConfigured
-          ? 'Live card checkout and signed webhook fulfillment are active.'
-          : 'Set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET from Developers -> API Keys & Webhooks.',
+          ? 'Stripe card checkout, in-modal Stripe Elements (when matching publishable key is set), and signed webhooks are active.'
+          : 'Set STRIPE_SECRET_KEY, matching STRIPE_PUBLISHABLE_KEY (for in-modal Stripe Elements), and STRIPE_WEBHOOK_SECRET from Developers -> API Keys & Webhooks.',
       portalLabel: 'Stripe Dashboard',
       portalUrl: 'https://dashboard.stripe.com/apikeys',
     },

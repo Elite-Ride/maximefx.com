@@ -40,6 +40,8 @@ export default defineConfig(() => {
         'lucide-react',
         'recharts',
         'react-plaid-link',
+        '@stripe/stripe-js',
+        '@stripe/react-stripe-js',
         'fflate',
         'firebase/app',
         'firebase/auth',
