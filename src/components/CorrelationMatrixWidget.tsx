@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Grid3x3 } from 'lucide-react';
+import { AlertTriangle, Grid3x3 } from 'lucide-react';
 
 const PAIRS = ['EUR/USD', 'GBP/USD', 'AUD/USD', 'USD/JPY', 'USD/CHF', 'USD/CAD', 'XAU/USD'] as const;
 type PairKey = (typeof PAIRS)[number];
@@ -32,6 +32,7 @@ function cellClass(r: number, self: boolean): string {
 
 export function CorrelationMatrixWidget() {
   const [windowKey, setWindowKey] = useState<keyof typeof WINDOW_SCALE>('1M');
+  const [highCorrOnly, setHighCorrOnly] = useState(false);
   const [activePair, setActivePair] = useState<{ a: PairKey; b: PairKey; r: number } | null>(null);
 
   const scale = WINDOW_SCALE[windowKey];
@@ -46,6 +47,19 @@ export function CorrelationMatrixWidget() {
     );
   }, [scale]);
 
+  const flaggedPairs = useMemo(() => {
+    const list: Array<{ a: PairKey; b: PairKey; r: number }> = [];
+    for (let i = 0; i < PAIRS.length; i += 1) {
+      for (let j = i + 1; j < PAIRS.length; j += 1) {
+        const r = matrix[i][j];
+        if (Math.abs(r) >= 0.7) {
+          list.push({ a: PAIRS[i], b: PAIRS[j], r });
+        }
+      }
+    }
+    return list.sort((x, y) => Math.abs(y.r) - Math.abs(x.r));
+  }, [matrix]);
+
   return (
     <section className="p-4 sm:p-5 bg-[#111620] border border-white/[0.08] rounded-lg space-y-4">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -58,23 +72,54 @@ export function CorrelationMatrixWidget() {
             Reference correlation map to spot stacked USD exposure before opening correlated positions.
           </p>
         </div>
-        <div className="inline-flex p-0.5 bg-[#0B0E14] border border-white/[0.1] rounded self-start sm:self-auto">
-          {(['1D', '1W', '1M'] as const).map((key) => (
+        <div className="flex items-center gap-2 flex-wrap self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => setHighCorrOnly((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono rounded border transition-colors cursor-pointer ${
+              highCorrOnly
+                ? 'border-[#D99B26]/60 bg-[#D99B26]/15 text-[#D99B26]'
+                : 'border-white/[0.1] bg-[#0B0E14] text-[#8E98A8] hover:text-[#F3F5F8]'
+            }`}
+          >
+            <AlertTriangle className="w-3 h-3" />
+            High Risk ≥0.70 ({flaggedPairs.length})
+          </button>
+          <div className="inline-flex p-0.5 bg-[#0B0E14] border border-white/[0.1] rounded">
+            {(['1D', '1W', '1M'] as const).map((key) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setWindowKey(key)}
+                className={`px-2.5 py-1 text-[11px] font-mono rounded transition-colors cursor-pointer ${
+                  windowKey === key
+                    ? 'bg-[#14B87A] text-[#06140E] font-semibold'
+                    : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+                }`}
+              >
+                {key}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {highCorrOnly && flaggedPairs.length > 0 && (
+        <div className="px-3 py-2 rounded border border-[#D99B26]/35 bg-[#D99B26]/10 flex flex-wrap items-center gap-2 text-[10px] font-mono">
+          <span className="text-[#D99B26] font-semibold">Avoid Double-Sizing:</span>
+          {flaggedPairs.slice(0, 6).map((p) => (
             <button
-              key={key}
+              key={`${p.a}-${p.b}`}
               type="button"
-              onClick={() => setWindowKey(key)}
-              className={`px-2.5 py-1 text-[11px] font-mono rounded transition-colors ${
-                windowKey === key
-                  ? 'bg-[#14B87A] text-[#06140E] font-semibold'
-                  : 'text-[#8E98A8] hover:text-[#F3F5F8]'
-              }`}
+              onClick={() => setActivePair(p)}
+              className="px-1.5 py-0.5 rounded bg-[#0B0E14] border border-white/[0.1] text-[#F3F5F8] hover:border-[#D99B26] cursor-pointer"
             >
-              {key}
+              {p.a}/{p.b.split('/')[0]} {p.r > 0 ? '+' : ''}
+              {p.r.toFixed(2)}
             </button>
           ))}
         </div>
-      </div>
+      )}
 
       <div className="overflow-x-auto">
         <table className="w-full border-collapse text-center font-mono text-[11px] tabular-nums">
@@ -97,12 +142,13 @@ export function CorrelationMatrixWidget() {
                 {PAIRS.map((colPair, ci) => {
                   const val = matrix[ri][ci];
                   const self = ri === ci;
+                  const dimmed = highCorrOnly && !self && Math.abs(val) < 0.7;
                   return (
                     <td key={colPair} className="p-0.5">
                       <button
                         type="button"
                         onClick={() => setActivePair({ a: rowPair, b: colPair, r: val })}
-                        className={`w-full py-1.5 px-1.5 rounded text-[11px] transition-opacity hover:opacity-85 ${cellClass(val, self)}`}
+                        className={`w-full py-1.5 px-1.5 rounded text-[11px] transition-opacity hover:opacity-85 ${cellClass(val, self)} ${dimmed ? 'opacity-20' : ''}`}
                       >
                         {self ? '—' : `${val > 0 ? '+' : ''}${val.toFixed(2)}`}
                       </button>

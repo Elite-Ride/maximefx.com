@@ -27,7 +27,6 @@ interface TopBarProps {
   resetRequests?: HwidResetRequestRecord[];
   isAdmin?: boolean;
   onNavigateDashboardTab?: (tab: DashboardTab) => void;
-  onOpenAdmin?: () => void;
 }
 
 export function TopBar({
@@ -43,7 +42,6 @@ export function TopBar({
   resetRequests = [],
   isAdmin = false,
   onNavigateDashboardTab,
-  onOpenAdmin,
 }: TopBarProps) {
   const { locale, setLocale, t } = useI18n();
   const { currency, option: activeCurrency, setCurrency } = useCurrency();
@@ -155,17 +153,6 @@ export function TopBar({
           >
             {t.nav.cart} ({cartCount})
           </button>
-          {isAdmin && onOpenAdmin && (
-            <button
-              type="button"
-              onClick={onOpenAdmin}
-              className={`transition-colors whitespace-nowrap shrink-0 ${
-                view === 'admin' ? 'text-[#14B87A]' : 'hover:text-[#14B87A]'
-              }`}
-            >
-              Admin
-            </button>
-          )}
         </nav>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -384,18 +371,6 @@ export function TopBar({
               <span>{t.nav.cart}</span>
               <span className="font-mono text-xs text-[#14B87A]">({cartCount})</span>
             </button>
-            {onOpenAdmin && (
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  onOpenAdmin();
-                }}
-                className="w-full text-left px-3 py-2.5 rounded-md hover:bg-white/[0.06] text-[#D6DCE6]"
-              >
-                Admin Console
-              </button>
-            )}
             <div className="pt-2 mt-1 border-t border-white/[0.08] px-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1">
                 {CURRENCY_OPTIONS.map((opt) => (

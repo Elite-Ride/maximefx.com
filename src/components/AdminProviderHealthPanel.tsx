@@ -26,6 +26,7 @@ interface AdminProviderHealthPanelProps {
 const PROVIDER_LABELS: Record<ProviderHealthCheck['provider'], string> = {
   whop: 'Whop API',
   stripe: 'Stripe Gateway',
+  paypal: 'PayPal Orders v2',
   plaid: 'Plaid ACH',
   google_pay: 'Google Pay (G Pay)',
   firebase: 'Firebase & Firestore',
@@ -162,7 +163,7 @@ export function AdminProviderHealthPanel({
             <p className="text-[11px] text-[#8E98A8] mt-0.5">
               {checkedAt
                 ? `Last checked ${new Date(checkedAt).toLocaleTimeString()}`
-                : 'Runs live authenticated probes against Whop, Stripe, Plaid, and Firestore.'}
+                : 'Runs live authenticated probes against Whop, Stripe, PayPal, Plaid, and Firestore.'}
             </p>
           </div>
           <button

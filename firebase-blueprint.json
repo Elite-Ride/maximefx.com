@@ -44,6 +44,39 @@
           "type": "string",
           "enum": ["macos", "windows", "linux"]
         },
+        "dismissedAlerts": {
+          "type": "array",
+          "description": "Up to 60 dismissed renewal/subscription alert IDs synced across devices."
+        },
+        "billingCompany": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "billingTaxId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "billingAddress": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "propFirmRules": {
+          "type": "object",
+          "description": "Synced prop-firm evaluation tracker limits (accountSize, dailyLossPct, maxDrawdownPct, profitTargetPct, minTradingDays)."
+        },
+        "preTradeChecklist": {
+          "type": "object",
+          "description": "Synced daily pre-trade checklist state (dayKey, checkedIds, dailyLossLimitUsd, realizedLossTodayUsd)."
+        },
+        "adminNotes": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Internal admin-only CRM note on the customer profile."
+        },
+        "crmTags": {
+          "type": "array",
+          "description": "Up to 10 admin-only CRM tags (e.g. VIP, Whale, Prop Firm)."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -758,10 +791,33 @@
         "discountCents": { "type": "number" },
         "creditCents": { "type": "number" },
         "status": { "type": "string", "enum": ["pending", "credited", "paid"] },
+        "payoutRef": { "type": "string", "maxLength": 120 },
+        "payoutNote": { "type": "string", "maxLength": 240 },
+        "paidAt": { "type": "string", "maxLength": 40 },
+        "paidBy": { "type": "string", "maxLength": 254 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "code", "referrerUid", "buyerUid", "buyerEmail", "orderId", "orderTotalCents", "discountCents", "creditCents", "status", "createdAt", "updatedAt"]
+    },
+    "terminalPreset": {
+      "title": "MT4/MT5 Terminal Preset Profile",
+      "description": "Saved member MT4 or MT5 .set input configuration profile bound to a product.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "terminal": { "type": "string", "enum": ["MT4", "MT5"] },
+        "riskPct": { "type": "number" },
+        "maxSpreadPoints": { "type": "number" },
+        "session": { "type": "string", "enum": ["all", "london", "new_york", "overlap"] },
+        "enablePushAlerts": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "productId", "name", "terminal", "riskPct", "maxSpreadPoints", "session", "enablePushAlerts", "createdAt", "updatedAt"]
     },
     "tradeJournalEntry": {
       "title": "Trade Journal Entry",
@@ -785,6 +841,27 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "ownerId", "symbol", "side", "entryPrice", "exitPrice", "quantity", "feesUsd", "pnlUsd", "tradedAt", "createdAt", "updatedAt"]
+    },
+    "changelogEntry": {
+      "title": "Release Changelog Entry",
+      "description": "Publicly readable platform release note managed exclusively by admins.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "version": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "date": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "tag": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "title": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "highlights": {
+          "type": "array",
+          "description": "1 to 8 concise release highlight bullet strings."
+        },
+        "sortOrder": { "type": "number" },
+        "updatedBy": { "type": "string", "maxLength": 254 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "version", "date", "tag", "title", "highlights", "sortOrder", "updatedBy", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -887,6 +964,14 @@
     "/tradeJournal/{entryId}": {
       "schema": { "$ref": "#/entities/tradeJournalEntry" },
       "description": "Private member trading journal entries scoped strictly to ownerId."
+    },
+    "/terminalPresets/{presetId}": {
+      "schema": { "$ref": "#/entities/terminalPreset" },
+      "description": "Saved member MT4 and MT5 .set input preset profiles scoped strictly to ownerId."
+    },
+    "/changelogEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/changelogEntry" },
+      "description": "Publicly readable release changelog entries managed exclusively by admins."
     }
   }
 }

@@ -2,7 +2,9 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
+  Check,
   CheckCircle2,
+  Copy,
   History,
   RefreshCw,
   ShieldCheck,
@@ -10,6 +12,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { fetchCheckoutConfig } from '../lib/api';
+import { copyTextSafe } from '../lib/safeUtils';
 
 interface SystemStatusPageProps {
   onBackToStore?: () => void;
@@ -80,6 +83,7 @@ export function SystemStatusPage({
   const [checks, setChecks] = useState<ServiceCheck[]>([]);
   const [checking, setChecking] = useState(true);
   const [lastChecked, setLastChecked] = useState<string | null>(null);
+  const [copiedSummary, setCopiedSummary] = useState(false);
 
   const runProbes = useCallback(async () => {
     setChecking(true);
@@ -206,6 +210,26 @@ export function SystemStatusPage({
 
   const hasDegraded = checks.some((c) => c.status === 'degraded');
 
+  const handleCopySummary = () => {
+    const overall = hasDegraded ? 'DEGRADED' : 'OPERATIONAL';
+    const lines = [
+      `MaximeFX System Status — ${overall}`,
+      `Checked: ${lastChecked || new Date().toLocaleTimeString()}`,
+      `Date: ${new Date().toISOString()}`,
+      '---',
+      ...checks.map(
+        (c) =>
+          `[${c.status === 'sandbox' ? 'TEST_MODE' : c.status.toUpperCase()}] ${c.name} (${c.latencyMs}ms) — ${c.detail}`,
+      ),
+    ];
+    void copyTextSafe(lines.join('\n')).then((ok) => {
+      if (ok) {
+        setCopiedSummary(true);
+        window.setTimeout(() => setCopiedSummary(false), 1800);
+      }
+    });
+  };
+
   const Wrapper = embedded ? 'div' : 'main';
 
   return (
@@ -253,6 +277,19 @@ export function SystemStatusPage({
                 Contact Desk
               </button>
             )}
+            <button
+              type="button"
+              disabled={checking || checks.length === 0}
+              onClick={handleCopySummary}
+              className="px-3 py-2 text-xs font-medium text-[#D6DCE6] bg-[#111620] border border-white/[0.1] rounded-md hover:bg-[#192130] hover:border-[#14B87A]/40 inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+            >
+              {copiedSummary ? (
+                <Check className="w-3.5 h-3.5 text-[#14B87A]" />
+              ) : (
+                <Copy className="w-3.5 h-3.5 text-[#8E98A8]" />
+              )}
+              {copiedSummary ? 'Copied Summary' : 'Copy Summary'}
+            </button>
             <button
               type="button"
               disabled={checking}

@@ -65,6 +65,40 @@ service cloud.firestore {
         (list.size() == 0 || (list[0] is string && list[0].size() >= 1 && list[0].size() <= 80));
     }
 
+    function isValidDismissedAlerts(list) {
+      return list is list &&
+        list.size() <= 60 &&
+        (list.size() == 0 || (list[0] is string && list[0].size() >= 1 && list[0].size() <= 120));
+    }
+
+    function isValidPropFirmRules(r) {
+      return r is map &&
+        r.keys().hasAll(['accountSize', 'dailyLossPct', 'maxDrawdownPct', 'profitTargetPct', 'minTradingDays']) &&
+        r.keys().hasOnly(['accountSize', 'dailyLossPct', 'maxDrawdownPct', 'profitTargetPct', 'minTradingDays']) &&
+        r.accountSize is number && r.accountSize >= 1000 && r.accountSize <= 10000000 &&
+        r.dailyLossPct is number && r.dailyLossPct >= 0.5 && r.dailyLossPct <= 50 &&
+        r.maxDrawdownPct is number && r.maxDrawdownPct >= 1 && r.maxDrawdownPct <= 80 &&
+        r.profitTargetPct is number && r.profitTargetPct >= 1 && r.profitTargetPct <= 100 &&
+        r.minTradingDays is int && r.minTradingDays >= 1 && r.minTradingDays <= 60;
+    }
+
+    function isValidCrmTags(list) {
+      return list is list &&
+        list.size() <= 10 &&
+        (list.size() == 0 || (list[0] is string && list[0].size() >= 1 && list[0].size() <= 24));
+    }
+
+    function isValidPreTradeChecklist(c) {
+      return c is map &&
+        c.keys().hasAll(['dayKey', 'checkedIds', 'dailyLossLimitUsd', 'realizedLossTodayUsd']) &&
+        c.keys().hasOnly(['dayKey', 'checkedIds', 'dailyLossLimitUsd', 'realizedLossTodayUsd']) &&
+        c.dayKey is string && c.dayKey.size() >= 8 && c.dayKey.size() <= 16 &&
+        c.checkedIds is list && c.checkedIds.size() <= 10 &&
+        (c.checkedIds.size() == 0 || (c.checkedIds[0] is string && c.checkedIds[0].size() >= 1 && c.checkedIds[0].size() <= 32)) &&
+        c.dailyLossLimitUsd is number && c.dailyLossLimitUsd >= 50 && c.dailyLossLimitUsd <= 1000000 &&
+        c.realizedLossTodayUsd is number && c.realizedLossTodayUsd >= 0 && c.realizedLossTodayUsd <= 1000000;
+    }
+
     function isValidUserProfile(data) {
       return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
         data.uid.matches('^[a-zA-Z0-9_\\-]+$') &&
@@ -77,6 +111,14 @@ service cloud.firestore {
         isValidWatchlist(data.watchlist) &&
         (!('favoriteIndicators' in data) || isValidFavoriteIndicators(data.favoriteIndicators)) &&
         (!('preferredPlatform' in data) || (data.preferredPlatform in ['macos', 'windows', 'linux'])) &&
+        (!('dismissedAlerts' in data) || isValidDismissedAlerts(data.dismissedAlerts)) &&
+        (!('billingCompany' in data) || (data.billingCompany is string && data.billingCompany.size() <= 120)) &&
+        (!('billingTaxId' in data) || (data.billingTaxId is string && data.billingTaxId.size() <= 64)) &&
+        (!('billingAddress' in data) || (data.billingAddress is string && data.billingAddress.size() <= 240)) &&
+        (!('propFirmRules' in data) || isValidPropFirmRules(data.propFirmRules)) &&
+        (!('preTradeChecklist' in data) || isValidPreTradeChecklist(data.preTradeChecklist)) &&
+        (!('adminNotes' in data) || (data.adminNotes is string && data.adminNotes.size() <= 1000)) &&
+        (!('crmTags' in data) || isValidCrmTags(data.crmTags)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -89,7 +131,7 @@ service cloud.firestore {
         isValidProductIds(data.productIds) &&
         data.totalCents is number && data.totalCents > 0 && data.totalCents <= 10000000 &&
         data.currency == 'USD' &&
-        data.paymentMethod in ['whop', 'stripe', 'sandbox_card', 'google_pay'] &&
+        data.paymentMethod in ['whop', 'stripe', 'sandbox_card', 'google_pay', 'paypal'] &&
         data.paymentStatus == 'paid' &&
         data.receiptRef is string && data.receiptRef.size() >= 6 && data.receiptRef.size() <= 120 &&
         data.billingName is string && data.billingName.size() >= 1 && data.billingName.size() <= 120 &&
@@ -113,6 +155,8 @@ service cloud.firestore {
         isValidActivations(data.activations) &&
         data.activations.size() <= data.seatLimit &&
         data.status in ['active', 'revoked'] &&
+        (!('subscriptionStatus' in data) || data.subscriptionStatus in ['active', 'paused', 'canceled']) &&
+        (!('subscriptionUpdatedAt' in data) || (data.subscriptionUpdatedAt is string && data.subscriptionUpdatedAt.size() <= 40)) &&
         data.expiresAt is string && data.expiresAt.size() >= 4 && data.expiresAt.size() <= 40 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -295,7 +339,7 @@ service cloud.firestore {
         isValidId(userId) &&
         userId == request.auth.uid &&
         incoming().keys().hasAll(['uid', 'email', 'displayName', 'memberTier', 'starterIssued', 'watchlist', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'memberTier', 'starterIssued', 'watchlist', 'favoriteIndicators', 'preferredPlatform', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'memberTier', 'starterIssued', 'watchlist', 'favoriteIndicators', 'preferredPlatform', 'dismissedAlerts', 'billingCompany', 'billingTaxId', 'billingAddress', 'propFirmRules', 'preTradeChecklist', 'createdAt', 'updatedAt']) &&
         isValidUserProfile(incoming()) &&
         incoming().memberTier == 'starter' &&
         incoming().createdAt == request.time &&
@@ -303,27 +347,37 @@ service cloud.firestore {
 
       allow update: if isVerified() &&
         isValidId(userId) &&
-        isValidUserProfile(incoming()) &&
         incoming().uid == existing().uid &&
         incoming().email == existing().email &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
           (
-            isOwner(userId) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'watchlist', 'favoriteIndicators', 'preferredPlatform', 'updatedAt'])
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['adminNotes', 'crmTags', 'updatedAt']) &&
+            (!('adminNotes' in incoming()) || (incoming().adminNotes is string && incoming().adminNotes.size() <= 1000)) &&
+            (!('crmTags' in incoming()) || isValidCrmTags(incoming().crmTags))
           ) ||
           (
-            isOwner(userId) &&
-            existing().starterIssued == false &&
-            incoming().starterIssued == true &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['starterIssued', 'updatedAt'])
-          ) ||
-          (
-            isOwner(userId) &&
-            incoming().memberTier == 'licensed' &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['memberTier', 'updatedAt'])
+            isValidUserProfile(incoming()) &&
+            (
+              isAdmin() ||
+              (
+                isOwner(userId) &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'watchlist', 'favoriteIndicators', 'preferredPlatform', 'dismissedAlerts', 'billingCompany', 'billingTaxId', 'billingAddress', 'propFirmRules', 'preTradeChecklist', 'updatedAt'])
+              ) ||
+              (
+                isOwner(userId) &&
+                existing().starterIssued == false &&
+                incoming().starterIssued == true &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['starterIssued', 'updatedAt'])
+              ) ||
+              (
+                isOwner(userId) &&
+                incoming().memberTier == 'licensed' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['memberTier', 'updatedAt'])
+              )
+            )
           )
         );
 
@@ -416,6 +470,13 @@ service cloud.firestore {
             existing().status == 'active' &&
             incoming().status == 'active' &&
             incoming().diff(existing()).affectedKeys().hasOnly(['licenseKey', 'keySignature', 'activations', 'updatedAt'])
+          ) ||
+          (
+            isOwner(existing().ownerId) &&
+            existing().status == 'active' &&
+            incoming().status == 'active' &&
+            existing().planType == 'monthly' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['subscriptionStatus', 'subscriptionUpdatedAt', 'updatedAt'])
           )
         );
 
@@ -850,6 +911,10 @@ service cloud.firestore {
         data.discountCents is number && data.discountCents >= 0 && data.discountCents <= 10000000 &&
         data.creditCents is number && data.creditCents >= 0 && data.creditCents <= 10000000 &&
         data.status in ['pending', 'credited', 'paid'] &&
+        (!('payoutRef' in data) || (data.payoutRef is string && data.payoutRef.size() <= 120)) &&
+        (!('payoutNote' in data) || (data.payoutNote is string && data.payoutNote.size() <= 240)) &&
+        (!('paidAt' in data) || (data.paidAt is string && data.paidAt.size() <= 40)) &&
+        (!('paidBy' in data) || (data.paidBy is string && data.paidBy.size() <= 254)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -937,7 +1002,7 @@ service cloud.firestore {
         incoming().orderId == existing().orderId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'payoutRef', 'payoutNote', 'paidAt', 'paidBy', 'updatedAt']);
 
       allow delete: if isAdmin() && isValidId(conversionId);
     }
@@ -985,6 +1050,85 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly(['symbol', 'side', 'entryPrice', 'exitPrice', 'quantity', 'feesUsd', 'pnlUsd', 'rMultiple', 'strategy', 'notes', 'tradedAt', 'updatedAt']);
 
       allow delete: if isVerified() && isValidId(entryId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    function isValidTerminalPreset(data) {
+      return data.id is string && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.productId is string && data.productId.size() >= 1 && data.productId.size() <= 64 &&
+        data.productId.matches('^[a-z0-9\\-]+$') &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 60 &&
+        data.terminal in ['MT4', 'MT5'] &&
+        data.riskPct is number && data.riskPct >= 0.1 && data.riskPct <= 10 &&
+        data.maxSpreadPoints is int && data.maxSpreadPoints >= 1 && data.maxSpreadPoints <= 200 &&
+        data.session in ['all', 'london', 'new_york', 'overlap'] &&
+        data.enablePushAlerts is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /terminalPresets/{presetId} {
+      allow get: if isValidId(presetId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(presetId) &&
+        incoming().id == presetId &&
+        incoming().keys().hasAll(['id', 'ownerId', 'productId', 'name', 'terminal', 'riskPct', 'maxSpreadPoints', 'session', 'enablePushAlerts', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'ownerId', 'productId', 'name', 'terminal', 'riskPct', 'maxSpreadPoints', 'session', 'enablePushAlerts', 'createdAt', 'updatedAt']) &&
+        isValidTerminalPreset(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(presetId) &&
+        isValidTerminalPreset(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().productId == existing().productId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'terminal', 'riskPct', 'maxSpreadPoints', 'session', 'enablePushAlerts', 'updatedAt']);
+
+      allow delete: if isVerified() && isValidId(presetId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    function isValidChangelogEntry(data) {
+      return data.id is string && isValidId(data.id) &&
+        data.version is string && data.version.size() >= 2 && data.version.size() <= 24 &&
+        data.date is string && data.date.size() >= 2 && data.date.size() <= 32 &&
+        data.tag is string && data.tag.size() >= 2 && data.tag.size() <= 24 &&
+        data.title is string && data.title.size() >= 3 && data.title.size() <= 120 &&
+        data.highlights is list && data.highlights.size() >= 1 && data.highlights.size() <= 8 &&
+        data.highlights[0] is string && data.highlights[0].size() >= 2 && data.highlights[0].size() <= 240 &&
+        data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 10000 &&
+        data.updatedBy is string && data.updatedBy.size() <= 254 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /changelogEntries/{entryId} {
+      allow read: if true;
+
+      allow create: if isAdmin() &&
+        isValidId(entryId) &&
+        incoming().id == entryId &&
+        incoming().keys().hasAll(['id', 'version', 'date', 'tag', 'title', 'highlights', 'sortOrder', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'version', 'date', 'tag', 'title', 'highlights', 'sortOrder', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        isValidChangelogEntry(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(entryId) &&
+        isValidChangelogEntry(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['version', 'date', 'tag', 'title', 'highlights', 'sortOrder', 'updatedBy', 'updatedAt']);
+
+      allow delete: if isAdmin() && isValidId(entryId);
     }
   }
 }

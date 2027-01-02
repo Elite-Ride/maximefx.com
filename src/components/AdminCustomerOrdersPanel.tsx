@@ -56,7 +56,7 @@ interface UnifiedOrderRow {
   billingName: string;
   itemsSummary: string;
   totalCents: number;
-  paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay';
+  paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay' | 'paypal';
   paymentStatus: 'paid' | 'refunded';
   receiptRef: string;
   last4: string;
@@ -590,7 +590,11 @@ export function AdminCustomerOrdersPanel({
                       )}
                     </td>
                     <td className="py-3 px-3 font-mono text-[11px] text-slate-300 uppercase whitespace-nowrap">
-                      {row.paymentMethod === 'sandbox_card' ? 'sandbox' : row.paymentMethod}
+                      {row.paymentMethod === 'sandbox_card'
+                        ? 'sandbox'
+                        : row.paymentMethod === 'google_pay'
+                          ? 'google pay'
+                          : row.paymentMethod}
                       {row.last4 && row.last4 !== '0000' && (
                         <div className="text-slate-500">•••• {row.last4}</div>
                       )}
@@ -839,7 +843,9 @@ export function AdminCustomerOrdersPanel({
                 ? 'This attempts a real Stripe refund when a Stripe session/payment intent is configured, marks the order refunded, and revokes all linked licenses.'
                 : refundTarget.paymentMethod === 'whop'
                   ? 'This marks the order refunded and revokes all linked licenses here. Finalize the monetary refund in the Whop Dashboard as well.'
-                  : 'This marks the order refunded and revokes all associated license keys.'}
+                  : refundTarget.paymentMethod === 'paypal'
+                    ? 'This marks the order refunded and revokes all linked licenses here. Finalize the monetary refund in your PayPal Business Dashboard as well.'
+                    : 'This marks the order refunded and revokes all associated license keys.'}
             </p>
 
             <div>

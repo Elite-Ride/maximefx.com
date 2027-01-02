@@ -34,11 +34,17 @@ import {
   updateTradeJournalEntry,
 } from '../lib/firestoreStore';
 import { downloadCsv } from '../lib/csvExport';
+import {
+  parseMtStatementHtml,
+  type ParsedStatementTrade,
+} from '../lib/mt4StatementParser';
 import { printMonthlyTradingReportPdf } from '../lib/tradingReportPdf';
-import type { TradeJournalEntry } from '../types';
+import { PropFirmTrackerWidget } from './PropFirmTrackerWidget';
+import type { PropFirmRulesConfig, TradeJournalEntry } from '../types';
 
 interface TradeJournalTabProps {
   uid: string;
+  initialPropFirmRules?: PropFirmRulesConfig;
   onNotify?: (msg: string) => void;
 }
 
@@ -122,7 +128,7 @@ function formatSignedUsd(value: number): string {
   return value < 0 ? `-$${abs}` : value > 0 ? `+$${abs}` : `$${abs}`;
 }
 
-export function TradeJournalTab({ uid, onNotify }: TradeJournalTabProps) {
+export function TradeJournalTab({ uid, initialPropFirmRules, onNotify }: TradeJournalTabProps) {
   const [entries, setEntries] = useState<TradeJournalEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -131,8 +137,23 @@ export function TradeJournalTab({ uid, onNotify }: TradeJournalTabProps) {
   const [outcomeFilter, setOutcomeFilter] = useState<'all' | 'win' | 'loss'>('all');
   const [accountFilter, setAccountFilter] = useState<string>('all');
   const [strategyFilter, setStrategyFilter] = useState<string>('all');
+  const [symbolFilter, setSymbolFilter] = useState<string>('all');
+  const [mistakeFilter, setMistakeFilter] = useState<string>('all');
+  const [breakdownTab, setBreakdownTab] = useState<'pair' | 'strategy' | 'mistake'>('pair');
   const [importingCsv, setImportingCsv] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mtFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [mtPreview, setMtPreview] = useState<{
+    fileName: string;
+    formatLabel: string;
+    trades: ParsedStatementTrade[];
+    duplicateTickets: Set<string>;
+    skippedRows: number;
+  } | null>(null);
+  const [mtSelectedTickets, setMtSelectedTickets] = useState<Set<string>>(new Set());
+  const [mtAccountTag, setMtAccountTag] = useState('MT4/MT5 Import');
+  const [mtStrategyTag, setMtStrategyTag] = useState('');
+  const [mtImporting, setMtImporting] = useState(false);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingEntry, setEditingEntry] = useState<TradeJournalEntry | null>(null);
@@ -293,16 +314,17 @@ export function TradeJournalTab({ uid, onNotify }: TradeJournalTabProps) {
   }, [uid]);
 
   useEffect(() => {
-    if (!modalOpen && !previewShot) return;
+    if (!modalOpen && !previewShot && !mtPreview) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (previewShot) setPreviewShot(null);
-        else setModalOpen(false);
+        else if (mtPreview && !mtImporting) setMtPreview(null);
+        else if (modalOpen) setModalOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [modalOpen, previewShot]);
+  }, [modalOpen, previewShot, mtPreview, mtImporting]);
 
   const accounts = useMemo(() => {
     const set = new Set<string>(['Primary']);
@@ -336,6 +358,12 @@ export function TradeJournalTab({ uid, onNotify }: TradeJournalTabProps) {
       if (strategyFilter !== 'all' && (e.strategy || '').trim() !== strategyFilter) {
         return false;
       }
+      if (symbolFilter !== 'all' && e.symbol.trim().toUpperCase() !== symbolFilter) {
+        return false;
+      }
+      if (mistakeFilter !== 'all' && !(mistakesById[e.id] || []).includes(mistakeFilter)) {
+        return false;
+      }
       if (calendarDayFilter && e.tradedAt.slice(0, 10) !== calendarDayFilter) {
         return false;
       }
@@ -346,7 +374,77 @@ export function TradeJournalTab({ uid, onNotify }: TradeJournalTabProps) {
         (e.notes || '').toLowerCase().includes(q)
       );
     });
-  }, [entries, searchQuery, sideFilter, outcomeFilter, accountFilter, strategyFilter, calendarDayFilter]);
+  }, [entries, searchQuery, sideFilter, outcomeFilter, accountFilter, strategyFilter, symbolFilter, mistakeFilter, mistakesById, calendarDayFilter]);
+
+  const breakdownRows = useMemo(() => {
+    const buildRows = (getKeys: (e: TradeJournalEntry) => string[]) => {
+      const map = new Map<
+        string,
+        {
+          label: string;
+          count: number;
+          wins: number;
+          losses: number;
+          grossProfit: number;
+          grossLoss: number;
+          netPnl: number;
+          rSum: number;
+          rCount: number;
+        }
+      >();
+      for (const e of filtered) {
+        const keys = getKeys(e);
+        for (const rawKey of keys) {
+          const label = rawKey.trim();
+          if (!label) continue;
+          const cur = map.get(label) || {
+            label,
+            count: 0,
+            wins: 0,
+            losses: 0,
+            grossProfit: 0,
+            grossLoss: 0,
+            netPnl: 0,
+            rSum: 0,
+            rCount: 0,
+          };
+          cur.count += 1;
+          cur.netPnl += e.pnlUsd;
+          if (e.pnlUsd > 0) {
+            cur.wins += 1;
+            cur.grossProfit += e.pnlUsd;
+          } else if (e.pnlUsd < 0) {
+            cur.losses += 1;
+            cur.grossLoss += Math.abs(e.pnlUsd);
+          }
+          if (typeof e.rMultiple === 'number' && Number.isFinite(e.rMultiple)) {
+            cur.rSum += e.rMultiple;
+            cur.rCount += 1;
+          }
+          map.set(label, cur);
+        }
+      }
+      return Array.from(map.values())
+        .map((r) => ({
+          ...r,
+          winRate: r.count > 0 ? (r.wins / r.count) * 100 : 0,
+          profitFactor: r.grossLoss > 0 ? r.grossProfit / r.grossLoss : r.grossProfit > 0 ? Infinity : 0,
+          avgR: r.rCount > 0 ? r.rSum / r.rCount : null,
+        }))
+        .sort((a, b) => b.netPnl - a.netPnl || b.count - a.count);
+    };
+
+    if (breakdownTab === 'pair') {
+      return buildRows((e) => [e.symbol.trim().toUpperCase() || 'UNKNOWN']);
+    }
+    if (breakdownTab === 'strategy') {
+      return buildRows((e) => [(e.strategy || '').trim() || 'Untagged']);
+    }
+    return buildRows((e) => {
+      const tags = mistakesById[e.id] || [];
+      return tags.length > 0 ? tags : [];
+    });
+  }, [filtered, breakdownTab, mistakesById]);
 
   const heatmapData = useMemo(() => {
     const [yrStr, moStr] = heatmapMonth.split('-');
@@ -681,6 +779,89 @@ export function TradeJournalTab({ uid, onNotify }: TradeJournalTabProps) {
     }
   };
 
+  const handleMtHtmlSelected = async (file: File) => {
+    setErrorMsg(null);
+    if (file.size > 5 * 1024 * 1024) {
+      setErrorMsg('Statement file exceeds 5 MB limit.');
+      return;
+    }
+    try {
+      const htmlText = await file.text();
+      const parsed = parseMtStatementHtml(htmlText);
+      if (parsed.trades.length === 0) {
+        setErrorMsg(
+          'No closed trades found in this HTML statement. Export an MT4 Detailed Statement or MT5 Trade History HTML report.',
+        );
+        return;
+      }
+      const existingNotes = entries.map((e) => e.notes || '').join('\n');
+      const dupes = new Set<string>();
+      const preselected = new Set<string>();
+      for (const tr of parsed.trades) {
+        const marker = tr.source === 'mt5_html' ? `MT5 #${tr.ticket}` : `MT4 #${tr.ticket}`;
+        if (existingNotes.includes(marker)) {
+          dupes.add(tr.ticket);
+        } else {
+          preselected.add(tr.ticket);
+        }
+      }
+      setMtAccountTag(parsed.accountLabel || 'MT4/MT5 Import');
+      setMtStrategyTag('');
+      setMtSelectedTickets(preselected);
+      setMtPreview({
+        fileName: file.name,
+        formatLabel: parsed.format === 'mt5_html' ? 'MetaTrader 5 HTML' : 'MetaTrader 4 HTML',
+        trades: parsed.trades,
+        duplicateTickets: dupes,
+        skippedRows: parsed.skippedRows,
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to parse MT4/MT5 statement.');
+    } finally {
+      if (mtFileInputRef.current) mtFileInputRef.current.value = '';
+    }
+  };
+
+  const handleCommitMtImport = async () => {
+    if (!mtPreview || mtSelectedTickets.size === 0 || mtImporting) return;
+    setMtImporting(true);
+    setErrorMsg(null);
+    try {
+      const chosen = mtPreview.trades.filter((t) => mtSelectedTickets.has(t.ticket));
+      const createdRows: TradeJournalEntry[] = [];
+      for (const tr of chosen) {
+        const packedNotes = packNotesWithAccount(mtAccountTag, tr.rawComment);
+        const saved = await createTradeJournalEntry({
+          ownerId: uid,
+          symbol: tr.symbol,
+          side: tr.side,
+          entryPrice: tr.entryPrice,
+          exitPrice: tr.exitPrice,
+          quantity: tr.quantity,
+          feesUsd: tr.feesUsd,
+          pnlUsd: tr.pnlUsd,
+          strategy: mtStrategyTag.trim() || undefined,
+          notes: packedNotes,
+          tradedAt: tr.tradedAt,
+        });
+        createdRows.push(saved);
+      }
+      if (createdRows.length > 0) {
+        setEntries((prev) =>
+          [...createdRows, ...prev].sort((a, b) => Date.parse(b.tradedAt) - Date.parse(a.tradedAt)),
+        );
+      }
+      setMtPreview(null);
+      onNotify?.(
+        `Imported ${createdRows.length} closed trade${createdRows.length === 1 ? '' : 's'} from ${mtPreview.formatLabel}.`,
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to save imported trades.');
+    } finally {
+      setMtImporting(false);
+    }
+  };
+
   const handleDelete = async (id: string) => {
     setDeletingId(id);
     try {
@@ -761,6 +942,25 @@ export function TradeJournalTab({ uid, onNotify }: TradeJournalTabProps) {
             {importingCsv ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5 text-[#14B87A]" />}
             Import CSV
           </button>
+          <input
+            ref={mtFileInputRef}
+            type="file"
+            accept=".htm,.html,text/html"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleMtHtmlSelected(f);
+            }}
+          />
+          <button
+            type="button"
+            disabled={mtImporting}
+            onClick={() => mtFileInputRef.current?.click()}
+            className="px-3 py-2 text-xs font-medium text-[#D6DCE6] bg-[#161C28] border border-[#14B87A]/35 rounded-md hover:border-[#14B87A] disabled:opacity-50 inline-flex items-center gap-1.5"
+          >
+            <Upload className="w-3.5 h-3.5 text-[#14B87A]" />
+            Import MT4/MT5
+          </button>
           <button
             type="button"
             disabled={filtered.length === 0}
@@ -806,6 +1006,13 @@ export function TradeJournalTab({ uid, onNotify }: TradeJournalTabProps) {
           </button>
         </div>
       </div>
+
+      <PropFirmTrackerWidget
+        uid={uid}
+        entries={filtered}
+        initialRules={initialPropFirmRules}
+        onRulesSaved={() => onNotify?.('Prop-firm rules synced to your account.')}
+      />
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
@@ -1003,6 +1210,192 @@ export function TradeJournalTab({ uid, onNotify }: TradeJournalTabProps) {
               </AreaChart>
             </ResponsiveContainer>
           </div>
+        </div>
+      )}
+
+      {/* Pair & Tag Win-Rate Breakdown */}
+      {entries.length > 0 && (
+        <div className="p-4 rounded-lg bg-[#111620] border border-white/[0.08] space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-[#A5AEBD]">
+                Win-Rate Breakdown
+              </h3>
+              <div
+                role="tablist"
+                aria-label="Breakdown dimension"
+                className="inline-flex p-0.5 bg-[#0B0E14] border border-white/[0.08] rounded"
+              >
+                {(
+                  [
+                    { id: 'pair', label: 'By Pair' },
+                    { id: 'strategy', label: 'By Strategy' },
+                    { id: 'mistake', label: 'By Mistake' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={breakdownTab === opt.id}
+                    onClick={() => setBreakdownTab(opt.id)}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                      breakdownTab === opt.id
+                        ? 'bg-[#14B87A] text-[#06140E]'
+                        : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              {(symbolFilter !== 'all' || strategyFilter !== 'all' || mistakeFilter !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSymbolFilter('all');
+                    setStrategyFilter('all');
+                    setMistakeFilter('all');
+                  }}
+                  className="px-2 py-1 text-[10px] font-mono rounded border border-[#D99B26]/40 bg-[#D99B26]/10 text-[#E8C068] hover:bg-[#D99B26]/20 cursor-pointer"
+                >
+                  Clear Filters
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={breakdownRows.length === 0}
+                onClick={() => {
+                  downloadCsv(
+                    `maximefx-journal-${breakdownTab}-breakdown-${new Date().toISOString().slice(0, 10)}.csv`,
+                    ['Segment', 'Trades', 'Wins', 'Losses', 'Win Rate %', 'Profit Factor', 'Avg R', 'Net PnL (USD)'],
+                    breakdownRows.map((r) => [
+                      r.label,
+                      r.count,
+                      r.wins,
+                      r.losses,
+                      r.winRate.toFixed(1),
+                      r.profitFactor === Infinity ? 'INF' : r.profitFactor.toFixed(2),
+                      r.avgR !== null ? r.avgR.toFixed(2) : '',
+                      r.netPnl.toFixed(2),
+                    ]),
+                  );
+                  onNotify?.(`Exported ${breakdownTab} win-rate breakdown CSV.`);
+                }}
+                className="px-2.5 py-1 text-[11px] font-medium text-[#D6DCE6] bg-[#0B0E14] border border-white/[0.1] rounded hover:border-[#14B87A]/50 disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Download className="w-3 h-3 text-[#14B87A]" />
+                CSV
+              </button>
+            </div>
+          </div>
+
+          {breakdownRows.length === 0 ? (
+            <p className="text-xs text-[#8E98A8] py-4 text-center">
+              {breakdownTab === 'mistake'
+                ? 'No mistake tags logged in the current filtered trades yet.'
+                : 'No trades match the current filters.'}
+            </p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="text-[10px] font-mono uppercase tracking-wider text-[#6E788A] border-b border-white/[0.06]">
+                  <tr>
+                    <th className="py-2 pr-3 font-medium">
+                      {breakdownTab === 'pair' ? 'Pair / Symbol' : breakdownTab === 'strategy' ? 'Strategy Tag' : 'Mistake Tag'}
+                    </th>
+                    <th className="py-2 px-3 font-medium text-right">Trades</th>
+                    <th className="py-2 px-3 font-medium text-right">W / L</th>
+                    <th className="py-2 px-3 font-medium min-w-[140px]">Win Rate</th>
+                    <th className="py-2 px-3 font-medium text-right">PF</th>
+                    <th className="py-2 px-3 font-medium text-right">Avg R</th>
+                    <th className="py-2 pl-3 font-medium text-right">Net PnL</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.05]">
+                  {breakdownRows.map((row) => {
+                    const isSelected =
+                      (breakdownTab === 'pair' && symbolFilter === row.label) ||
+                      (breakdownTab === 'strategy' && strategyFilter === row.label) ||
+                      (breakdownTab === 'mistake' && mistakeFilter === row.label);
+                    const canFilter = !(breakdownTab === 'strategy' && row.label === 'Untagged');
+                    return (
+                      <tr
+                        key={row.label}
+                        onClick={() => {
+                          if (!canFilter) return;
+                          if (breakdownTab === 'pair') {
+                            setSymbolFilter((prev) => (prev === row.label ? 'all' : row.label));
+                          } else if (breakdownTab === 'strategy') {
+                            setStrategyFilter((prev) => (prev === row.label ? 'all' : row.label));
+                          } else {
+                            setMistakeFilter((prev) => (prev === row.label ? 'all' : row.label));
+                          }
+                        }}
+                        className={`transition-colors ${
+                          canFilter ? 'cursor-pointer' : ''
+                        } ${
+                          isSelected
+                            ? 'bg-[#14B87A]/10'
+                            : 'hover:bg-white/[0.025]'
+                        }`}
+                      >
+                        <td className="py-2.5 pr-3 font-mono font-medium text-[#F3F5F8] whitespace-nowrap">
+                          {row.label}
+                          {isSelected && (
+                            <span className="ml-2 text-[9px] uppercase text-[#14B87A]">Active</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#A5AEBD]">
+                          {row.count}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#8E98A8] whitespace-nowrap">
+                          {row.wins}W / {row.losses}L
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="flex items-center gap-2">
+                            <div className="flex-1 h-1.5 rounded-full bg-[#0B0E14] overflow-hidden min-w-[64px]">
+                              <div
+                                className={`h-full rounded-full ${
+                                  row.winRate >= 50 ? 'bg-[#14B87A]' : 'bg-[#E05260]'
+                                }`}
+                                style={{ width: `${Math.min(100, Math.max(0, row.winRate))}%` }}
+                              />
+                            </div>
+                            <span className="font-mono text-[11px] tabular-nums text-[#D6DCE6] w-11 text-right">
+                              {row.winRate.toFixed(1)}%
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#D6DCE6]">
+                          {row.profitFactor === Infinity ? '∞' : row.profitFactor.toFixed(2)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#A5AEBD]">
+                          {row.avgR !== null ? `${row.avgR >= 0 ? '+' : ''}${row.avgR.toFixed(2)}R` : '—'}
+                        </td>
+                        <td
+                          className={`py-2.5 pl-3 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
+                            row.netPnl > 0
+                              ? 'text-[#14B87A]'
+                              : row.netPnl < 0
+                                ? 'text-[#E05260]'
+                                : 'text-[#D6DCE6]'
+                          }`}
+                        >
+                          {formatSignedUsd(row.netPnl)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+              <p className="text-[10px] font-mono text-[#6E788A] mt-2">
+                Click any row to filter the journal below by that {breakdownTab}.
+              </p>
+            </div>
+          )}
         </div>
       )}
 
@@ -1573,6 +1966,216 @@ export function TradeJournalTab({ uid, onNotify }: TradeJournalTabProps) {
               <X className="w-5 h-5" />
             </button>
             <img src={previewShot} alt="Trade chart full preview" className="w-full rounded-lg border border-white/15" />
+          </div>
+        </div>
+      )}
+      {mtPreview && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="MT4/MT5 Statement Import Preview"
+          onClick={() => {
+            if (!mtImporting) setMtPreview(null);
+          }}
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-4xl max-h-[88vh] flex flex-col bg-[#111620] border border-white/[0.12] rounded-xl shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold text-[#F3F5F8]">
+                  {mtPreview.formatLabel} Import Preview
+                </h3>
+                <p className="text-xs text-[#8E98A8] mt-0.5 font-mono">
+                  {mtPreview.fileName} · {mtPreview.trades.length} closed trades detected
+                  {mtPreview.duplicateTickets.size > 0
+                    ? ` · ${mtPreview.duplicateTickets.size} duplicate${mtPreview.duplicateTickets.size === 1 ? '' : 's'} unchecked`
+                    : ''}
+                  {mtPreview.skippedRows > 0 ? ` · ${mtPreview.skippedRows} skipped` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={mtImporting}
+                onClick={() => setMtPreview(null)}
+                aria-label="Close import preview"
+                className="p-1.5 text-[#8E98A8] hover:text-[#F3F5F8] rounded hover:bg-white/[0.06] disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-5 py-3 border-b border-white/[0.08] bg-[#0B0E14] grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <label className="space-y-1">
+                <span className="text-[#8E98A8]">Target Account Label</span>
+                <input
+                  type="text"
+                  maxLength={24}
+                  value={mtAccountTag}
+                  onChange={(e) => setMtAccountTag(e.target.value)}
+                  className="w-full px-3 py-1.5 rounded bg-[#111620] border border-white/[0.12] text-[#F3F5F8] font-mono"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[#8E98A8]">Optional Strategy Tag</span>
+                <input
+                  type="text"
+                  maxLength={60}
+                  placeholder="e.g. Breakout, News Fade"
+                  value={mtStrategyTag}
+                  onChange={(e) => setMtStrategyTag(e.target.value)}
+                  className="w-full px-3 py-1.5 rounded bg-[#111620] border border-white/[0.12] text-[#F3F5F8]"
+                />
+              </label>
+            </div>
+
+            <div className="flex-1 overflow-auto p-5">
+              <div className="flex items-center justify-between gap-2 mb-3 text-xs">
+                <span className="text-[#A5AEBD] font-mono tabular-nums">
+                  {mtSelectedTickets.size} of {mtPreview.trades.length} selected · Net PnL:{' '}
+                  <span
+                    className={
+                      mtPreview.trades
+                        .filter((t) => mtSelectedTickets.has(t.ticket))
+                        .reduce((s, t) => s + t.pnlUsd, 0) >= 0
+                        ? 'text-[#14B87A]'
+                        : 'text-[#E05260]'
+                    }
+                  >
+                    {formatSignedUsd(
+                      mtPreview.trades
+                        .filter((t) => mtSelectedTickets.has(t.ticket))
+                        .reduce((s, t) => s + t.pnlUsd, 0),
+                    )}
+                  </span>
+                </span>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setMtSelectedTickets(
+                        new Set(
+                          mtPreview.trades
+                            .filter((t) => !mtPreview.duplicateTickets.has(t.ticket))
+                            .map((t) => t.ticket),
+                        ),
+                      )
+                    }
+                    className="text-[#14B87A] hover:underline"
+                  >
+                    Select New Only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMtSelectedTickets(new Set())}
+                    className="text-[#8E98A8] hover:text-[#F3F5F8]"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              <div className="border border-white/[0.08] rounded-md overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse min-w-[620px]">
+                  <thead className="bg-[#0B0E14] text-[#8E98A8]">
+                    <tr className="border-b border-white/[0.08]">
+                      <th className="py-2.5 px-3 w-8" />
+                      <th className="py-2.5 px-2">Ticket</th>
+                      <th className="py-2.5 px-2">Closed</th>
+                      <th className="py-2.5 px-2">Symbol</th>
+                      <th className="py-2.5 px-2">Side</th>
+                      <th className="py-2.5 px-2 text-right">Lots</th>
+                      <th className="py-2.5 px-2 text-right">Entry → Exit</th>
+                      <th className="py-2.5 px-3 text-right">Net PnL</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.06] font-mono tabular-nums">
+                    {mtPreview.trades.map((tr) => {
+                      const isDup = mtPreview.duplicateTickets.has(tr.ticket);
+                      const checked = mtSelectedTickets.has(tr.ticket);
+                      return (
+                        <tr
+                          key={tr.ticket}
+                          onClick={() => {
+                            if (mtImporting) return;
+                            setMtSelectedTickets((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(tr.ticket)) next.delete(tr.ticket);
+                              else next.add(tr.ticket);
+                              return next;
+                            });
+                          }}
+                          className={`cursor-pointer transition-colors ${
+                            checked ? 'bg-[#14B87A]/[0.06]' : 'hover:bg-white/[0.02]'
+                          } ${isDup ? 'opacity-65' : ''}`}
+                        >
+                          <td className="py-2 px-3">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => undefined}
+                              className="accent-[#14B87A]"
+                            />
+                          </td>
+                          <td className="py-2 px-2 text-[#A5AEBD]">
+                            #{tr.ticket}
+                            {isDup && (
+                              <span className="ml-1.5 text-[9px] text-[#D99B26]">DUP</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-2 text-[#A5AEBD]">{tr.tradedAt.slice(0, 10)}</td>
+                          <td className="py-2 px-2 font-sans font-medium text-[#F3F5F8]">
+                            {tr.symbol}
+                          </td>
+                          <td
+                            className={`py-2 px-2 uppercase ${
+                              tr.side === 'long' ? 'text-[#14B87A]' : 'text-[#E05260]'
+                            }`}
+                          >
+                            {tr.side}
+                          </td>
+                          <td className="py-2 px-2 text-right text-[#D6DCE6]">{tr.quantity}</td>
+                          <td className="py-2 px-2 text-right text-[#A5AEBD]">
+                            {tr.entryPrice} → {tr.exitPrice}
+                          </td>
+                          <td
+                            className={`py-2 px-3 text-right font-semibold ${
+                              tr.pnlUsd >= 0 ? 'text-[#14B87A]' : 'text-[#E05260]'
+                            }`}
+                          >
+                            {formatSignedUsd(tr.pnlUsd)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-white/[0.08] bg-[#0B0E14] flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={mtImporting}
+                onClick={() => setMtPreview(null)}
+                className="px-4 py-2 text-xs font-medium text-[#D6DCE6] border border-white/[0.12] rounded hover:bg-white/[0.04] disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={mtImporting || mtSelectedTickets.size === 0}
+                onClick={() => void handleCommitMtImport()}
+                className="px-4 py-2 text-xs font-semibold text-[#06140E] bg-[#14B87A] hover:bg-[#10A36C] rounded inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {mtImporting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {mtImporting
+                  ? 'Importing...'
+                  : `Import ${mtSelectedTickets.size} Selected Trade${mtSelectedTickets.size === 1 ? '' : 's'}`}
+              </button>
+            </div>
           </div>
         </div>
       )}

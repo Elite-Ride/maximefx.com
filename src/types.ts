@@ -73,6 +73,21 @@ export interface PriceAlertRecord {
   updatedAt: unknown;
 }
 
+export interface PropFirmRulesConfig {
+  accountSize: number;
+  dailyLossPct: number;
+  maxDrawdownPct: number;
+  profitTargetPct: number;
+  minTradingDays: number;
+}
+
+export interface PreTradeChecklistConfig {
+  dayKey: string;
+  checkedIds: string[];
+  dailyLossLimitUsd: number;
+  realizedLossTodayUsd: number;
+}
+
 export interface UserProfileRecord {
   uid: string;
   email: string;
@@ -83,6 +98,14 @@ export interface UserProfileRecord {
   watchlist: string[];
   favoriteIndicators?: string[];
   preferredPlatform?: PlatformKey;
+  dismissedAlerts?: string[];
+  billingCompany?: string;
+  billingTaxId?: string;
+  billingAddress?: string;
+  propFirmRules?: PropFirmRulesConfig;
+  preTradeChecklist?: PreTradeChecklistConfig;
+  adminNotes?: string;
+  crmTags?: string[];
   createdAt: unknown;
   updatedAt: unknown;
 }
@@ -94,7 +117,7 @@ export interface OrderRecord {
   productIds: string[];
   totalCents: number;
   currency: 'USD';
-  paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay';
+  paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay' | 'paypal';
   paymentStatus: 'paid' | 'refunded';
   receiptRef: string;
   billingName: string;
@@ -118,6 +141,8 @@ export interface LicenseRecord {
   seatLimit: number;
   activations: string[];
   status: 'active' | 'revoked';
+  subscriptionStatus?: 'active' | 'paused' | 'canceled';
+  subscriptionUpdatedAt?: string;
   expiresAt: string;
   createdAt: unknown;
   updatedAt: unknown;
@@ -200,7 +225,9 @@ export type AppView =
   | 'gpay'
   | 'status'
   | 'docs'
-  | 'faq';
+  | 'faq'
+  | 'verify'
+  | 'confirmation';
 export type DashboardTab =
   | 'overview'
   | 'software'
@@ -211,6 +238,7 @@ export type DashboardTab =
   | 'journal'
   | 'webhooks'
   | 'billing'
+  | 'portal'
   | 'referrals'
   | 'support';
 
@@ -342,6 +370,26 @@ export interface ReferralConversionRecord {
   discountCents: number;
   creditCents: number;
   status: ReferralConversionStatus;
+  payoutRef?: string;
+  payoutNote?: string;
+  paidAt?: string;
+  paidBy?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type TerminalPresetSession = 'all' | 'london' | 'new_york' | 'overlap';
+
+export interface TerminalPresetRecord {
+  id: string;
+  ownerId: string;
+  productId: string;
+  name: string;
+  terminal: 'MT4' | 'MT5';
+  riskPct: number;
+  maxSpreadPoints: number;
+  session: TerminalPresetSession;
+  enablePushAlerts: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -360,6 +408,19 @@ export interface TradeJournalEntry {
   strategy?: string;
   notes?: string;
   tradedAt: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ChangelogEntryRecord {
+  id: string;
+  version: string;
+  date: string;
+  tag: string;
+  title: string;
+  highlights: string[];
+  sortOrder: number;
+  updatedBy: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

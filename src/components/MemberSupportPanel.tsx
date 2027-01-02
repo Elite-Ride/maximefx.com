@@ -1,13 +1,17 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   LifeBuoy,
   Loader2,
   MessageSquare,
   RefreshCw,
+  Search,
   Send,
+  X,
 } from 'lucide-react';
 import {
   createSupportTicket,
@@ -15,6 +19,7 @@ import {
   loadMemberSupportTickets,
   resolveMemberSupportTicket,
 } from '../lib/firestoreStore';
+import { copyTextSafe } from '../lib/safeUtils';
 import type { SupportTicketCategory, SupportTicketRecord, SupportTicketStatus } from '../types';
 
 interface MemberSupportPanelProps {
@@ -47,6 +52,34 @@ export function MemberSupportPanel({ user, onNotify }: MemberSupportPanelProps) 
   const [category, setCategory] = useState<SupportTicketCategory>('license');
   const [priority, setPriority] = useState<'normal' | 'high'>('normal');
   const [message, setMessage] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | SupportTicketStatus>('all');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const statusCounts = useMemo(
+    () => ({
+      all: tickets.length,
+      open: tickets.filter((t) => t.status === 'open').length,
+      replied: tickets.filter((t) => t.status === 'replied').length,
+      resolved: tickets.filter((t) => t.status === 'resolved').length,
+    }),
+    [tickets],
+  );
+
+  const filteredTickets = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return tickets.filter((t) => {
+      if (statusFilter !== 'all' && t.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        t.subject.toLowerCase().includes(q) ||
+        t.message.toLowerCase().includes(q) ||
+        t.id.toLowerCase().includes(q) ||
+        CATEGORY_LABELS[t.category].toLowerCase().includes(q) ||
+        (t.adminReply || '').toLowerCase().includes(q)
+      );
+    });
+  }, [tickets, searchQuery, statusFilter]);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -239,14 +272,50 @@ export function MemberSupportPanel({ user, onNotify }: MemberSupportPanelProps) 
 
       {/* Ticket List */}
       <div className="border border-white/[0.08] bg-[#111620] overflow-hidden">
-        <div className="px-4 py-3 border-b border-white/[0.06] flex items-center justify-between text-xs">
-          <span className="font-semibold text-[#F3F5F8] inline-flex items-center gap-2">
-            <MessageSquare className="w-3.5 h-3.5 text-[#14B87A]" />
-            Your Tickets ({tickets.length})
-          </span>
-          <span className="font-mono text-[11px] text-[#8E98A8]">
-            {tickets.filter((t) => t.status === 'replied').length} with reply
-          </span>
+        <div className="px-4 py-3 border-b border-white/[0.06] flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 text-xs">
+          <div className="flex items-center gap-3 flex-wrap">
+            <span className="font-semibold text-[#F3F5F8] inline-flex items-center gap-2">
+              <MessageSquare className="w-3.5 h-3.5 text-[#14B87A]" />
+              Your Tickets ({filteredTickets.length}/{tickets.length})
+            </span>
+            <div className="inline-flex items-center gap-1 flex-wrap">
+              {(['all', 'open', 'replied', 'resolved'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStatusFilter(st)}
+                  className={`px-2 py-0.5 text-[10px] font-mono uppercase rounded border transition-colors cursor-pointer ${
+                    statusFilter === st
+                      ? 'border-[#14B87A]/50 bg-[#14B87A]/15 text-[#14B87A]'
+                      : 'border-white/[0.08] bg-[#0B0E14] text-[#8E98A8] hover:text-[#F3F5F8]'
+                  }`}
+                >
+                  {st} ({statusCounts[st]})
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="relative w-full lg:w-64">
+            <Search className="w-3.5 h-3.5 text-[#6E788A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search subject, reply, ID..."
+              aria-label="Search your support tickets"
+              className="w-full pl-8 pr-7 py-1.5 text-xs bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8] placeholder:text-[#5A6475] focus:outline-none focus:border-[#14B87A]"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear ticket search"
+                className="p-0.5 text-[#8E98A8] hover:text-white absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
         </div>
 
         {loading && tickets.length === 0 ? (
@@ -255,9 +324,13 @@ export function MemberSupportPanel({ user, onNotify }: MemberSupportPanelProps) 
           <div className="p-8 text-center text-xs text-[#8E98A8]">
             No support tickets submitted yet. Use the form above whenever you need assistance.
           </div>
+        ) : filteredTickets.length === 0 ? (
+          <div className="p-8 text-center text-xs text-[#8E98A8]">
+            No tickets match your current search or status filter.
+          </div>
         ) : (
           <div className="divide-y divide-white/[0.06]">
-            {tickets.map((tkt) => (
+            {filteredTickets.map((tkt) => (
               <div key={tkt.id} className="p-4 space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
                   <div className="space-y-1 min-w-0">
@@ -274,8 +347,32 @@ export function MemberSupportPanel({ user, onNotify }: MemberSupportPanelProps) 
                         </span>
                       )}
                     </div>
-                    <p className="font-mono text-[10px] text-[#8E98A8]">
-                      {CATEGORY_LABELS[tkt.category]} · {formatFirestoreDate(tkt.createdAt)} · {tkt.id}
+                    <p className="font-mono text-[10px] text-[#8E98A8] flex items-center gap-1.5 flex-wrap">
+                      <span>{CATEGORY_LABELS[tkt.category]}</span>
+                      <span>·</span>
+                      <span>{formatFirestoreDate(tkt.createdAt)}</span>
+                      <span>·</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void copyTextSafe(tkt.id).then((ok) => {
+                            if (ok) {
+                              setCopiedId(tkt.id);
+                              window.setTimeout(() => setCopiedId(null), 1500);
+                              onNotify(`Copied ticket ID ${tkt.id}.`);
+                            }
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 hover:text-[#14B87A] cursor-pointer"
+                        title="Copy ticket reference ID"
+                      >
+                        {tkt.id}
+                        {copiedId === tkt.id ? (
+                          <Check className="w-2.5 h-2.5 text-[#14B87A]" />
+                        ) : (
+                          <Copy className="w-2.5 h-2.5" />
+                        )}
+                      </button>
                     </p>
                   </div>
 

@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   Check,
   Copy,
+  Download,
   Loader2,
   Mail,
   Search,
@@ -12,8 +13,50 @@ import {
   formatFirestoreDate,
   updateContactInquiryStatusAdmin,
 } from '../lib/firestoreStore';
+import { downloadCsv } from '../lib/csvExport';
 import { copyTextSafe } from '../lib/safeUtils';
-import type { ContactInquiryRecord, ContactInquiryStatus } from '../types';
+import type {
+  ContactInquiryRecord,
+  ContactInquiryStatus,
+  ContactInquiryTopic,
+} from '../types';
+
+const TOPIC_OPTIONS: Array<{ value: 'all' | ContactInquiryTopic; label: string }> = [
+  { value: 'all', label: 'All Topics' },
+  { value: 'sales', label: 'Sales' },
+  { value: 'support', label: 'Support' },
+  { value: 'billing', label: 'Billing' },
+  { value: 'security', label: 'Security' },
+  { value: 'partnership', label: 'Partnership' },
+  { value: 'other', label: 'Other' },
+];
+
+const INQUIRY_TEMPLATES: Array<{ id: string; label: string; build: (inq: ContactInquiryRecord) => string }> = [
+  {
+    id: 'sales',
+    label: 'Sales / Plans',
+    build: (inq) =>
+      `Hi ${inq.name},\n\nThanks for reaching out about "${inq.subject}". All MaximeFX Lifetime plans include 3 workstation seats and perpetual updates, while Monthly plans include 2 seats. Happy to recommend the best fit for your setup.\n\nBest,\nMaximeFX Support`,
+  },
+  {
+    id: 'billing',
+    label: 'Billing / VAT',
+    build: (inq) =>
+      `Hi ${inq.name},\n\nThanks for contacting billing regarding "${inq.subject}"${inq.orderRef ? ` (Ref: ${inq.orderRef})` : ''}. You can add your company name and VAT ID inside Member Dashboard -> Billing & Receipts and reprint your invoice PDF anytime.\n\nBest,\nMaximeFX Billing`,
+  },
+  {
+    id: 'support',
+    label: 'MT4/MT5 Setup',
+    build: (inq) =>
+      `Hi ${inq.name},\n\nThanks for writing in about "${inq.subject}". Please launch the interactive MT4/MT5 Setup Wizard inside your Member Dashboard -> License Keys tab to download your OS installer, allowlist WebRequest, and generate a .set preset.\n\nBest,\nMaximeFX Support`,
+  },
+  {
+    id: 'partner',
+    label: 'Partnership',
+    build: (inq) =>
+      `Hi ${inq.name},\n\nAppreciate you reaching out about partnering with MaximeFX. Share your audience details and preferred commission structure and we'll follow up shortly.\n\nBest,\nMaximeFX Team`,
+  },
+];
 
 interface AdminContactInquiriesPanelProps {
   inquiries: ContactInquiryRecord[];
@@ -31,15 +74,18 @@ export function AdminContactInquiriesPanel({
   onNotify,
 }: AdminContactInquiriesPanelProps) {
   const [statusFilter, setStatusFilter] = useState<'all' | ContactInquiryStatus>('all');
+  const [topicFilter, setTopicFilter] = useState<'all' | ContactInquiryTopic>('all');
   const [search, setSearch] = useState('');
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedTplKey, setCopiedTplKey] = useState<string | null>(null);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return inquiries.filter((inq) => {
       if (statusFilter !== 'all' && inq.status !== statusFilter) return false;
+      if (topicFilter !== 'all' && inq.topic !== topicFilter) return false;
       if (!q) return true;
       return (
         inq.name.toLowerCase().includes(q) ||
@@ -49,7 +95,7 @@ export function AdminContactInquiriesPanel({
         (inq.orderRef || '').toLowerCase().includes(q)
       );
     });
-  }, [inquiries, search, statusFilter]);
+  }, [inquiries, search, statusFilter, topicFilter]);
 
   const handleStatusChange = async (inq: ContactInquiryRecord, nextStatus: ContactInquiryStatus) => {
     setBusyId(inq.id);
@@ -87,6 +133,26 @@ export function AdminContactInquiriesPanel({
       setCopiedId(inq.id);
       window.setTimeout(() => setCopiedId(null), 1500);
     }
+  };
+
+  const handleExportCsv = () => {
+    downloadCsv(
+      `maximefx-contact-inquiries-${new Date().toISOString().slice(0, 10)}.csv`,
+      ['ID', 'Status', 'Topic', 'Name', 'Email', 'Subject', 'Order Ref', 'Created', 'Message', 'Admin Note'],
+      filtered.map((inq) => [
+        inq.id,
+        inq.status,
+        inq.topic,
+        inq.name,
+        inq.email,
+        inq.subject,
+        inq.orderRef || '',
+        formatFirestoreDate(inq.createdAt),
+        inq.message,
+        notes[inq.id] ?? inq.adminNote ?? '',
+      ]),
+    );
+    onNotify(`Exported ${filtered.length} contact inquir${filtered.length === 1 ? 'y' : 'ies'} to CSV.`);
   };
 
   if (!isFirebaseAdmin) {
@@ -135,6 +201,18 @@ export function AdminContactInquiriesPanel({
               className="pl-8 pr-3 py-1.5 text-xs bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8] placeholder:text-[#5A6475]"
             />
           </div>
+          <select
+            value={topicFilter}
+            onChange={(e) => setTopicFilter(e.target.value as 'all' | ContactInquiryTopic)}
+            aria-label="Filter inquiries by topic"
+            className="px-2.5 py-1.5 text-xs bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8]"
+          >
+            {TOPIC_OPTIONS.map((t) => (
+              <option key={t.value} value={t.value}>
+                {t.label}
+              </option>
+            ))}
+          </select>
           <div className="flex items-center gap-1 bg-[#0B0E14] p-0.5 border border-white/[0.08] rounded">
             {(['all', 'new', 'replied', 'closed'] as const).map((st) => (
               <button
@@ -151,6 +229,15 @@ export function AdminContactInquiriesPanel({
               </button>
             ))}
           </div>
+          <button
+            type="button"
+            disabled={filtered.length === 0}
+            onClick={handleExportCsv}
+            className="px-2.5 py-1.5 text-xs font-medium text-[#D6DCE6] bg-[#0B0E14] border border-white/[0.1] rounded hover:border-[#14B87A] inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5 text-[#14B87A]" />
+            Export CSV ({filtered.length})
+          </button>
         </div>
       </div>
 
@@ -217,6 +304,41 @@ export function AdminContactInquiriesPanel({
               <p className="text-[#D6DCE6] leading-relaxed bg-[#0B0E14] border border-white/[0.06] rounded-md p-3 whitespace-pre-wrap">
                 {inq.message}
               </p>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-mono text-[9px] uppercase tracking-wider text-[#6E788A] mr-1">
+                  Copy Reply Template:
+                </span>
+                {INQUIRY_TEMPLATES.map((tpl) => {
+                  const k = `${inq.id}-${tpl.id}`;
+                  const copied = copiedTplKey === k;
+                  return (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => {
+                        void copyTextSafe(tpl.build(inq)).then((ok) => {
+                          if (ok) {
+                            setCopiedTplKey(k);
+                            setNotes((prev) => ({
+                              ...prev,
+                              [inq.id]:
+                                prev[inq.id]?.trim() ||
+                                `Copied "${tpl.label}" reply template for ${inq.email}.`,
+                            }));
+                            onNotify(`Copied "${tpl.label}" reply template to clipboard.`);
+                            window.setTimeout(() => setCopiedTplKey(null), 1600);
+                          }
+                        });
+                      }}
+                      className="px-2 py-0.5 text-[10px] font-medium text-[#A5AEBD] bg-[#0B0E14] border border-white/[0.08] rounded hover:border-[#14B87A]/50 hover:text-[#14B87A] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {copied ? <Check className="w-2.5 h-2.5 text-[#14B87A]" /> : <Copy className="w-2.5 h-2.5" />}
+                      {copied ? 'Copied' : tpl.label}
+                    </button>
+                  );
+                })}
+              </div>
 
               <div className="flex flex-col sm:flex-row sm:items-center gap-2">
                 <input

@@ -82,9 +82,13 @@ export async function fetchCheckoutConfig(): Promise<{
   stripePublishableKey?: string;
   stripeElementsEnabled?: boolean;
   stripeWebhookConfigured?: boolean;
+  paypalConfigured?: boolean;
+  paypalEnv?: 'sandbox' | 'production';
+  paypalWebhookConfigured?: boolean;
   plaidConfigured?: boolean;
   plaidEnv?: 'sandbox' | 'production';
   googlePayConfigured?: boolean;
+  googlePayMisconfigured?: boolean;
   googlePayMerchantId?: string;
   googlePayMerchantName?: string;
   googlePayEnv?: 'TEST' | 'PRODUCTION';
@@ -116,6 +120,9 @@ export async function fetchCheckoutConfig(): Promise<{
       stripePublishableKey: '',
       stripeElementsEnabled: false,
       stripeWebhookConfigured: false,
+      paypalConfigured: false,
+      paypalEnv: 'sandbox',
+      paypalWebhookConfigured: false,
       plaidConfigured: false,
       plaidEnv: 'sandbox',
       googlePayConfigured: false,
@@ -138,6 +145,9 @@ export async function fetchCheckoutConfig(): Promise<{
     whopWebhookConfigured: boolean;
     stripeConfigured: boolean;
     stripeWebhookConfigured?: boolean;
+    paypalConfigured?: boolean;
+    paypalEnv?: 'sandbox' | 'production';
+    paypalWebhookConfigured?: boolean;
     plaidConfigured?: boolean;
     plaidEnv?: 'sandbox' | 'production';
     googlePayConfigured?: boolean;
@@ -405,9 +415,157 @@ export async function requestStarterLicense(): Promise<IssuedLicensePayload> {
   return data.license;
 }
 
+export async function requestVerifyLicenseSignature(params: {
+  productId: string;
+  licenseKey: string;
+  keySignature: string;
+  planType: 'starter_trial' | 'monthly' | 'lifetime';
+}): Promise<{
+  valid: boolean;
+  algorithm: string;
+  fingerprint: string;
+  verifiedAt: string;
+}> {
+  const res = await fetchAuthed('/api/licenses/verify-signature', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<{
+    valid?: boolean;
+    algorithm?: string;
+    fingerprint?: string;
+    verifiedAt?: string;
+    error?: string;
+  }>(res, 'Failed to verify license signature.');
+  if (!res.ok || typeof data.valid !== 'boolean') {
+    throw new Error(data.error || 'Failed to verify license signature.');
+  }
+  return {
+    valid: data.valid,
+    algorithm: data.algorithm || 'HMAC-SHA256',
+    fingerprint: data.fingerprint || '',
+    verifiedAt: data.verifiedAt || new Date().toISOString(),
+  };
+}
+
+export interface PublicLicenseVerifyResult {
+  validFormat: boolean;
+  found: boolean;
+  maskedKey: string;
+  status: 'active' | 'expired' | 'revoked' | 'issued' | 'not_found' | 'invalid_format';
+  productName?: string;
+  planType?: 'starter_trial' | 'monthly' | 'lifetime';
+  seatLimit?: number;
+  expiresAt?: string;
+  signatureChecked: boolean;
+  signatureValid: boolean;
+  checkedAt: string;
+}
+
+export async function publicVerifyLicenseKey(params: {
+  licenseKey: string;
+  keySignature?: string;
+}): Promise<PublicLicenseVerifyResult> {
+  const res = await fetch('/api/licenses/public-verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<Partial<PublicLicenseVerifyResult> & { error?: string }>(
+    res,
+    'Unable to verify license key right now.',
+  );
+  if (!res.ok || typeof data.validFormat !== 'boolean') {
+    throw new Error(data.error || 'Unable to verify license key right now.');
+  }
+  return {
+    validFormat: data.validFormat,
+    found: Boolean(data.found),
+    maskedKey: data.maskedKey || 'INVALID',
+    status: data.status || 'not_found',
+    productName: data.productName,
+    planType: data.planType,
+    seatLimit: data.seatLimit,
+    expiresAt: data.expiresAt,
+    signatureChecked: Boolean(data.signatureChecked),
+    signatureValid: Boolean(data.signatureValid),
+    checkedAt: data.checkedAt || new Date().toISOString(),
+  };
+}
+
+export async function createStripeBillingPortalSession(): Promise<{ url: string }> {
+  const res = await fetchAuthed('/api/checkout/stripe-billing-portal', {
+    method: 'POST',
+  });
+  const data = await parseJsonSafe<{ url?: string; error?: string }>(
+    res,
+    'Unable to open Stripe Billing Portal.',
+  );
+  if (!res.ok || !data.url) {
+    throw new Error(data.error || 'Unable to open Stripe Billing Portal.');
+  }
+  return { url: data.url };
+}
+
+export interface StripeSubscriptionSummary {
+  id: string;
+  status: string;
+  currentPeriodEnd: string | null;
+  cancelAtPeriodEnd: boolean;
+  amountCents: number;
+  currency: string;
+  interval: string;
+  productLabel: string;
+}
+
+export interface StripeInvoiceSummary {
+  id: string;
+  number: string;
+  status: string;
+  amountDueCents: number;
+  amountPaidCents: number;
+  currency: string;
+  createdAt: string | null;
+  attemptCount: number;
+  invoicePdf: string | null;
+  hostedInvoiceUrl: string | null;
+  description: string;
+}
+
+export interface StripeBillingSummaryResponse {
+  enabled: boolean;
+  subscriptions: StripeSubscriptionSummary[];
+  invoices: StripeInvoiceSummary[];
+  hasPaymentFailure: boolean;
+  pastDueCount: number;
+  openInvoiceCount: number;
+}
+
+export async function fetchStripeBillingSummary(): Promise<StripeBillingSummaryResponse> {
+  const res = await fetchAuthed('/api/checkout/stripe-billing-summary');
+  const data = await parseJsonSafe<Partial<StripeBillingSummaryResponse> & { error?: string }>(
+    res,
+    'Unable to load Stripe billing summary.',
+  );
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to load Stripe billing summary.');
+  }
+  return {
+    enabled: Boolean(data.enabled),
+    subscriptions: Array.isArray(data.subscriptions) ? data.subscriptions : [],
+    invoices: Array.isArray(data.invoices) ? data.invoices : [],
+    hasPaymentFailure: Boolean(data.hasPaymentFailure),
+    pastDueCount: typeof data.pastDueCount === 'number' ? data.pastDueCount : 0,
+    openInvoiceCount: typeof data.openInvoiceCount === 'number' ? data.openInvoiceCount : 0,
+  };
+}
+
 export async function requestRotateLicense(params: {
   productId: string;
   licenseId: string;
+  currentLicenseKey: string;
+  currentKeySignature: string;
+  planType: 'starter_trial' | 'monthly' | 'lifetime';
 }): Promise<{ licenseKey: string; keySignature: string }> {
   const res = await fetchAuthed('/api/licenses/rotate', {
     method: 'POST',
@@ -660,7 +818,7 @@ export interface ServerFulfillmentRecord {
     productIds: string[];
     totalCents: number;
     currency: 'USD';
-    paymentMethod: 'whop' | 'stripe' | 'sandbox_card';
+    paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay' | 'paypal';
     paymentStatus: 'paid';
     receiptRef: string;
     billingName: string;
@@ -753,7 +911,7 @@ export async function confirmSandboxCheckout(params: {
     productIds: string[];
     totalCents: number;
     currency: 'USD';
-    paymentMethod: 'whop' | 'stripe' | 'sandbox_card';
+    paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay' | 'paypal';
     paymentStatus: 'paid';
     receiptRef: string;
     billingName: string;
@@ -778,7 +936,7 @@ export async function confirmSandboxCheckout(params: {
       productIds: string[];
       totalCents: number;
       currency: 'USD';
-      paymentMethod: 'whop' | 'stripe' | 'sandbox_card';
+      paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay' | 'paypal';
       paymentStatus: 'paid';
       receiptRef: string;
       billingName: string;
@@ -797,7 +955,7 @@ export interface VerifiedCheckoutPayload {
     productIds: string[];
     totalCents: number;
     currency: 'USD';
-    paymentMethod: 'whop' | 'stripe' | 'sandbox_card';
+    paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay' | 'paypal';
     paymentStatus: 'paid';
     receiptRef: string;
     billingName: string;
@@ -805,8 +963,107 @@ export interface VerifiedCheckoutPayload {
   };
   licenses?: IssuedLicensePayload[];
   eventType?: string;
+  emailDelivery?: EmailDeliveryStatus;
   pending?: boolean;
   error?: string;
+}
+
+export interface EmailDeliveryStatus {
+  status: 'sent' | 'already_sent' | 'skipped_unconfigured' | 'failed';
+  recipient: string;
+  sentAt?: string;
+  messageId?: string;
+  error?: string;
+}
+
+export async function createPayPalCheckoutOrder(params: {
+  items: CartItem[];
+  promoCode?: string;
+  referralCode?: string;
+}): Promise<{
+  orderId: string;
+  approvalUrl: string;
+  amountCents: number;
+  env: 'sandbox' | 'production';
+}> {
+  const res = await fetchAuthed('/api/checkout/paypal-create-order', {
+    method: 'POST',
+    body: JSON.stringify({
+      items: params.items,
+      ...(params.promoCode ? { promoCode: params.promoCode } : {}),
+      ...(params.referralCode ? { referralCode: params.referralCode } : {}),
+    }),
+  });
+  const data = await parseJsonSafe<{
+    orderId?: string;
+    approvalUrl?: string;
+    amountCents?: number;
+    env?: 'sandbox' | 'production';
+    error?: string;
+  }>(res, 'Unable to initialize PayPal checkout.');
+  if (!res.ok || !data.orderId || !data.approvalUrl) {
+    throw new Error(data?.error || 'Unable to initialize PayPal checkout.');
+  }
+  return {
+    orderId: data.orderId,
+    approvalUrl: data.approvalUrl,
+    amountCents: data.amountCents || 0,
+    env: data.env || 'sandbox',
+  };
+}
+
+export async function capturePayPalCheckoutOrder(params: {
+  orderId: string;
+}): Promise<{
+  order: {
+    id: string;
+    ownerId: string;
+    itemsSummary: string;
+    productIds: string[];
+    totalCents: number;
+    currency: 'USD';
+    paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay' | 'paypal';
+    paymentStatus: 'paid';
+    receiptRef: string;
+    billingName: string;
+    last4: string;
+  };
+  licenses: IssuedLicensePayload[];
+  eventType: string;
+  duplicate?: boolean;
+}> {
+  const res = await fetchAuthed('/api/checkout/paypal-capture-order', {
+    method: 'POST',
+    body: JSON.stringify({ orderId: params.orderId }),
+  });
+  const data = await parseJsonSafe<{
+    order?: {
+      id: string;
+      ownerId: string;
+      itemsSummary: string;
+      productIds: string[];
+      totalCents: number;
+      currency: 'USD';
+      paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay' | 'paypal';
+      paymentStatus: 'paid';
+      receiptRef: string;
+      billingName: string;
+      last4: string;
+    };
+    licenses?: IssuedLicensePayload[];
+    eventType?: string;
+    duplicate?: boolean;
+    error?: string;
+  }>(res, 'Unable to capture PayPal payment.');
+  if (!res.ok || !data.order || !data.licenses) {
+    throw new Error(data?.error || 'Unable to capture PayPal payment.');
+  }
+  return {
+    order: data.order,
+    licenses: data.licenses,
+    eventType: data.eventType || 'paypal.order.captured',
+    duplicate: data.duplicate,
+  };
 }
 
 export async function verifyWhopCheckout(params: { ref: string }): Promise<VerifiedCheckoutPayload> {
@@ -821,10 +1078,113 @@ export async function verifyWhopCheckout(params: { ref: string }): Promise<Verif
   return data;
 }
 
+export interface SavedStripeCard {
+  id: string;
+  brand: string;
+  last4: string;
+  expMonth: number;
+  expYear: number;
+}
+
+export async function fetchStripeSavedPaymentMethods(): Promise<{
+  enabled: boolean;
+  paymentMethods: SavedStripeCard[];
+}> {
+  const res = await fetchAuthed('/api/checkout/stripe-payment-methods');
+  const data = await parseJsonSafe<{
+    enabled?: boolean;
+    paymentMethods?: SavedStripeCard[];
+    error?: string;
+  }>(res, 'Unable to load saved cards.');
+  if (!res.ok) {
+    throw new Error(data?.error || 'Unable to load saved cards.');
+  }
+  return {
+    enabled: Boolean(data.enabled),
+    paymentMethods: Array.isArray(data.paymentMethods) ? data.paymentMethods : [],
+  };
+}
+
+export async function deleteStripeSavedPaymentMethod(id: string): Promise<void> {
+  const res = await fetchAuthed(`/api/checkout/stripe-payment-methods/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  const data = await parseJsonSafe<{ ok?: boolean; error?: string }>(
+    res,
+    'Unable to remove saved card.',
+  );
+  if (!res.ok) {
+    throw new Error(data?.error || 'Unable to remove saved card.');
+  }
+}
+
+export async function chargeStripeSavedPaymentMethod(params: {
+  items: CartItem[];
+  paymentMethodId: string;
+  promoCode?: string;
+  referralCode?: string;
+  billingName?: string;
+}): Promise<
+  | {
+      requiresAction: true;
+      clientSecret: string;
+      paymentIntentId: string;
+      amountCents: number;
+      publishableKey: string;
+    }
+  | {
+      requiresAction: false;
+      order: NonNullable<VerifiedCheckoutPayload['order']>;
+      licenses: IssuedLicensePayload[];
+    }
+> {
+  const res = await fetchAuthed('/api/checkout/stripe-charge-saved', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonSafe<{
+    requiresAction?: boolean;
+    clientSecret?: string;
+    paymentIntentId?: string;
+    amountCents?: number;
+    publishableKey?: string;
+    order?: VerifiedCheckoutPayload['order'];
+    licenses?: IssuedLicensePayload[];
+    error?: string;
+  }>(res, 'Unable to charge saved card.');
+  if (!res.ok) {
+    throw new Error(data?.error || 'Unable to charge saved card.');
+  }
+  if (
+    data.requiresAction &&
+    data.clientSecret &&
+    data.paymentIntentId &&
+    data.publishableKey &&
+    typeof data.amountCents === 'number'
+  ) {
+    return {
+      requiresAction: true,
+      clientSecret: data.clientSecret,
+      paymentIntentId: data.paymentIntentId,
+      amountCents: data.amountCents,
+      publishableKey: data.publishableKey,
+    };
+  }
+  if (!data.order || !data.licenses) {
+    throw new Error(data?.error || 'Payment completed without order confirmation.');
+  }
+  return {
+    requiresAction: false,
+    order: data.order,
+    licenses: data.licenses,
+  };
+}
+
 export async function createStripePaymentIntent(params: {
   items: CartItem[];
   promoCode?: string;
   referralCode?: string;
+  saveCard?: boolean;
 }): Promise<{
   clientSecret: string;
   paymentIntentId: string;
@@ -892,6 +1252,7 @@ export async function verifyStripeCheckout(params: { sessionId: string }): Promi
   order: NonNullable<VerifiedCheckoutPayload['order']>;
   licenses: IssuedLicensePayload[];
   eventType?: string;
+  emailDelivery?: EmailDeliveryStatus;
 }> {
   const res = await fetchAuthed('/api/checkout/verify-stripe', {
     method: 'POST',
@@ -905,7 +1266,25 @@ export async function verifyStripeCheckout(params: { sessionId: string }): Promi
     order: data.order,
     licenses: data.licenses,
     eventType: data.eventType,
+    emailDelivery: data.emailDelivery,
   };
+}
+
+export async function resendLicenseEmail(params: {
+  externalRef: string;
+}): Promise<{ emailDelivery: EmailDeliveryStatus }> {
+  const res = await fetchAuthed('/api/orders/resend-license-email', {
+    method: 'POST',
+    body: JSON.stringify({ externalRef: params.externalRef }),
+  });
+  const data = await parseJsonSafe<{ emailDelivery?: EmailDeliveryStatus; error?: string }>(
+    res,
+    'Unable to resend license key email.',
+  );
+  if (!res.ok || !data.emailDelivery) {
+    throw new Error(data?.error || 'Unable to resend license key email.');
+  }
+  return { emailDelivery: data.emailDelivery };
 }
 
 export async function downloadSoftwarePackage(params: {
@@ -1013,10 +1392,15 @@ export interface AdminOverviewSnapshot {
     stripeConfigured: boolean;
     whopWebhookConfigured: boolean;
     stripeWebhookConfigured: boolean;
+    paypalConfigured?: boolean;
+    paypalEnv?: 'sandbox' | 'production';
+    paypalWebhookConfigured?: boolean;
     plaidConfigured?: boolean;
     plaidEnv?: 'sandbox' | 'production';
     googlePayConfigured?: boolean;
+    googlePayMisconfigured?: boolean;
     googlePayEnv?: 'TEST' | 'PRODUCTION';
+    configWarnings?: { key: string; message: string }[];
     firebaseAdminReady: boolean;
     firebaseServiceAccountConfigured?: boolean;
     firebaseProjectMatchesClient?: boolean;
@@ -1026,6 +1410,7 @@ export interface AdminOverviewSnapshot {
     firestoreDegraded?: boolean;
     firestoreDatabaseId?: string;
     adminPasscodeConfigured: boolean;
+    emailConfigured?: boolean;
     isProduction: boolean;
     nodeVersion: string;
     uptimeSeconds: number;
@@ -1529,7 +1914,7 @@ export interface AdminFulfillmentRecord {
     productIds: string[];
     totalCents: number;
     currency: 'USD';
-    paymentMethod: 'whop' | 'stripe' | 'sandbox_card';
+    paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay' | 'paypal';
     paymentStatus: 'paid' | 'refunded';
     receiptRef: string;
     billingName: string;
@@ -1681,12 +2066,42 @@ export interface PromoCodeAdminRecord {
 }
 
 export interface ProviderHealthCheck {
-  provider: 'whop' | 'stripe' | 'plaid' | 'google_pay' | 'firebase';
+  provider: 'whop' | 'stripe' | 'paypal' | 'plaid' | 'google_pay' | 'firebase';
   configured: boolean;
   ok: boolean;
   latencyMs: number;
   mode: string;
   detail: string;
+}
+
+export async function fetchPayPalHealth(): Promise<{
+  configured: boolean;
+  ok: boolean;
+  environment: 'sandbox' | 'production';
+  apiBase: string;
+  webhookConfigured: boolean;
+  latencyMs: number;
+  detail: string;
+}> {
+  const res = await fetch(apiUrl('/api/checkout/paypal-health'), { cache: 'no-store' });
+  const data = await parseJsonSafe<{
+    configured?: boolean;
+    ok?: boolean;
+    environment?: 'sandbox' | 'production';
+    apiBase?: string;
+    webhookConfigured?: boolean;
+    latencyMs?: number;
+    detail?: string;
+  }>(res, 'Unable to check PayPal health.');
+  return {
+    configured: Boolean(data.configured),
+    ok: Boolean(data.ok),
+    environment: data.environment || 'sandbox',
+    apiBase: data.apiBase || 'https://api-m.sandbox.paypal.com',
+    webhookConfigured: Boolean(data.webhookConfigured),
+    latencyMs: Number(data.latencyMs) || 0,
+    detail: data.detail || 'PayPal health status unavailable.',
+  };
 }
 
 export async function validateCheckoutPromo(params: {
@@ -1787,6 +2202,34 @@ export async function saveAdminPromo(
     throw new Error(data.error || 'Unable to save promo code.');
   }
   return { ok: true, promo: data.promo };
+}
+
+export async function createBulkAdminPromos(
+  adminToken: string | null,
+  input: {
+    prefix: string;
+    count: number;
+    discountType: 'percent' | 'fixed_cents';
+    discountValue: number;
+    label?: string;
+    maxRedemptions?: number;
+    expiresAt?: string;
+  },
+): Promise<{ ok: boolean; count: number; promos: PromoCodeAdminRecord[] }> {
+  const res = await fetchAdminAuthed('/api/admin/promos/bulk', adminToken, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    count?: number;
+    promos?: PromoCodeAdminRecord[];
+    error?: string;
+  }>(res, 'Unable to generate bulk promo codes.');
+  if (!res.ok || !Array.isArray(data.promos)) {
+    throw new Error(data.error || 'Unable to generate bulk promo codes.');
+  }
+  return { ok: true, count: data.count ?? data.promos.length, promos: data.promos };
 }
 
 export async function deleteAdminPromo(

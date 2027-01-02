@@ -118,6 +118,7 @@ export function IndicatorsLibrarySection({
   const [galleryZoomed, setGalleryZoomed] = useState(false);
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [compareOpen, setCompareOpen] = useState(false);
+  const [compareDiffOnly, setCompareDiffOnly] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [downloadedIds, setDownloadedIds] = useState<Record<string, boolean>>({});
   const [errorById, setErrorById] = useState<Record<string, string>>({});
@@ -1103,17 +1104,56 @@ export function IndicatorsLibrarySection({
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-5xl max-h-[88vh] overflow-y-auto bg-[#111620] border border-white/[0.12] rounded-xl shadow-2xl"
           >
-            <div className="flex items-center justify-between gap-4 px-5 py-4 border-b border-white/[0.08]">
+            <div className="flex items-center justify-between gap-4 px-5 py-4 border-b border-white/[0.08] flex-wrap">
               <h3 className="text-base font-semibold text-[#F3F5F8] inline-flex items-center gap-2">
                 <GitCompare className="w-4 h-4 text-[#14B87A]" />
                 MT4 Indicator Comparison ({comparedItems.length})
               </h3>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-3 flex-wrap">
+                {comparedItems.length > 1 && (
+                  <label className="inline-flex items-center gap-1.5 text-xs text-[#A5AEBD] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={compareDiffOnly}
+                      onChange={(e) => setCompareDiffOnly(e.target.checked)}
+                      className="accent-[#14B87A]"
+                    />
+                    Differences only
+                  </label>
+                )}
+                {(() => {
+                  const unowned = comparedItems.filter((it) => !licensedByProductId.has(it.id));
+                  if (unowned.length < 2) return null;
+                  const totalUnownedCents = unowned.reduce((sum, it) => sum + it.priceCents, 0);
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        for (const it of unowned) {
+                          onAddToCart({
+                            productId: it.id,
+                            planType: 'lifetime',
+                            platform: 'windows',
+                          });
+                        }
+                        setCompareOpen(false);
+                        onNotify?.(
+                          `Added ${unowned.length} indicators to cart (${formatCents(totalUnownedCents)}).`,
+                        );
+                      }}
+                      className="px-3 py-1.5 text-xs font-semibold text-[#06140E] bg-[#14B87A] hover:bg-[#10A36C] rounded inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <ShoppingBag className="w-3.5 h-3.5" />
+                      Add All {unowned.length} · {formatCents(totalUnownedCents)}
+                    </button>
+                  );
+                })()}
                 <button
                   type="button"
                   onClick={() => {
                     setCompareIds([]);
                     setCompareOpen(false);
+                    setCompareDiffOnly(false);
                   }}
                   className="text-xs text-[#8E98A8] hover:text-[#F3F5F8]"
                 >
@@ -1163,38 +1203,56 @@ export function IndicatorsLibrarySection({
                       </td>
                     ))}
                   </tr>
-                  <tr>
-                    <td className="py-3 pr-4 text-[#8E98A8]">Category</td>
-                    {comparedItems.map((it) => (
-                      <td key={it.id} className="py-3 px-3 font-medium text-[#D6DCE6]">
-                        {it.category}
-                      </td>
-                    ))}
-                  </tr>
-                  <tr>
-                    <td className="py-3 pr-4 text-[#8E98A8]">Price</td>
-                    {comparedItems.map((it) => (
-                      <td key={it.id} className="py-3 px-3 font-mono tabular-nums font-semibold text-[#14B87A]">
-                        {licensedByProductId.has(it.id) ? 'Licensed' : formatCents(it.priceCents)}
-                      </td>
-                    ))}
-                  </tr>
-                  <tr>
-                    <td className="py-3 pr-4 text-[#8E98A8]">Archive File</td>
-                    {comparedItems.map((it) => (
-                      <td key={it.id} className="py-3 px-3 font-mono text-[11px] text-[#A5AEBD]">
-                        {it.fileName}
-                      </td>
-                    ))}
-                  </tr>
-                  <tr>
-                    <td className="py-3 pr-4 text-[#8E98A8]">Release Date</td>
-                    {comparedItems.map((it) => (
-                      <td key={it.id} className="py-3 px-3 font-mono text-[#A5AEBD]">
-                        {it.date || '—'}
-                      </td>
-                    ))}
-                  </tr>
+                  {(!compareDiffOnly ||
+                    new Set(comparedItems.map((it) => it.category)).size > 1 ||
+                    comparedItems.length < 2) && (
+                    <tr>
+                      <td className="py-3 pr-4 text-[#8E98A8]">Category</td>
+                      {comparedItems.map((it) => (
+                        <td key={it.id} className="py-3 px-3 font-medium text-[#D6DCE6]">
+                          {it.category}
+                        </td>
+                      ))}
+                    </tr>
+                  )}
+                  {(!compareDiffOnly ||
+                    new Set(
+                      comparedItems.map((it) =>
+                        licensedByProductId.has(it.id) ? 'licensed' : String(it.priceCents),
+                      ),
+                    ).size > 1 ||
+                    comparedItems.length < 2) && (
+                    <tr>
+                      <td className="py-3 pr-4 text-[#8E98A8]">Price</td>
+                      {comparedItems.map((it) => (
+                        <td key={it.id} className="py-3 px-3 font-mono tabular-nums font-semibold text-[#14B87A]">
+                          {licensedByProductId.has(it.id) ? 'Licensed' : formatCents(it.priceCents)}
+                        </td>
+                      ))}
+                    </tr>
+                  )}
+                  {!compareDiffOnly && (
+                    <tr>
+                      <td className="py-3 pr-4 text-[#8E98A8]">Archive File</td>
+                      {comparedItems.map((it) => (
+                        <td key={it.id} className="py-3 px-3 font-mono text-[11px] text-[#A5AEBD]">
+                          {it.fileName}
+                        </td>
+                      ))}
+                    </tr>
+                  )}
+                  {(!compareDiffOnly ||
+                    new Set(comparedItems.map((it) => it.date || '—')).size > 1 ||
+                    comparedItems.length < 2) && (
+                    <tr>
+                      <td className="py-3 pr-4 text-[#8E98A8]">Release Date</td>
+                      {comparedItems.map((it) => (
+                        <td key={it.id} className="py-3 px-3 font-mono text-[#A5AEBD]">
+                          {it.date || '—'}
+                        </td>
+                      ))}
+                    </tr>
+                  )}
                   <tr>
                     <td className="py-3 pr-4 text-[#8E98A8]">Overview</td>
                     {comparedItems.map((it) => (

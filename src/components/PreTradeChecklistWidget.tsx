@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react';
-import { CheckSquare, Lock, RotateCcw, ShieldAlert, Square } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { CheckSquare, Cloud, Loader2, Lock, RotateCcw, ShieldAlert, Square } from 'lucide-react';
+import { updateMemberPreTradeChecklist } from '../lib/firestoreStore';
+import type { PreTradeChecklistConfig } from '../types';
 
 interface ChecklistItem {
   id: string;
@@ -54,9 +56,52 @@ function loadState(storageKey: string): LockoutState {
   }
 }
 
-export function PreTradeChecklistWidget({ uid }: { uid: string }) {
+function normalizeState(raw?: Partial<LockoutState> | null): LockoutState {
+  const today = todayKey();
+  const sameDay = raw?.dayKey === today;
+  return {
+    dayKey: today,
+    checkedIds: sameDay && Array.isArray(raw?.checkedIds) ? raw.checkedIds : [],
+    dailyLossLimitUsd:
+      typeof raw?.dailyLossLimitUsd === 'number' && raw.dailyLossLimitUsd >= 50
+        ? raw.dailyLossLimitUsd
+        : 500,
+    realizedLossTodayUsd:
+      sameDay && typeof raw?.realizedLossTodayUsd === 'number' && raw.realizedLossTodayUsd >= 0
+        ? raw.realizedLossTodayUsd
+        : 0,
+  };
+}
+
+export function PreTradeChecklistWidget({
+  uid,
+  initialState,
+}: {
+  uid: string;
+  initialState?: PreTradeChecklistConfig;
+}) {
   const storageKey = `maximefx_pretrade_${uid}`;
-  const [state, setState] = useState<LockoutState>(() => loadState(storageKey));
+  const [state, setState] = useState<LockoutState>(() =>
+    initialState ? normalizeState(initialState) : loadState(storageKey),
+  );
+  const [syncState, setSyncState] = useState<'idle' | 'saving' | 'saved' | 'error'>(
+    initialState ? 'saved' : 'idle',
+  );
+  const hydratedFromRemoteRef = useRef(Boolean(initialState));
+  const lastSavedJsonRef = useRef<string>(
+    initialState ? JSON.stringify(normalizeState(initialState)) : '',
+  );
+  const skipNextSaveRef = useRef(true);
+
+  useEffect(() => {
+    if (!initialState || hydratedFromRemoteRef.current) return;
+    const normalized = normalizeState(initialState);
+    hydratedFromRemoteRef.current = true;
+    lastSavedJsonRef.current = JSON.stringify(normalized);
+    skipNextSaveRef.current = true;
+    setState(normalized);
+    setSyncState('saved');
+  }, [initialState]);
 
   useEffect(() => {
     try {
@@ -65,6 +110,27 @@ export function PreTradeChecklistWidget({ uid }: { uid: string }) {
       // Ignore storage errors
     }
   }, [storageKey, state]);
+
+  useEffect(() => {
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      return;
+    }
+    const serialized = JSON.stringify(state);
+    if (serialized === lastSavedJsonRef.current) return;
+    setSyncState('saving');
+    const timer = window.setTimeout(() => {
+      void updateMemberPreTradeChecklist(uid, state)
+        .then(() => {
+          lastSavedJsonRef.current = serialized;
+          setSyncState('saved');
+        })
+        .catch(() => {
+          setSyncState('error');
+        });
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [uid, state]);
 
   const toggleItem = (id: string) => {
     setState((prev) => ({
@@ -76,12 +142,21 @@ export function PreTradeChecklistWidget({ uid }: { uid: string }) {
   };
 
   const resetDay = () => {
-    setState((prev) => ({
-      ...prev,
+    const next: LockoutState = {
       dayKey: todayKey(),
       checkedIds: [],
+      dailyLossLimitUsd: state.dailyLossLimitUsd,
       realizedLossTodayUsd: 0,
-    }));
+    };
+    setState(next);
+    setSyncState('saving');
+    const serialized = JSON.stringify(next);
+    void updateMemberPreTradeChecklist(uid, next)
+      .then(() => {
+        lastSavedJsonRef.current = serialized;
+        setSyncState('saved');
+      })
+      .catch(() => setSyncState('error'));
   };
 
   const allChecked = state.checkedIds.length === DEFAULT_ITEMS.length;
@@ -103,8 +178,25 @@ export function PreTradeChecklistWidget({ uid }: { uid: string }) {
             )}
             Pre-Trade Checklist &amp; Daily Loss Lockout
           </h2>
-          <p className="text-[11px] text-[#8E98A8] mt-0.5">
-            Resets automatically each UTC trading day ({state.dayKey}). Saved locally on this device.
+          <p className="text-[11px] text-[#8E98A8] mt-0.5 flex items-center gap-2 flex-wrap">
+            <span>Resets automatically each UTC trading day ({state.dayKey}).</span>
+            {syncState === 'saving' && (
+              <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[#D99B26]">
+                <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                Syncing…
+              </span>
+            )}
+            {syncState === 'saved' && (
+              <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[#14B87A]">
+                <Cloud className="w-2.5 h-2.5" />
+                Synced to account
+              </span>
+            )}
+            {syncState === 'error' && (
+              <span className="font-mono text-[10px] text-[#E05260]">
+                Local only (sync retry pending)
+              </span>
+            )}
           </p>
         </div>
         <button

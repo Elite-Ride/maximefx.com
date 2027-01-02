@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { Building2, Check, Copy, CreditCard, FileText, Gift, Landmark, Lock, ShieldCheck, Smartphone, Sparkles, Tag, Trash2, X } from 'lucide-react';
+import { Building2, Check, Copy, CreditCard, Download, ExternalLink, FileText, Gift, Landmark, Loader2, Lock, QrCode, ShieldCheck, Smartphone, Sparkles, Tag, Terminal, Trash2, Wallet, X } from 'lucide-react';
 import {
   SOFTWARE_CATALOG,
   type PlatformKey,
@@ -8,18 +8,25 @@ import {
 import { INDICATOR_LIBRARY, findAnyProductById } from '../shared/indicators';
 import { useCurrency } from '../lib/currency';
 import {
+  capturePayPalCheckoutOrder,
+  chargeStripeSavedPaymentMethod,
   confirmSandboxCheckout,
   createCheckoutSession,
   createManualBankOrder,
+  createPayPalCheckoutOrder,
   createStripePaymentIntent,
+  deleteStripeSavedPaymentMethod,
+  downloadSoftwarePackage,
   fetchCheckoutConfig,
   fetchMyBankOrders,
+  fetchStripeSavedPaymentMethods,
   submitCartRecoveryReminder,
   validateCheckoutPromo,
   validateCheckoutReferral,
   type BankOrderRecord,
   type PromoValidationResult,
   type ReferralValidationResult,
+  type SavedStripeCard,
   type VerifiedCheckoutPayload,
 } from '../lib/api';
 import { auth, isRunningInIframe } from '../lib/firebase';
@@ -41,6 +48,8 @@ import type {
 } from '../types';
 import { PlaidAchCheckout } from './PlaidAchCheckout';
 import { GooglePayCheckoutWidget } from './GooglePayPortal';
+import { PaymentQrModal } from './PaymentQrModal';
+import { TerminalSetupWizardModal } from './TerminalSetupWizardModal';
 
 interface CartCheckoutDrawerProps {
   open: boolean;
@@ -81,7 +90,7 @@ export function CartCheckoutDrawer({
 }: CartCheckoutDrawerProps) {
   const { currency, formatCents, formatUsdExact } = useCurrency();
   const [step, setStep] = useState<'cart' | 'payment' | 'stripe_elements' | '3ds' | 'confirmed'>('cart');
-  const [selectedMethod, setSelectedMethod] = useState<'card' | 'google_pay' | 'plaid_ach' | 'manual_bank'>('card');
+  const [selectedMethod, setSelectedMethod] = useState<'card' | 'paypal' | 'google_pay' | 'plaid_ach' | 'manual_bank'>('card');
   const [gatewayMode, setGatewayMode] = useState<'whop' | 'stripe' | 'sandbox'>('sandbox');
   const [stripeConfigured, setStripeConfigured] = useState(false);
   const [stripePublishableKey, setStripePublishableKey] = useState('');
@@ -93,12 +102,26 @@ export function CartCheckoutDrawer({
     publishableKey: string;
   } | null>(null);
   const [stripeElementsBusy, setStripeElementsBusy] = useState(false);
+  const [savedCards, setSavedCards] = useState<SavedStripeCard[]>([]);
+  const [savedCardsLoading, setSavedCardsLoading] = useState(false);
+  const [chargingCardId, setChargingCardId] = useState<string | null>(null);
+  const [deletingCardId, setDeletingCardId] = useState<string | null>(null);
+  const [saveCardForFuture, setSaveCardForFuture] = useState(true);
   const [plaidConfigured, setPlaidConfigured] = useState(false);
   const [plaidEnv, setPlaidEnv] = useState<'sandbox' | 'production'>('sandbox');
   const [googlePayConfigured, setGooglePayConfigured] = useState(false);
   const [googlePayEnv, setGooglePayEnv] = useState<'TEST' | 'PRODUCTION'>('TEST');
   const [googlePayMerchantId, setGooglePayMerchantId] = useState('');
   const [googlePayMerchantName, setGooglePayMerchantName] = useState('MaximeFX Trading Systems');
+  const [paypalConfigured, setPaypalConfigured] = useState(false);
+  const [paypalEnv, setPaypalEnv] = useState<'sandbox' | 'production'>('sandbox');
+  const [paypalBusy, setPaypalBusy] = useState(false);
+  const [pendingPayPalOrder, setPendingPayPalOrder] = useState<{
+    orderId: string;
+    approvalUrl: string;
+    amountCents: number;
+    env: 'sandbox' | 'production';
+  } | null>(null);
   const [apiOffline, setApiOffline] = useState(false);
   const [whopEnvironment, setWhopEnvironment] = useState<'sandbox' | 'production'>('sandbox');
   const [checkoutToken, setCheckoutToken] = useState<string>('');
@@ -125,6 +148,9 @@ export function CartCheckoutDrawer({
     futureDeclineSimulated?: boolean;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [wizardLicense, setWizardLicense] = useState<IssuedLicensePayload | null>(null);
+  const [receiptDownloadBusy, setReceiptDownloadBusy] = useState<string | null>(null);
+  const [receiptDownloadMsg, setReceiptDownloadMsg] = useState<string | null>(null);
   const [promoInput, setPromoInput] = useState('');
   const [appliedPromo, setAppliedPromo] = useState<PromoValidationResult | null>(null);
   const [promoBusy, setPromoBusy] = useState(false);
@@ -148,10 +174,36 @@ export function CartCheckoutDrawer({
   const [recoveryEmail, setRecoveryEmail] = useState(user?.email || '');
   const [recoveryBusy, setRecoveryBusy] = useState(false);
   const [recoveryMsg, setRecoveryMsg] = useState<string | null>(null);
+  const [qrOpen, setQrOpen] = useState(false);
 
   useEffect(() => {
     if (user?.email && !recoveryEmail) setRecoveryEmail(user.email);
   }, [user?.email, recoveryEmail]);
+
+  useEffect(() => {
+    if (!open || !user || !stripeElementsEnabled) {
+      setSavedCards([]);
+      setSavedCardsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setSavedCardsLoading(true);
+    void fetchStripeSavedPaymentMethods()
+      .then((res) => {
+        if (!cancelled) {
+          setSavedCards(res.enabled ? res.paymentMethods : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setSavedCards([]);
+      })
+      .finally(() => {
+        if (!cancelled) setSavedCardsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, user, stripeElementsEnabled]);
 
   const checkManualBankStatus = async () => {
     if (!manualOrderResult || !user) return;
@@ -210,6 +262,8 @@ export function CartCheckoutDrawer({
       if (cfg.googlePayEnv) setGooglePayEnv(cfg.googlePayEnv);
       if (typeof cfg.googlePayMerchantId === 'string') setGooglePayMerchantId(cfg.googlePayMerchantId);
       if (cfg.googlePayMerchantName) setGooglePayMerchantName(cfg.googlePayMerchantName);
+      setPaypalConfigured(Boolean(cfg.paypalConfigured));
+      if (cfg.paypalEnv) setPaypalEnv(cfg.paypalEnv);
       if (cfg.whopEnvironment) setWhopEnvironment(cfg.whopEnvironment);
     } catch {
       setApiOffline(true);
@@ -217,6 +271,8 @@ export function CartCheckoutDrawer({
       setStripeConfigured(false);
       setStripePublishableKey('');
       setStripeElementsEnabled(false);
+      setPaypalConfigured(false);
+      setPaypalEnv('sandbox');
       setPlaidConfigured(false);
       setPlaidEnv('sandbox');
       setGooglePayConfigured(false);
@@ -331,6 +387,30 @@ export function CartCheckoutDrawer({
   const firstSuggestedSoftware = SOFTWARE_CATALOG.find(
     (p) => p.id !== bundleProduct?.id && !inCartIds.has(p.id),
   );
+  const bundleModuleIds = new Set(bundleProduct?.includedModules || []);
+  const cartBundleModuleEntries = detailed
+    .map((entry, idx) => ({ entry, idx }))
+    .filter(({ entry }) => bundleModuleIds.has(entry.item.productId));
+  const cartBundleModulesSubtotal = cartBundleModuleEntries.reduce(
+    (sum, { entry }) => sum + entry.unitCents,
+    0,
+  );
+  const bundleSwapSuggestion =
+    bundleProduct &&
+    !inCartIds.has(bundleProduct.id) &&
+    cartBundleModuleEntries.length >= 2
+      ? {
+          bundleProduct,
+          indicesToRemove: cartBundleModuleEntries.map((x) => x.idx).sort((a, b) => b - a),
+          count: cartBundleModuleEntries.length,
+          currentCents: cartBundleModulesSubtotal,
+          bundleCents: bundleCartPriceCents,
+          extraCents: Math.max(0, bundleCartPriceCents - cartBundleModulesSubtotal),
+          savesCents: Math.max(0, cartBundleModulesSubtotal - bundleCartPriceCents),
+          totalModulesCount: (bundleProduct.includedModules || []).length,
+        }
+      : null;
+
   const firstSuggestedIndicator = INDICATOR_LIBRARY.find((ind) => !inCartIds.has(ind.id));
   const upsellCandidates: Array<{
     productId: string;
@@ -415,6 +495,10 @@ export function CartCheckoutDrawer({
     setManualOrderResult(null);
     setStripeIntentState(null);
     setStripeElementsBusy(false);
+    setPaypalBusy(false);
+    setPendingPayPalOrder(null);
+    setChargingCardId(null);
+    setDeletingCardId(null);
     setCardNumber('');
     setCvc('');
     setThreeDsPassword('');
@@ -482,6 +566,100 @@ export function CartCheckoutDrawer({
     onPurchaseComplete(verified.licenses);
   };
 
+  const handleStartPayPal = async () => {
+    setErrorMsg(null);
+    let activeUser = user || auth.currentUser;
+    if (!activeUser) {
+      activeUser = await onSignIn();
+      if (!activeUser) return;
+    }
+    setPaypalBusy(true);
+    try {
+      const created = await createPayPalCheckoutOrder({
+        items,
+        ...(appliedPromo && promoDiscountCents > 0 ? { promoCode: appliedPromo.code } : {}),
+        ...(appliedReferral && promoDiscountCents === 0 && referralDiscountCents > 0
+          ? { referralCode: appliedReferral.code }
+          : {}),
+      });
+      setPendingPayPalOrder(created);
+      if (!isRunningInIframe()) {
+        window.location.href = created.approvalUrl;
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to start PayPal checkout.');
+    } finally {
+      setPaypalBusy(false);
+    }
+  };
+
+  const handleCapturePayPal = async () => {
+    if (!pendingPayPalOrder) return;
+    setErrorMsg(null);
+    let activeUser = user || auth.currentUser;
+    if (!activeUser) {
+      activeUser = await onSignIn();
+      if (!activeUser) return;
+    }
+    setPaypalBusy(true);
+    try {
+      const captured = await capturePayPalCheckoutOrder({
+        orderId: pendingPayPalOrder.orderId,
+      });
+      await persistCompletedPurchase({
+        uid: activeUser.uid,
+        order: captured.order,
+        licenses: captured.licenses,
+      });
+      if (appliedReferral) {
+        void recordReferralConversion({
+          code: appliedReferral.code,
+          buyerUid: activeUser.uid,
+          buyerEmail: activeUser.email || '',
+          orderId: captured.order.id,
+          orderTotalCents: captured.order.totalCents,
+        });
+      }
+      void dispatchLifecycleEventToEndpoints(activeUser.uid, 'order.paid', {
+        order_id: captured.order.id,
+        receipt_ref: captured.order.receiptRef,
+        amount_cents: captured.order.totalCents,
+        currency: captured.order.currency,
+        payment_method: captured.order.paymentMethod,
+        status: 'paid',
+      });
+      for (const lic of captured.licenses) {
+        void dispatchLifecycleEventToEndpoints(activeUser.uid, 'license.issued', {
+          license_id: lic.id,
+          order_id: captured.order.id,
+          product_id: lic.productId,
+          product_name: lic.productName,
+          plan_type: lic.planType,
+          license_key_masked: maskLicenseKeyForWebhook(lic.licenseKey),
+          seat_limit: lic.seatLimit,
+          status: 'active',
+        });
+      }
+      setConfirmedReceipt({
+        receiptRef: captured.order.receiptRef,
+        totalCents: captured.order.totalCents,
+        licenses: captured.licenses,
+      });
+      setPendingPayPalOrder(null);
+      onClearCart();
+      setStep('confirmed');
+      onPurchaseComplete(captured.licenses);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'PayPal payment has not been approved yet. Please complete approval in PayPal first.',
+      );
+    } finally {
+      setPaypalBusy(false);
+    }
+  };
+
   const handleProceed = async () => {
     setErrorMsg(null);
     setHostedCheckoutUrl(null);
@@ -496,6 +674,7 @@ export function CartCheckoutDrawer({
       if (selectedMethod === 'card' && stripeElementsEnabled && stripePublishableKey) {
         const intent = await createStripePaymentIntent({
           items,
+          saveCard: saveCardForFuture,
           ...(appliedPromo && promoDiscountCents > 0 ? { promoCode: appliedPromo.code } : {}),
           ...(appliedReferral && promoDiscountCents === 0 && referralDiscountCents > 0
             ? { referralCode: appliedReferral.code }
@@ -534,6 +713,68 @@ export function CartCheckoutDrawer({
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleChargeSavedCard = async (card: SavedStripeCard) => {
+    if (chargingCardId || deletingCardId || items.length === 0) return;
+    setErrorMsg(null);
+    const activeUser = user || auth.currentUser;
+    if (!activeUser) return;
+    setChargingCardId(card.id);
+    try {
+      const result = await chargeStripeSavedPaymentMethod({
+        items,
+        paymentMethodId: card.id,
+        billingName: (billingName || activeUser.displayName || '').trim() || undefined,
+        ...(appliedPromo && promoDiscountCents > 0 ? { promoCode: appliedPromo.code } : {}),
+        ...(appliedReferral && promoDiscountCents === 0 && referralDiscountCents > 0
+          ? { referralCode: appliedReferral.code }
+          : {}),
+      });
+      if (result.requiresAction) {
+        setStripeIntentState({
+          clientSecret: result.clientSecret,
+          paymentIntentId: result.paymentIntentId,
+          amountCents: result.amountCents,
+          publishableKey: result.publishableKey,
+        });
+        setStep('stripe_elements');
+        return;
+      }
+      await handleStripeElementsSuccess({
+        order: result.order,
+        licenses: result.licenses,
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to charge saved card.');
+    } finally {
+      setChargingCardId(null);
+    }
+  };
+
+  const handleDeleteSavedCard = async (cardId: string) => {
+    if (deletingCardId || chargingCardId) return;
+    setErrorMsg(null);
+    setDeletingCardId(cardId);
+    try {
+      await deleteStripeSavedPaymentMethod(cardId);
+      setSavedCards((prev) => prev.filter((c) => c.id !== cardId));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to remove saved card.');
+    } finally {
+      setDeletingCardId(null);
+    }
+  };
+
+  const formatCardBrand = (brand: string): string => {
+    const clean = brand.toLowerCase();
+    if (clean === 'visa') return 'Visa';
+    if (clean === 'mastercard') return 'Mastercard';
+    if (clean === 'amex') return 'Amex';
+    if (clean === 'discover') return 'Discover';
+    if (clean === 'diners') return 'Diners';
+    if (clean === 'jcb') return 'JCB';
+    return clean ? clean.charAt(0).toUpperCase() + clean.slice(1) : 'Card';
   };
 
   const handleCreateManualBankOrder = async () => {
@@ -948,6 +1189,59 @@ export function CartCheckoutDrawer({
                     </div>
                   )}
 
+                  {bundleSwapSuggestion && onAddItem && (
+                    <div className="p-3.5 rounded-md border border-[#D99B26]/35 bg-[#D99B26]/10 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="space-y-1 min-w-0">
+                        <p className="font-semibold text-[#D99B26] inline-flex items-center gap-1.5">
+                          <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                          Smart Bundle Swap · {bundleSwapSuggestion.count} of{' '}
+                          {bundleSwapSuggestion.totalModulesCount} modules in cart
+                        </p>
+                        <p className="text-[11px] text-[#D6DCE6] leading-relaxed">
+                          {bundleSwapSuggestion.savesCents > 0 ? (
+                            <>
+                              Replace those {bundleSwapSuggestion.count} items (
+                              <span className="font-mono tabular-nums">
+                                {formatCents(bundleSwapSuggestion.currentCents)}
+                              </span>
+                              ) with <strong>{bundleSwapSuggestion.bundleProduct.name}</strong> and
+                              save{' '}
+                              <span className="font-mono tabular-nums text-[#14B87A] font-semibold">
+                                {formatCents(bundleSwapSuggestion.savesCents)}
+                              </span>{' '}
+                              plus unlock all {bundleSwapSuggestion.totalModulesCount} tools.
+                            </>
+                          ) : (
+                            <>
+                              Upgrade to <strong>{bundleSwapSuggestion.bundleProduct.name}</strong>{' '}
+                              for{' '}
+                              <span className="font-mono tabular-nums text-[#14B87A] font-semibold">
+                                +{formatCents(bundleSwapSuggestion.extraCents)}
+                              </span>{' '}
+                              more to unlock all {bundleSwapSuggestion.totalModulesCount} desk modules.
+                            </>
+                          )}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          for (const idx of bundleSwapSuggestion.indicesToRemove) {
+                            onRemoveItem(idx);
+                          }
+                          onAddItem({
+                            productId: bundleSwapSuggestion.bundleProduct.id,
+                            planType: 'lifetime',
+                            platform: defaultPlatform,
+                          });
+                        }}
+                        className="px-3 py-1.5 text-[11px] font-semibold text-[#06140E] bg-[#14B87A] hover:bg-[#10A36C] rounded whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        Swap to Bundle
+                      </button>
+                    </div>
+                  )}
+
                   {/* Upsells & Bundle Suggestions */}
                   {onAddItem && detailed.length > 0 && upsellCandidates.length > 0 && (
                     <div className="pt-4 border-t border-white/[0.08] space-y-2.5">
@@ -1010,6 +1304,14 @@ export function CartCheckoutDrawer({
                             icon: CreditCard,
                           },
                           {
+                            id: 'paypal',
+                            label: 'PayPal',
+                            desc: paypalConfigured
+                              ? `PayPal Orders v2 (${paypalEnv}) · Instant signed license delivery`
+                              : 'PayPal checkout · Currently unavailable for this store',
+                            icon: Wallet,
+                          },
+                          {
                             id: 'google_pay',
                             label: 'Google Pay (G Pay)',
                             desc:
@@ -1046,6 +1348,10 @@ export function CartCheckoutDrawer({
                                   setApiOffline(cfg.apiReachable === false);
                                   setGatewayMode(cfg.mode);
                                   setStripeConfigured(Boolean(cfg.stripeConfigured));
+                                  setStripePublishableKey(cfg.stripePublishableKey || '');
+                                  setStripeElementsEnabled(
+                                    Boolean(cfg.stripeElementsEnabled && cfg.stripePublishableKey),
+                                  );
                                   setPlaidConfigured(Boolean(cfg.plaidConfigured));
                                   if (cfg.plaidEnv) setPlaidEnv(cfg.plaidEnv);
                                   setGooglePayConfigured(Boolean(cfg.googlePayConfigured));
@@ -1056,6 +1362,8 @@ export function CartCheckoutDrawer({
                                   if (cfg.googlePayMerchantName) {
                                     setGooglePayMerchantName(cfg.googlePayMerchantName);
                                   }
+                                  setPaypalConfigured(Boolean(cfg.paypalConfigured));
+                                  if (cfg.paypalEnv) setPaypalEnv(cfg.paypalEnv);
                                 })
                                 .catch(() => setApiOffline(true));
                             }}
@@ -1078,7 +1386,206 @@ export function CartCheckoutDrawer({
                         );
                       })}
                     </div>
+
+                    {/* Saved Cards — One-Click Pay (Stripe) */}
+                    {selectedMethod === 'card' && stripeElementsEnabled && user && detailed.length > 0 && (
+                      <div className="pt-2 space-y-2.5">
+                        {savedCardsLoading && (
+                          <div className="flex items-center gap-2 px-3 py-2.5 rounded-md border border-white/[0.08] bg-[#0B0E14] text-[11px] text-[#8E98A8]">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#14B87A]" />
+                            Checking saved cards...
+                          </div>
+                        )}
+
+                        {!savedCardsLoading && savedCards.length > 0 && (
+                          <div className="p-3 rounded-md border border-white/[0.08] bg-[#0B0E14] space-y-2">
+                            <div className="flex items-center justify-between">
+                              <p className="text-[11px] font-medium uppercase tracking-wider text-[#8E98A8]">
+                                Saved Cards · One-Click Pay
+                              </p>
+                              <span className="inline-flex items-center gap-1 text-[10px] text-[#14B87A]">
+                                <Lock className="w-3 h-3" />
+                                Stripe Vault
+                              </span>
+                            </div>
+                            <div className="space-y-1.5">
+                              {savedCards.map((card) => {
+                                const isCharging = chargingCardId === card.id;
+                                const isDeleting = deletingCardId === card.id;
+                                const busy = Boolean(chargingCardId || deletingCardId || submitting);
+                                const expLabel =
+                                  card.expMonth && card.expYear
+                                    ? `${String(card.expMonth).padStart(2, '0')}/${String(card.expYear).slice(-2)}`
+                                    : '';
+                                return (
+                                  <div
+                                    key={card.id}
+                                    className="flex items-center justify-between gap-2 p-2.5 rounded border border-white/[0.08] bg-[#111620]"
+                                  >
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      <CreditCard className="w-4 h-4 text-[#14B87A] shrink-0" />
+                                      <div className="min-w-0">
+                                        <p className="text-xs font-medium text-[#F3F5F8] truncate">
+                                          {formatCardBrand(card.brand)}{' '}
+                                          <span className="font-mono tabular-nums text-[#D6DCE6]">
+                                            •••• {card.last4}
+                                          </span>
+                                        </p>
+                                        {expLabel && (
+                                          <p className="text-[10px] font-mono tabular-nums text-[#8E98A8]">
+                                            Exp {expLabel}
+                                          </p>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => void handleChargeSavedCard(card)}
+                                        className="px-2.5 py-1.5 text-[11px] font-semibold text-[#06140E] bg-[#14B87A] rounded hover:bg-[#10A36C] transition-colors disabled:opacity-50 inline-flex items-center gap-1 whitespace-nowrap font-mono tabular-nums"
+                                      >
+                                        {isCharging ? (
+                                          <>
+                                            <Loader2 className="w-3 h-3 animate-spin" />
+                                            Paying...
+                                          </>
+                                        ) : (
+                                          <>Pay {formatCents(finalTotalCents)}</>
+                                        )}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => void handleDeleteSavedCard(card.id)}
+                                        aria-label={`Remove saved card ending in ${card.last4}`}
+                                        title="Remove saved card"
+                                        className="p-1.5 rounded border border-white/[0.08] text-[#8E98A8] hover:text-[#E05260] hover:border-[#E05260]/40 transition-colors disabled:opacity-50"
+                                      >
+                                        {isDeleting ? (
+                                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                        ) : (
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        )}
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        <label className="flex items-start gap-2.5 px-3 py-2.5 rounded-md border border-white/[0.08] bg-[#0B0E14] cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={saveCardForFuture}
+                            onChange={(e) => setSaveCardForFuture(e.target.checked)}
+                            className="mt-0.5 accent-[#14B87A]"
+                          />
+                          <span className="text-[11px] text-[#A5AEBD] leading-snug">
+                            Save new card to my account for faster one-click checkout (securely tokenized by Stripe; never stored by MaximeFX).
+                          </span>
+                        </label>
+                      </div>
+                    )}
                   </div>
+
+                  {/* Embedded PayPal Orders v2 Flow */}
+                  {selectedMethod === 'paypal' && detailed.length > 0 && (
+                    <div className="pt-2">
+                      <div className="p-4 rounded-md border border-white/[0.08] bg-[#0B0E14] space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[#F3F5F8] inline-flex items-center gap-1.5">
+                            <Wallet className="w-4 h-4 text-[#14B87A]" />
+                            PayPal Express Checkout
+                          </span>
+                          <span className="font-mono text-[10px] uppercase px-1.5 py-0.5 border border-white/[0.12] text-[#8E98A8]">
+                            {paypalEnv}
+                          </span>
+                        </div>
+
+                        {!paypalConfigured ? (
+                          <div className="p-3 rounded border border-[#D99B26]/30 bg-[#D99B26]/10 text-[11px] text-[#E6C574] leading-relaxed">
+                            PayPal checkout is temporarily unavailable for this store. Choose Credit / Debit Card (Stripe), Google Pay, or Bank Transfer above for instant license delivery.
+                          </div>
+                        ) : !pendingPayPalOrder ? (
+                          <>
+                            <p className="text-[11px] text-[#A5AEBD] leading-relaxed">
+                              Approve your purchase securely with PayPal. Once confirmed, your unique HMAC-signed software license key is issued automatically and attached to your purchase history.
+                            </p>
+                            <button
+                              type="button"
+                              disabled={paypalBusy}
+                              onClick={() => void handleStartPayPal()}
+                              className="w-full py-2.5 px-4 text-sm font-semibold text-[#0B0E14] bg-[#FFC439] hover:bg-[#F2B729] rounded-md disabled:opacity-60 inline-flex items-center justify-center gap-2 cursor-pointer"
+                            >
+                              {paypalBusy ? (
+                                <>
+                                  <Loader2 className="w-4 h-4 animate-spin" />
+                                  Creating PayPal Order...
+                                </>
+                              ) : (
+                                <>
+                                  <Lock className="w-4 h-4" />
+                                  Pay {formatUsdExact(finalTotalCents)} with PayPal
+                                </>
+                              )}
+                            </button>
+                          </>
+                        ) : (
+                          <div className="space-y-3">
+                            <div className="p-3 rounded border border-[#14B87A]/35 bg-[#14B87A]/10 text-[11px] text-[#D6DCE6] space-y-1.5">
+                              <p className="font-semibold text-[#14B87A]">
+                                PayPal Order Ready · <span className="font-mono">{pendingPayPalOrder.orderId}</span>
+                              </p>
+                              <p className="text-[#A5AEBD] leading-relaxed">
+                                Open PayPal below to approve {formatUsdExact(pendingPayPalOrder.amountCents)}, then return here and click Complete &amp; Issue License Key.
+                              </p>
+                            </div>
+                            <a
+                              href={pendingPayPalOrder.approvalUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="w-full py-2.5 px-4 text-sm font-semibold text-[#0B0E14] bg-[#FFC439] hover:bg-[#F2B729] rounded-md inline-flex items-center justify-center gap-2"
+                            >
+                              <ExternalLink className="w-4 h-4" />
+                              Open PayPal to Approve
+                            </a>
+                            <button
+                              type="button"
+                              disabled={paypalBusy}
+                              onClick={() => void handleCapturePayPal()}
+                              className="w-full py-2.5 px-4 text-xs font-semibold text-[#06140E] bg-[#14B87A] hover:bg-[#10A36C] rounded-md disabled:opacity-60 inline-flex items-center justify-center gap-2 cursor-pointer"
+                            >
+                              {paypalBusy ? (
+                                <>
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  Capturing Payment &amp; Issuing Key...
+                                </>
+                              ) : (
+                                <>
+                                  <ShieldCheck className="w-3.5 h-3.5" />
+                                  I&apos;ve Approved — Complete &amp; Issue License Key
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={paypalBusy}
+                              onClick={() => {
+                                setPendingPayPalOrder(null);
+                                setErrorMsg(null);
+                              }}
+                              className="w-full py-1.5 text-[11px] text-[#8E98A8] hover:text-[#F3F5F8] cursor-pointer"
+                            >
+                              Cancel &amp; Start Over
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Embedded Google Pay Flow */}
                   {selectedMethod === 'google_pay' && detailed.length > 0 && (
@@ -1562,7 +2069,7 @@ export function CartCheckoutDrawer({
                         <button
                           type="button"
                           onClick={() => handleCopy(lic.licenseKey)}
-                          className="text-xs text-[#A5AEBD] hover:text-[#F3F5F8] inline-flex items-center gap-1"
+                          className="text-xs text-[#A5AEBD] hover:text-[#F3F5F8] inline-flex items-center gap-1 cursor-pointer"
                         >
                           {copiedKey === lic.licenseKey ? (
                             <>
@@ -1577,8 +2084,72 @@ export function CartCheckoutDrawer({
                           )}
                         </button>
                       </div>
+
+                      <div className="mt-2.5 pt-2.5 border-t border-white/[0.06] space-y-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] uppercase tracking-wider text-[#8E98A8] mr-1">
+                            Download:
+                          </span>
+                          {(['windows', 'macos', 'linux'] as PlatformKey[]).map((os) => {
+                            const dlKey = `${lic.id}:${os}`;
+                            const isBusy = receiptDownloadBusy === dlKey;
+                            return (
+                              <button
+                                key={os}
+                                type="button"
+                                disabled={receiptDownloadBusy !== null}
+                                onClick={async () => {
+                                  setReceiptDownloadBusy(dlKey);
+                                  setReceiptDownloadMsg(null);
+                                  try {
+                                    await downloadSoftwarePackage({
+                                      productId: lic.productId,
+                                      platform: os,
+                                      licenseKey: lic.licenseKey,
+                                      keySignature: lic.keySignature,
+                                      ownerEmail: user?.email || undefined,
+                                      planType: lic.planType,
+                                      expiresAt: lic.expiresAt,
+                                    });
+                                    setReceiptDownloadMsg(
+                                      `Started ${PLATFORM_LABELS[os]} download for ${lic.productName}.`,
+                                    );
+                                  } catch (err) {
+                                    setReceiptDownloadMsg(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Download unavailable. Try from your Member Dashboard.',
+                                    );
+                                  } finally {
+                                    setReceiptDownloadBusy(null);
+                                  }
+                                }}
+                                className="px-2 py-1 text-[10px] font-medium bg-[#111620] border border-white/[0.1] rounded text-[#D6DCE6] hover:border-[#14B87A] hover:text-white inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                              >
+                                {isBusy ? (
+                                  <Loader2 className="w-2.5 h-2.5 animate-spin text-[#14B87A]" />
+                                ) : (
+                                  <Download className="w-2.5 h-2.5 text-[#14B87A]" />
+                                )}
+                                {PLATFORM_LABELS[os]}
+                              </button>
+                            );
+                          })}
+                          <button
+                            type="button"
+                            onClick={() => setWizardLicense(lic)}
+                            className="ml-auto px-2.5 py-1 text-[10px] font-semibold text-[#06140E] bg-[#14B87A] rounded hover:bg-[#10A36C] inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Terminal className="w-3 h-3" />
+                            MT4 / MT5 Setup Wizard
+                          </button>
+                        </div>
+                      </div>
                     </div>
                   ))}
+                  {receiptDownloadMsg && (
+                    <p className="text-[11px] text-[#14B87A]">{receiptDownloadMsg}</p>
+                  )}
                 </div>
               </div>
             </div>
@@ -1725,11 +2296,13 @@ export function CartCheckoutDrawer({
               ) : (
                 <p className="text-[11px] text-center text-[#8E98A8]">
                   Complete the{' '}
-                  {selectedMethod === 'google_pay'
-                    ? 'Google Pay (G Pay) button checkout'
-                    : selectedMethod === 'plaid_ach'
-                      ? 'Plaid US Bank ACH authorization form'
-                      : 'Manual Bank Transfer authorization form'}{' '}
+                  {selectedMethod === 'paypal'
+                    ? 'PayPal Express Checkout'
+                    : selectedMethod === 'google_pay'
+                      ? 'Google Pay (G Pay) button checkout'
+                      : selectedMethod === 'plaid_ach'
+                        ? 'Plaid US Bank ACH authorization form'
+                        : 'Manual Bank Transfer authorization form'}{' '}
                   above.
                 </p>
               )
@@ -1801,6 +2374,31 @@ export function CartCheckoutDrawer({
                 </button>
               </div>
             )}
+
+            <div
+              className="mt-3 pt-2.5 border-t border-white/[0.06] flex flex-wrap items-center justify-center gap-x-2 gap-y-1.5"
+              aria-label="Accepted payment methods"
+            >
+              {['Visa', 'Mastercard', 'Stripe', 'PayPal', 'G Pay', 'ACH / Wire'].map((brand) => (
+                <span
+                  key={brand}
+                  className="px-1.5 py-0.5 text-[10px] font-mono tracking-tight text-[#A5AEBD] bg-[#0B0E14] border border-white/[0.08] rounded-sm"
+                >
+                  {brand}
+                </span>
+              ))}
+              <button
+                type="button"
+                onClick={() => setQrOpen(true)}
+                title="Generate a scannable mobile QR code for this checkout cart"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono text-[#14B87A] bg-[#14B87A]/10 border border-[#14B87A]/30 hover:border-[#14B87A]/60 hover:bg-[#14B87A]/15 rounded-sm transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Lock className="w-2.5 h-2.5" />
+                256-bit SSL
+                <QrCode className="w-2.5 h-2.5 ml-0.5" />
+                <span>QR</span>
+              </button>
+            </div>
           </div>
         )}
 
@@ -1816,6 +2414,23 @@ export function CartCheckoutDrawer({
           </div>
         )}
       </div>
+
+      <TerminalSetupWizardModal
+        open={Boolean(wizardLicense)}
+        onClose={() => setWizardLicense(null)}
+        license={wizardLicense}
+        defaultPlatform={defaultPlatform}
+        ownerEmail={user?.email || undefined}
+      />
+
+      <PaymentQrModal
+        open={qrOpen}
+        onClose={() => setQrOpen(false)}
+        context="ssl"
+        cart={items}
+        catalog={SOFTWARE_CATALOG}
+        isSignedIn={Boolean(user)}
+      />
     </div>
   );
 }

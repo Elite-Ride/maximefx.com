@@ -172,7 +172,7 @@ export async function persistCompletedPurchase(params: {
     productIds: string[];
     totalCents: number;
     currency: 'USD';
-    paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay';
+    paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay' | 'paypal';
     paymentStatus: 'paid';
     receiptRef: string;
     billingName: string;
@@ -288,6 +288,25 @@ export async function revokeLicenseRecord(licenseId: string): Promise<void> {
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `licenses/${licenseId}`);
+  }
+}
+
+export async function updateLicenseSubscriptionStatus(
+  licenseId: string,
+  subscriptionStatus: 'active' | 'paused' | 'canceled',
+): Promise<string> {
+  const licRef = doc(db, 'licenses', licenseId);
+  const subscriptionUpdatedAt = new Date().toISOString();
+  try {
+    await updateDoc(licRef, {
+      subscriptionStatus,
+      subscriptionUpdatedAt,
+      updatedAt: serverTimestamp(),
+    });
+    return subscriptionUpdatedAt;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `licenses/${licenseId}`);
+    return subscriptionUpdatedAt;
   }
 }
 
@@ -1513,6 +1532,7 @@ export async function deleteMemberWorkspaceData(uid: string): Promise<number> {
   const collectionsToClean = [
     'priceAlerts',
     'tradingPresets',
+    'terminalPresets',
     'downloadLogs',
     'webhookEndpoints',
   ];
@@ -1682,6 +1702,237 @@ export async function updateMemberPreferredPlatform(
   }
 }
 
+export async function updateMemberDismissedAlerts(
+  uid: string,
+  dismissedAlerts: string[],
+): Promise<string[]> {
+  const safe = Array.from(
+    new Set(
+      dismissedAlerts
+        .map((id) => String(id || '').trim().slice(0, 120))
+        .filter(Boolean),
+    ),
+  ).slice(-60);
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      dismissedAlerts: safe,
+      updatedAt: serverTimestamp(),
+    });
+    return safe;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+export async function updateMemberBillingProfile(
+  uid: string,
+  billing: {
+    billingCompany: string;
+    billingTaxId: string;
+    billingAddress: string;
+  },
+): Promise<{ billingCompany: string; billingTaxId: string; billingAddress: string }> {
+  const clean = {
+    billingCompany: billing.billingCompany.trim().slice(0, 120),
+    billingTaxId: billing.billingTaxId.trim().slice(0, 64),
+    billingAddress: billing.billingAddress.trim().slice(0, 240),
+  };
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      ...clean,
+      updatedAt: serverTimestamp(),
+    });
+    return clean;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+export async function updateMemberPropFirmRules(
+  uid: string,
+  rules: import('../types').PropFirmRulesConfig,
+): Promise<import('../types').PropFirmRulesConfig> {
+  const clean: import('../types').PropFirmRulesConfig = {
+    accountSize: Math.max(1000, Math.min(10000000, Number(rules.accountSize) || 100000)),
+    dailyLossPct: Math.max(0.5, Math.min(50, Number(rules.dailyLossPct) || 5)),
+    maxDrawdownPct: Math.max(1, Math.min(80, Number(rules.maxDrawdownPct) || 10)),
+    profitTargetPct: Math.max(1, Math.min(100, Number(rules.profitTargetPct) || 8)),
+    minTradingDays: Math.max(1, Math.min(60, Math.round(Number(rules.minTradingDays) || 5))),
+  };
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      propFirmRules: clean,
+      updatedAt: serverTimestamp(),
+    });
+    return clean;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+export async function updateMemberPreTradeChecklist(
+  uid: string,
+  checklist: import('../types').PreTradeChecklistConfig,
+): Promise<import('../types').PreTradeChecklistConfig> {
+  const cleanIds = Array.from(
+    new Set(
+      checklist.checkedIds
+        .map((id) => String(id || '').trim().slice(0, 32))
+        .filter(Boolean),
+    ),
+  ).slice(0, 10);
+  const clean: import('../types').PreTradeChecklistConfig = {
+    dayKey: String(checklist.dayKey || new Date().toISOString().slice(0, 10)).slice(0, 16),
+    checkedIds: cleanIds,
+    dailyLossLimitUsd: Math.max(50, Math.min(1000000, Number(checklist.dailyLossLimitUsd) || 500)),
+    realizedLossTodayUsd: Math.max(
+      0,
+      Math.min(1000000, Number(checklist.realizedLossTodayUsd) || 0),
+    ),
+  };
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      preTradeChecklist: clean,
+      updatedAt: serverTimestamp(),
+    });
+    return clean;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+export async function updateCustomerCrmAdmin(
+  uid: string,
+  crm: { adminNotes: string; crmTags: string[] },
+): Promise<{ adminNotes: string; crmTags: string[] }> {
+  const cleanNotes = crm.adminNotes.trim().slice(0, 1000);
+  const cleanTags = Array.from(
+    new Set(
+      crm.crmTags
+        .map((t) => String(t || '').trim().slice(0, 24))
+        .filter(Boolean),
+    ),
+  ).slice(0, 10);
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      adminNotes: cleanNotes,
+      crmTags: cleanTags,
+      updatedAt: serverTimestamp(),
+    });
+    return { adminNotes: cleanNotes, crmTags: cleanTags };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+export async function loadChangelogEntries(): Promise<import('../types').ChangelogEntryRecord[]> {
+  try {
+    const q = query(collection(db, 'changelogEntries'), limit(30));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as import('../types').ChangelogEntryRecord)
+      .sort((a, b) => (b.sortOrder || 0) - (a.sortOrder || 0));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'changelogEntries');
+  }
+}
+
+export async function saveChangelogEntry(input: {
+  id?: string;
+  version: string;
+  date: string;
+  tag: string;
+  title: string;
+  highlights: string[];
+  sortOrder: number;
+  updatedBy: string;
+  isNew?: boolean;
+}): Promise<import('../types').ChangelogEntryRecord> {
+  const id = input.id && /^[a-zA-Z0-9_-]{1,128}$/.test(input.id) ? input.id : makeSafeId('chg');
+  const cleanHighlights = input.highlights
+    .map((h) => String(h || '').trim().slice(0, 240))
+    .filter((h) => h.length >= 2)
+    .slice(0, 8);
+  if (cleanHighlights.length === 0) {
+    throw new Error('Add at least one highlight line.');
+  }
+  const cleanVersion = input.version.trim().slice(0, 24);
+  const cleanDate = input.date.trim().slice(0, 32);
+  const cleanTag = input.tag.trim().slice(0, 24);
+  const cleanTitle = input.title.trim().slice(0, 120);
+  const cleanOrder = Math.max(0, Math.min(10000, Math.round(Number(input.sortOrder) || 0)));
+  const cleanBy = input.updatedBy.trim().slice(0, 254) || 'admin@maximefx.com';
+
+  if (cleanVersion.length < 2 || cleanDate.length < 2 || cleanTag.length < 2 || cleanTitle.length < 3) {
+    throw new Error('Version, date, tag, and title are all required.');
+  }
+
+  const ref = doc(db, 'changelogEntries', id);
+  try {
+    if (input.isNew !== false && !input.id) {
+      await setDoc(ref, {
+        id,
+        version: cleanVersion,
+        date: cleanDate,
+        tag: cleanTag,
+        title: cleanTitle,
+        highlights: cleanHighlights,
+        sortOrder: cleanOrder,
+        updatedBy: cleanBy,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else if (input.isNew) {
+      await setDoc(ref, {
+        id,
+        version: cleanVersion,
+        date: cleanDate,
+        tag: cleanTag,
+        title: cleanTitle,
+        highlights: cleanHighlights,
+        sortOrder: cleanOrder,
+        updatedBy: cleanBy,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        version: cleanVersion,
+        date: cleanDate,
+        tag: cleanTag,
+        title: cleanTitle,
+        highlights: cleanHighlights,
+        sortOrder: cleanOrder,
+        updatedBy: cleanBy,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    const nowIso = new Date().toISOString();
+    return {
+      id,
+      version: cleanVersion,
+      date: cleanDate,
+      tag: cleanTag,
+      title: cleanTitle,
+      highlights: cleanHighlights,
+      sortOrder: cleanOrder,
+      updatedBy: cleanBy,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `changelogEntries/${id}`);
+  }
+}
+
+export async function deleteChangelogEntry(id: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'changelogEntries', id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `changelogEntries/${id}`);
+  }
+}
+
 function generateReferralCodeString(seed: string): string {
   const cleanSeed = seed
     .toUpperCase()
@@ -1841,14 +2092,112 @@ export async function loadAllReferralsAdmin(): Promise<{
 export async function updateReferralConversionStatusAdmin(
   id: string,
   status: import('../types').ReferralConversionStatus,
-): Promise<void> {
+  meta?: {
+    payoutRef?: string;
+    payoutNote?: string;
+    paidBy?: string;
+  },
+): Promise<{ paidAt?: string; payoutRef?: string; payoutNote?: string; paidBy?: string }> {
+  const payload: Record<string, unknown> = {
+    status,
+    updatedAt: serverTimestamp(),
+  };
+  const out: { paidAt?: string; payoutRef?: string; payoutNote?: string; paidBy?: string } = {};
+  if (typeof meta?.payoutRef === 'string') {
+    const cleanRef = meta.payoutRef.trim().slice(0, 120);
+    payload.payoutRef = cleanRef;
+    out.payoutRef = cleanRef;
+  }
+  if (typeof meta?.payoutNote === 'string') {
+    const cleanNote = meta.payoutNote.trim().slice(0, 240);
+    payload.payoutNote = cleanNote;
+    out.payoutNote = cleanNote;
+  }
+  if (status === 'paid') {
+    const paidAt = new Date().toISOString();
+    payload.paidAt = paidAt;
+    out.paidAt = paidAt;
+    if (meta?.paidBy) {
+      const cleanPaidBy = meta.paidBy.trim().slice(0, 254);
+      payload.paidBy = cleanPaidBy;
+      out.paidBy = cleanPaidBy;
+    }
+  }
   try {
-    await updateDoc(doc(db, 'referralConversions', id), {
-      status,
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(doc(db, 'referralConversions', id), payload);
+    return out;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `referralConversions/${id}`);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* MT4 / MT5 Terminal .set Preset Profiles (/terminalPresets/{presetId})      */
+/* -------------------------------------------------------------------------- */
+
+export async function loadMemberTerminalPresets(
+  uid: string,
+): Promise<import('../types').TerminalPresetRecord[]> {
+  try {
+    const q = query(collection(db, 'terminalPresets'), where('ownerId', '==', uid), limit(60));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as import('../types').TerminalPresetRecord)
+      .sort((a, b) => Date.parse(toIsoString(b.updatedAt)) - Date.parse(toIsoString(a.updatedAt)));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'terminalPresets');
+  }
+}
+
+export async function saveTerminalPreset(params: {
+  ownerId: string;
+  productId: string;
+  name: string;
+  terminal: 'MT4' | 'MT5';
+  riskPct: number;
+  maxSpreadPoints: number;
+  session: import('../types').TerminalPresetSession;
+  enablePushAlerts: boolean;
+}): Promise<import('../types').TerminalPresetRecord> {
+  const id = makeSafeId('tpre');
+  const cleanProductId = params.productId.toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 64) || 'custom';
+  const cleanName = params.name.trim().slice(0, 60);
+  if (cleanName.length < 2) {
+    throw new Error('Preset name must be at least 2 characters.');
+  }
+  const safeRisk = Math.max(0.1, Math.min(10, Number(params.riskPct) || 1));
+  const safeSpread = Math.max(1, Math.min(200, Math.round(Number(params.maxSpreadPoints) || 25)));
+  const payload = {
+    id,
+    ownerId: params.ownerId,
+    productId: cleanProductId,
+    name: cleanName,
+    terminal: params.terminal,
+    riskPct: Number(safeRisk.toFixed(2)),
+    maxSpreadPoints: safeSpread,
+    session: params.session,
+    enablePushAlerts: Boolean(params.enablePushAlerts),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    await setDoc(doc(db, 'terminalPresets', id), payload);
+    const nowIso = new Date().toISOString();
+    return {
+      ...payload,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `terminalPresets/${id}`);
+  }
+}
+
+export async function deleteTerminalPreset(presetId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'terminalPresets', presetId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `terminalPresets/${presetId}`);
   }
 }
 

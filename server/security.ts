@@ -36,12 +36,18 @@ export interface SecurityAuditEntry {
     | 'admin.manual_bank_confirmed'
     | 'admin.webhook_replayed'
     | 'stripe.checkout_created'
+    | 'stripe.saved_card_charged'
+    | 'stripe.saved_card_removed'
     | 'plaid.link_created'
     | 'plaid.transfer_authorized'
     | 'plaid.transfer_created'
     | 'plaid.transfer_declined'
     | 'plaid.webhook_verified'
     | 'plaid.webhook_invalid'
+    | 'paypal.order_created'
+    | 'paypal.order_captured'
+    | 'paypal.webhook_verified'
+    | 'paypal.webhook_invalid'
     | 'csrf.origin_blocked'
     | 'cart.recovery_opt_in';
   ip: string;

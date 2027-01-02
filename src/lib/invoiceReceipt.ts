@@ -12,6 +12,34 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
+export interface InvoiceBillingDetails {
+  company?: string;
+  taxId?: string;
+  address?: string;
+}
+
+export function formatInvoiceSummaryText(params: {
+  order: OrderRecord;
+  customerEmail: string;
+  billingDetails?: InvoiceBillingDetails;
+}): string {
+  const { order, customerEmail, billingDetails } = params;
+  const dateStr = formatFirestoreDate(order.createdAt);
+  const status = order.paymentStatus === 'refunded' ? 'REFUNDED' : 'PAID';
+  const lines = [
+    `MaximeFX Invoice ${order.receiptRef} (${status})`,
+    `Date: ${dateStr}`,
+    `Order ID: ${order.id}`,
+    `Items: ${order.itemsSummary}`,
+    `Amount: ${formatCurrencyCents(order.totalCents)} USD`,
+    `Billed To: ${order.billingName} <${customerEmail}>`,
+  ];
+  if (billingDetails?.company) lines.push(`Company: ${billingDetails.company}`);
+  if (billingDetails?.taxId) lines.push(`VAT / Tax ID: ${billingDetails.taxId}`);
+  if (billingDetails?.address) lines.push(`Address: ${billingDetails.address}`);
+  return lines.join('\n');
+}
+
 /**
  * Generates and opens the browser print dialog for a clean MaximeFX invoice receipt
  * via a hidden same-origin iframe (avoids window.open popup blocks inside iframes).
@@ -20,8 +48,9 @@ export function printOrderInvoiceReceipt(params: {
   order: OrderRecord;
   customerEmail: string;
   licenses: LicenseRecord[];
+  billingDetails?: InvoiceBillingDetails;
 }): void {
-  const { order, customerEmail, licenses } = params;
+  const { order, customerEmail, licenses, billingDetails } = params;
   const dateStr = formatFirestoreDate(order.createdAt);
   const statusLabel = order.paymentStatus === 'refunded' ? 'REFUNDED' : 'PAID';
   const statusColor = order.paymentStatus === 'refunded' ? '#b91c1c' : '#047857';
@@ -30,7 +59,11 @@ export function printOrderInvoiceReceipt(params: {
       ? 'Stripe Card'
       : order.paymentMethod === 'whop'
         ? 'Whop Checkout'
-        : 'Card (Sandbox)';
+        : order.paymentMethod === 'paypal'
+          ? 'PayPal'
+          : order.paymentMethod === 'google_pay'
+            ? 'Google Pay'
+            : 'Card (Sandbox)';
 
   const relatedLicenses = licenses.filter((l) => l.orderId === order.id);
   const licenseRows =
@@ -85,6 +118,9 @@ export function printOrderInvoiceReceipt(params: {
     <div>
       <div class="label">Billed To</div>
       <div><strong>${escapeHtml(order.billingName)}</strong></div>
+      ${billingDetails?.company ? `<div>${escapeHtml(billingDetails.company)}</div>` : ''}
+      ${billingDetails?.address ? `<div style="font-size:12px;color:#374151;white-space:pre-line;">${escapeHtml(billingDetails.address)}</div>` : ''}
+      ${billingDetails?.taxId ? `<div style="font-family:monospace;font-size:12px;color:#374151;">VAT / Tax ID: ${escapeHtml(billingDetails.taxId)}</div>` : ''}
       <div style="font-family:monospace;font-size:12px;">${escapeHtml(customerEmail)}</div>
     </div>
     <div style="text-align:right;">
@@ -183,8 +219,9 @@ export function printOrdersArchivePdf(params: {
   orders: OrderRecord[];
   customerEmail: string;
   licenses: LicenseRecord[];
+  billingDetails?: InvoiceBillingDetails;
 }): void {
-  const { orders, customerEmail, licenses } = params;
+  const { orders, customerEmail, licenses, billingDetails } = params;
   if (orders.length === 0) return;
   const totalNetCents = orders.reduce(
     (sum, o) => sum + (o.paymentStatus === 'refunded' ? 0 : o.totalCents),
@@ -231,6 +268,8 @@ export function printOrdersArchivePdf(params: {
       <div class="sub">Consolidated Order Receipt Archive</div>
     </div>
     <div style="text-align:right;font-size:12px;">
+      ${billingDetails?.company ? `<div><strong>${escapeHtml(billingDetails.company)}</strong></div>` : ''}
+      ${billingDetails?.taxId ? `<div style="font-family:monospace;">VAT / Tax ID: ${escapeHtml(billingDetails.taxId)}</div>` : ''}
       <div style="font-family:monospace;">${escapeHtml(customerEmail)}</div>
       <div class="sub">Generated ${escapeHtml(new Date().toLocaleDateString('en-US'))}</div>
     </div>

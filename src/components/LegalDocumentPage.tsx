@@ -1,4 +1,6 @@
-import { AlertTriangle, ArrowLeft, FileText, Mail, Printer, RotateCcw, ShieldCheck } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { AlertTriangle, ArrowLeft, Check, FileText, Link2, Mail, Printer, RotateCcw, ShieldCheck } from 'lucide-react';
+import { copyTextSafe } from '../lib/safeUtils';
 
 export type LegalDocKind = 'terms' | 'refund' | 'risk';
 
@@ -209,6 +211,28 @@ export function LegalDocumentPage({
 }: LegalDocumentPageProps) {
   const doc = DOCS[kind];
   const Icon = doc.icon;
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const hash = window.location.hash.replace(/^#/, '');
+    if (!hash) return;
+    window.setTimeout(() => {
+      document.getElementById(hash)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 120);
+  }, [kind]);
+
+  const handleCopyLink = (sectionId?: string) => {
+    const base = typeof window !== 'undefined' ? `${window.location.origin}${window.location.pathname}` : '';
+    const url = sectionId ? `${base}#${sectionId}` : base;
+    void copyTextSafe(url).then((ok) => {
+      if (ok) {
+        const key = sectionId || 'page';
+        setCopiedId(key);
+        window.setTimeout(() => setCopiedId(null), 1600);
+      }
+    });
+  };
 
   return (
     <main className="flex-1 bg-[#0B0E14] text-[#D6DCE6]">
@@ -223,14 +247,28 @@ export function LegalDocumentPage({
               <ArrowLeft className="w-3.5 h-3.5" />
               Back to Storefront
             </button>
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="print:hidden inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-[#D6DCE6] bg-[#161C28] border border-white/[0.1] rounded-md hover:bg-[#1F2738] transition-colors"
-            >
-              <Printer className="w-3.5 h-3.5 text-[#8E98A8]" />
-              Print Document
-            </button>
+            <div className="print:hidden flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleCopyLink()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#D6DCE6] bg-[#161C28] border border-white/[0.1] rounded-md hover:border-[#14B87A]/50 transition-colors cursor-pointer"
+              >
+                {copiedId === 'page' ? (
+                  <Check className="w-3.5 h-3.5 text-[#14B87A]" />
+                ) : (
+                  <Link2 className="w-3.5 h-3.5 text-[#8E98A8]" />
+                )}
+                {copiedId === 'page' ? 'Link Copied' : 'Copy Link'}
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-[#D6DCE6] bg-[#161C28] border border-white/[0.1] rounded-md hover:bg-[#1F2738] transition-colors cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5 text-[#8E98A8]" />
+                Print Document
+              </button>
+            </div>
           </div>
 
           <div className="print:hidden flex flex-wrap items-center gap-2 mb-6">
@@ -296,13 +334,41 @@ export function LegalDocumentPage({
         </aside>
 
         <article className="space-y-6 min-w-0">
+          {/* Mobile / Tablet Jump-to-Section Strip */}
+          <div className="lg:hidden print:hidden flex flex-wrap gap-1.5 pb-1">
+            {doc.sections.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() =>
+                  document.getElementById(s.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                }
+                className="px-2.5 py-1 text-[11px] bg-[#111620] border border-white/[0.08] rounded text-[#A5AEBD] hover:text-[#F3F5F8] hover:border-[#14B87A]/40 cursor-pointer"
+              >
+                <span className={`font-mono mr-1 ${doc.accentClass}`}>{s.number}</span>
+                {s.title}
+              </button>
+            ))}
+          </div>
+
           {doc.sections.map((s) => (
             <section
               key={s.id}
               id={s.id}
               className="scroll-mt-24 bg-[#111620] border border-white/[0.08] rounded-lg p-6 md:p-7 space-y-3"
             >
-              <p className={`font-mono text-xs tabular-nums ${doc.accentClass}`}>{s.number}</p>
+              <div className="flex items-center justify-between gap-2">
+                <p className={`font-mono text-xs tabular-nums ${doc.accentClass}`}>{s.number}</p>
+                <button
+                  type="button"
+                  onClick={() => handleCopyLink(s.id)}
+                  title="Copy link to this section"
+                  className="print:hidden inline-flex items-center gap-1 text-[10px] font-mono text-[#6E788A] hover:text-[#14B87A] cursor-pointer"
+                >
+                  {copiedId === s.id ? <Check className="w-3 h-3 text-[#14B87A]" /> : <Link2 className="w-3 h-3" />}
+                  {copiedId === s.id ? 'Copied' : 'Link'}
+                </button>
+              </div>
               <h2 className="font-display text-xl font-semibold text-[#F3F5F8]">{s.title}</h2>
               {s.paragraphs.map((p, idx) => (
                 <p key={idx} className="text-sm text-[#B5BECC] leading-relaxed">

@@ -11,6 +11,7 @@ import {
   Download,
   Fingerprint,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   Send,
@@ -18,6 +19,7 @@ import {
   ShieldCheck,
   Terminal,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   executeHwidReset,
@@ -204,6 +206,31 @@ export function LicenseHardwareBinding({
   const [verifyResult, setVerifyResult] = useState<BindingVerificationState | null>(null);
   const [showOsGuide, setShowOsGuide] = useState(false);
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
+  const [editingSeatIdx, setEditingSeatIdx] = useState<number | null>(null);
+  const [editingSeatLabel, setEditingSeatLabel] = useState('');
+
+  const handleRenameSeat = async (idx: number, parsed: ReturnType<typeof parseBindingEntry>) => {
+    const cleanLabel = editingSeatLabel.trim().replace(/[\[\]]/g, '').slice(0, 48);
+    if (!cleanLabel) {
+      onNotify('err', 'Enter a non-empty alias for this workstation.');
+      return;
+    }
+    const nextEntry = parsed.hwidTag ? `${cleanLabel} [HWID:${parsed.hwidTag}]` : cleanLabel;
+    const bounded = nextEntry.slice(0, 80);
+    const nextActivations = license.activations.map((item, i) => (i === idx ? bounded : item));
+    onSetBusy(`dev-${license.id}`);
+    try {
+      await updateLicenseActivations(license, nextActivations);
+      setEditingSeatIdx(null);
+      setEditingSeatLabel('');
+      await onRefreshData();
+      onNotify('ok', `Renamed seat alias to "${cleanLabel}".`);
+    } catch (err) {
+      onNotify('err', err instanceof Error ? err.message : 'Unable to rename workstation alias.');
+    } finally {
+      onSetBusy(null);
+    }
+  };
 
   const seatPct =
     license.seatLimit > 0
@@ -583,49 +610,107 @@ bool MfxVerifyLicenseBinding(string suppliedHwid = "")
             {license.activations.map((raw, idx) => {
               const parsed = parseBindingEntry(raw);
               const copyKey = `bound-${license.id}-${idx}`;
+              const isEditingSeat = editingSeatIdx === idx;
               return (
                 <div
                   key={`${raw}-${idx}`}
                   className="px-3 py-2 bg-[#0B0E14] border border-white/[0.08] rounded flex items-center justify-between gap-2"
                 >
-                  <div className="min-w-0">
-                    <p className="text-xs font-medium text-[#F3F5F8] truncate inline-flex items-center gap-1.5">
-                      <Cpu className="w-3 h-3 text-[#14B87A] shrink-0" />
-                      <span className="truncate">{parsed.label}</span>
-                    </p>
-                    {parsed.hwidTag ? (
-                      <p className="font-mono text-[11px] text-[#8E98A8] mt-0.5 truncate">
-                        HWID: {parsed.hwidTag}
-                      </p>
+                  <div className="min-w-0 flex-1">
+                    {isEditingSeat ? (
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={editingSeatLabel}
+                          onChange={(e) => setEditingSeatLabel(e.target.value.slice(0, 48))}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') void handleRenameSeat(idx, parsed);
+                            if (e.key === 'Escape') {
+                              setEditingSeatIdx(null);
+                              setEditingSeatLabel('');
+                            }
+                          }}
+                          placeholder="e.g. London VPS #1"
+                          autoFocus
+                          className="flex-1 min-w-0 px-2 py-1 text-xs bg-[#111620] border border-[#14B87A]/50 rounded text-[#F3F5F8]"
+                        />
+                        <button
+                          type="button"
+                          disabled={busyId === `dev-${license.id}`}
+                          onClick={() => void handleRenameSeat(idx, parsed)}
+                          aria-label="Save seat alias"
+                          className="p-1 text-[#14B87A] hover:bg-[#14B87A]/10 rounded cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingSeatIdx(null);
+                            setEditingSeatLabel('');
+                          }}
+                          aria-label="Cancel rename"
+                          className="p-1 text-[#8E98A8] hover:text-white rounded cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     ) : (
-                      <p className="text-[11px] text-[#6E788A] mt-0.5">Legacy workstation label</p>
+                      <>
+                        <p className="text-xs font-medium text-[#F3F5F8] truncate inline-flex items-center gap-1.5">
+                          <Cpu className="w-3 h-3 text-[#14B87A] shrink-0" />
+                          <span className="truncate">{parsed.label}</span>
+                        </p>
+                        {parsed.hwidTag ? (
+                          <p className="font-mono text-[11px] text-[#8E98A8] mt-0.5 truncate">
+                            HWID: {parsed.hwidTag}
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-[#6E788A] mt-0.5">Legacy workstation label</p>
+                        )}
+                      </>
                     )}
                   </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {parsed.hwidTag && (
+                  {!isEditingSeat && (
+                    <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onClick={() => void handleCopy(parsed.hwidTag!, copyKey, 'hardware fingerprint')}
-                        aria-label={`Copy fingerprint ${parsed.hwidTag}`}
-                        className="p-1.5 text-[#8E98A8] hover:text-[#F3F5F8] rounded hover:bg-white/[0.06]"
+                        disabled={busyId === `dev-${license.id}`}
+                        onClick={() => {
+                          setEditingSeatIdx(idx);
+                          setEditingSeatLabel(parsed.label);
+                        }}
+                        aria-label={`Rename workstation ${parsed.label}`}
+                        title="Rename seat alias"
+                        className="p-1.5 text-[#8E98A8] hover:text-[#14B87A] rounded hover:bg-white/[0.06] cursor-pointer"
                       >
-                        {copiedToken === copyKey ? (
-                          <Check className="w-3 h-3 text-[#14B87A]" />
-                        ) : (
-                          <Copy className="w-3 h-3" />
-                        )}
+                        <Pencil className="w-3 h-3" />
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      disabled={busyId === `dev-${license.id}`}
-                      onClick={() => void handleUnbind(idx, parsed.label)}
-                      aria-label={`Unbind workstation ${parsed.label}`}
-                      className="p-1.5 text-[#8E98A8] hover:text-[#E05260] rounded hover:bg-[#E05260]/10 disabled:opacity-50"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
-                  </div>
+                      {parsed.hwidTag && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy(parsed.hwidTag!, copyKey, 'hardware fingerprint')}
+                          aria-label={`Copy fingerprint ${parsed.hwidTag}`}
+                          className="p-1.5 text-[#8E98A8] hover:text-[#F3F5F8] rounded hover:bg-white/[0.06] cursor-pointer"
+                        >
+                          {copiedToken === copyKey ? (
+                            <Check className="w-3 h-3 text-[#14B87A]" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={busyId === `dev-${license.id}`}
+                        onClick={() => void handleUnbind(idx, parsed.label)}
+                        aria-label={`Unbind workstation ${parsed.label}`}
+                        className="p-1.5 text-[#8E98A8] hover:text-[#E05260] rounded hover:bg-[#E05260]/10 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
                 </div>
               );
             })}

@@ -45,6 +45,11 @@ import {
   setSecurityAuditPersistenceListener,
 } from './security.ts';
 import {
+  getEmailDeliveryStatus,
+  isEmailConfigured,
+  sendLicenseConfirmationEmail,
+} from './emailService.ts';
+import {
   bankOrdersById,
   bankOrdersByTransferId,
   bankOrdersByUid,
@@ -63,6 +68,16 @@ import {
   type BankOrderStatus,
   type ServerBankOrderRecord,
 } from './plaidService.ts';
+import {
+  capturePayPalOrder,
+  checkPayPalHealth,
+  createPayPalOrder,
+  getPayPalEnv,
+  isPayPalConfigured,
+  isPayPalWebhookConfigured,
+  validatePayPalOrderId,
+  verifyPayPalWebhookSignature,
+} from './paypalService.ts';
 import {
   deletePromoCodeDoc,
   findLicenseByKeyDoc,
@@ -182,9 +197,31 @@ function isLikelyStripePublishableKey(value: string): boolean {
 const STRIPE_SECRET_KEY = normalizeSecret(process.env.STRIPE_SECRET_KEY);
 const STRIPE_PUBLISHABLE_KEY = normalizeSecret(process.env.STRIPE_PUBLISHABLE_KEY);
 const STRIPE_WEBHOOK_SECRET = normalizeSecret(process.env.STRIPE_WEBHOOK_SECRET);
-const GOOGLE_PAY_MERCHANT_ID = normalizeSecret(process.env.GOOGLE_PAY_MERCHANT_ID);
-const GOOGLE_PAY_MERCHANT_NAME =
-  normalizeSecret(process.env.GOOGLE_PAY_MERCHANT_NAME) || 'MaximeFX Trading Systems';
+function isLikelyTokenOrSecret(value: string): boolean {
+  if (!value) return false;
+  return /^(nfp_|sk_(test|live)_|pk_(test|live)_|rk_(test|live)_|ghp_|github_pat_|whsec_|xox[baprs]-|eyJ|AIza)/i.test(
+    value,
+  );
+}
+
+const RAW_GOOGLE_PAY_MERCHANT_ID = normalizeSecret(process.env.GOOGLE_PAY_MERCHANT_ID);
+const RAW_GOOGLE_PAY_MERCHANT_NAME = normalizeSecret(process.env.GOOGLE_PAY_MERCHANT_NAME);
+const GOOGLE_PAY_MERCHANT_ID_MISCONFIGURED = Boolean(
+  RAW_GOOGLE_PAY_MERCHANT_ID &&
+    (isLikelyTokenOrSecret(RAW_GOOGLE_PAY_MERCHANT_ID) ||
+      !/^[A-Za-z0-9_-]{6,40}$/.test(RAW_GOOGLE_PAY_MERCHANT_ID)),
+);
+const GOOGLE_PAY_MERCHANT_NAME_MISCONFIGURED = Boolean(
+  RAW_GOOGLE_PAY_MERCHANT_NAME && isLikelyTokenOrSecret(RAW_GOOGLE_PAY_MERCHANT_NAME),
+);
+const GOOGLE_PAY_MERCHANT_ID = GOOGLE_PAY_MERCHANT_ID_MISCONFIGURED
+  ? ''
+  : RAW_GOOGLE_PAY_MERCHANT_ID;
+const GOOGLE_PAY_MERCHANT_NAME = GOOGLE_PAY_MERCHANT_NAME_MISCONFIGURED
+  ? 'MaximeFX Trading Systems'
+  : RAW_GOOGLE_PAY_MERCHANT_NAME || 'MaximeFX Trading Systems';
+const GOOGLE_PAY_MISCONFIGURED =
+  GOOGLE_PAY_MERCHANT_ID_MISCONFIGURED || GOOGLE_PAY_MERCHANT_NAME_MISCONFIGURED;
 const GOOGLE_PAY_ENV: 'TEST' | 'PRODUCTION' =
   (process.env.GOOGLE_PAY_ENV || '').trim().toUpperCase() === 'PRODUCTION'
     ? 'PRODUCTION'
@@ -604,6 +641,7 @@ async function verifyBearerUser(req: Request, res: Response): Promise<VerifiedCa
 }
 
 const KEY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const issuedLicenseKeys = new Set<string>();
 
 function generateSegment(len = 4): string {
   const bytes = crypto.randomBytes(len);
@@ -615,7 +653,17 @@ function generateSegment(len = 4): string {
 }
 
 function generateLicenseKey(): string {
-  return `MFX-${generateSegment(4)}-${generateSegment(4)}-${generateSegment(4)}`;
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const candidate = `MFX-${generateSegment(4)}-${generateSegment(4)}-${generateSegment(4)}`;
+    if (!issuedLicenseKeys.has(candidate)) {
+      issuedLicenseKeys.add(candidate);
+      return candidate;
+    }
+  }
+  // Extremely unlikely fallback with extra entropy segment suffix
+  const fallback = `MFX-${generateSegment(4)}-${generateSegment(4)}-${generateSegment(4)}`;
+  issuedLicenseKeys.add(fallback);
+  return fallback;
 }
 
 function signValue(payload: string): string {
@@ -734,7 +782,7 @@ interface FulfillmentRecord {
     productIds: string[];
     totalCents: number;
     currency: 'USD';
-    paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay';
+    paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay' | 'paypal';
     paymentStatus: 'paid' | 'refunded';
     receiptRef: string;
     billingName: string;
@@ -838,6 +886,9 @@ function recordFulfillment(uid: string, record: FulfillmentRecord): FulfillmentR
     return existing;
   }
   fulfillmentsByRef.set(record.externalRef, record);
+  for (const lic of record.licenses) {
+    if (lic.licenseKey) issuedLicenseKeys.add(lic.licenseKey);
+  }
   const currentList = fulfillmentsByUid.get(uid) || [];
   currentList.unshift(record);
   // Keep latest 50 per user in memory
@@ -903,7 +954,7 @@ function buildFulfillmentFromItems(params: {
   eventType: string;
   uid: string;
   items: { productId: string; planType: BillingPlan }[];
-  paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay';
+  paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay' | 'paypal';
   receiptRef: string;
   billingName: string;
   last4: string;
@@ -1248,6 +1299,21 @@ const adminCreatePromoSchema = z.object({
   active: z.boolean().optional(),
 });
 
+const adminBulkPromoSchema = z.object({
+  prefix: z.string().trim().min(2).max(12).regex(/^[A-Za-z0-9_-]+$/),
+  count: z.number().int().min(1).max(25),
+  discountType: z.enum(['percent', 'fixed_cents']),
+  discountValue: z.number().int().min(1).max(100000),
+  label: z.string().trim().max(80).optional(),
+  maxRedemptions: z.number().int().min(1).max(100000).optional(),
+  expiresAt: z.string().max(40).optional(),
+});
+
+const publicVerifyLicenseSchema = z.object({
+  licenseKey: z.string().trim().min(4).max(40),
+  keySignature: z.string().trim().max(128).optional(),
+});
+
 const plaidLinkTokenSchema = z.object({
   legalName: z.string().trim().min(2).max(120).optional(),
 });
@@ -1292,6 +1358,16 @@ const confirmSandboxSchema = z.object({
 const rotateLicenseSchema = z.object({
   productId: z.string().regex(/^[a-z0-9-]+$/).max(64),
   licenseId: z.string().regex(/^[a-zA-Z0-9_-]+$/).max(128),
+  currentLicenseKey: z.string().regex(/^(MFX|MRDN)-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/),
+  currentKeySignature: z.string().min(16).max(128),
+  planType: z.enum(['starter_trial', 'monthly', 'lifetime']),
+});
+
+const verifySignatureSchema = z.object({
+  productId: z.string().regex(/^[a-z0-9-]+$/).max(64),
+  licenseKey: z.string().regex(/^(MFX|MRDN)-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/),
+  keySignature: z.string().min(16).max(128),
+  planType: z.enum(['starter_trial', 'monthly', 'lifetime']),
 });
 
 const downloadSchema = z.object({
@@ -1716,14 +1792,20 @@ export function createApiApp(): express.Express {
   app.use('/api/licenses/audit-logs', auditRateLimit);
   app.use('/api/licenses/verify-hardware', licenseVerifyLimit, licenseVerifyBruteForceLimit);
   app.use('/api/licenses/bind-hardware', licenseVerifyLimit, licenseVerifyBruteForceLimit);
+  app.use('/api/licenses/public-verify', licenseVerifyLimit);
   app.use('/api/licenses/rotate', licenseVerifyLimit);
   app.use('/api/licenses', licenseRateLimit);
   app.use('/api/checkout/whop-health', healthProbeLimit);
+  app.use('/api/checkout/paypal-health', healthProbeLimit);
   app.use('/api/checkout/plaid-health', healthProbeLimit);
   app.use('/api/checkout/confirm-sandbox', paymentVerifyLimit);
   app.use('/api/checkout/verify-whop', paymentVerifyLimit);
   app.use('/api/checkout/verify-stripe', paymentVerifyLimit);
   app.use('/api/checkout/stripe-payment-intent', paymentVerifyLimit);
+  app.use('/api/checkout/stripe-charge-saved', paymentVerifyLimit);
+  app.use('/api/checkout/stripe-billing-portal', paymentVerifyLimit);
+  app.use('/api/checkout/paypal-create-order', paymentVerifyLimit);
+  app.use('/api/checkout/paypal-capture-order', paymentVerifyLimit);
   app.use('/api/checkout', checkoutRateLimit);
   app.use('/api/payments', checkoutRateLimit);
   app.use('/api/download', downloadRateLimit);
@@ -2117,17 +2199,55 @@ export function createApiApp(): express.Express {
             /^[a-zA-Z0-9_-]+$/.test(uid) &&
             items
           ) {
-            buildFulfillmentFromItems({
+            let last4 = '4242';
+            let billingName = String(session.customer_details?.name || 'MaximeFX Member').slice(0, 120);
+            if (typeof session.payment_intent === 'string' && session.payment_intent.startsWith('pi_')) {
+              try {
+                const pi = await stripeClient.paymentIntents.retrieve(session.payment_intent, {
+                  expand: ['latest_charge'],
+                });
+                const latestCharge = pi.latest_charge;
+                if (latestCharge && typeof latestCharge === 'object') {
+                  const cardLast4 = latestCharge.payment_method_details?.card?.last4;
+                  if (cardLast4 && /^\d{4}$/.test(cardLast4)) last4 = cardLast4;
+                  if (latestCharge.billing_details?.name) {
+                    billingName = String(latestCharge.billing_details.name).slice(0, 120);
+                  }
+                }
+              } catch {
+                // Keep safe defaults when charge expansion is unavailable
+              }
+            }
+            const promoCodeMeta = String(session.metadata?.promoCode || '').trim().toUpperCase();
+            if (promoCodeMeta) {
+              void incrementPromoRedemptionDoc(promoCodeMeta);
+            }
+            const fulfillment = buildFulfillmentFromItems({
               externalRef: session.id,
               eventType: event.type,
               uid,
               items,
               paymentMethod: 'stripe',
               receiptRef: `STR-${session.id.slice(-8).toUpperCase()}`,
-              billingName: String(session.customer_details?.name || 'MaximeFX Member').slice(0, 120),
-              last4: '4242',
+              billingName,
+              last4,
               amountTotalCents: typeof session.amount_total === 'number' ? session.amount_total : undefined,
             });
+            const customerEmail = String(
+              session.customer_details?.email || session.customer_email || '',
+            ).trim();
+            if (customerEmail) {
+              const dashUrl = `${process.env.APP_URL || process.env.URL || 'https://maximefx.com'}/`;
+              void sendLicenseConfirmationEmail({
+                externalRef: session.id,
+                toEmail: customerEmail,
+                billingName,
+                receiptRef: fulfillment.order.receiptRef,
+                totalCents: fulfillment.order.totalCents,
+                licenses: fulfillment.licenses,
+                dashboardUrl: dashUrl,
+              });
+            }
             logOutcome = `Fulfilled Stripe checkout session ${session.id.slice(-8).toUpperCase()} (${items.length} item${items.length === 1 ? '' : 's'}).`;
           } else {
             logOutcome = `Logged Stripe checkout session (${session.payment_status || 'unpaid'}).`;
@@ -2141,18 +2261,55 @@ export function createApiApp(): express.Express {
           logCurrency = String(intent.currency || 'usd').toUpperCase();
           if (uid) logUid = uid;
           if (/^[a-zA-Z0-9_-]+$/.test(uid) && items) {
-            buildFulfillmentFromItems({
+            let last4 = '4242';
+            let billingName = 'MaximeFX Member';
+            if (typeof intent.latest_charge === 'string' && intent.latest_charge.startsWith('ch_')) {
+              try {
+                const charge = await stripeClient.charges.retrieve(intent.latest_charge);
+                const cardLast4 = charge.payment_method_details?.card?.last4;
+                if (cardLast4 && /^\d{4}$/.test(cardLast4)) last4 = cardLast4;
+                if (charge.billing_details?.name) {
+                  billingName = String(charge.billing_details.name).slice(0, 120);
+                }
+              } catch {
+                // Keep safe defaults when charge lookup is unavailable
+              }
+            } else if (intent.latest_charge && typeof intent.latest_charge === 'object') {
+              const cardLast4 = intent.latest_charge.payment_method_details?.card?.last4;
+              if (cardLast4 && /^\d{4}$/.test(cardLast4)) last4 = cardLast4;
+              if (intent.latest_charge.billing_details?.name) {
+                billingName = String(intent.latest_charge.billing_details.name).slice(0, 120);
+              }
+            }
+            const promoCodeMeta = String(intent.metadata?.promoCode || '').trim().toUpperCase();
+            if (promoCodeMeta) {
+              void incrementPromoRedemptionDoc(promoCodeMeta);
+            }
+            const fulfillment = buildFulfillmentFromItems({
               externalRef: intent.id,
               eventType: event.type,
               uid,
               items,
               paymentMethod: 'stripe',
               receiptRef: `STR-${intent.id.slice(-8).toUpperCase()}`,
-              billingName: 'MaximeFX Member',
-              last4: '4242',
+              billingName,
+              last4,
               amountTotalCents: typeof intent.amount_received === 'number' ? intent.amount_received : undefined,
             });
-            logOutcome = `Fulfilled Stripe payment intent ${intent.id.slice(-8).toUpperCase()}.`;
+            const receiptEmail = String(intent.receipt_email || '').trim();
+            if (receiptEmail) {
+              const dashUrl = `${process.env.APP_URL || process.env.URL || 'https://maximefx.com'}/`;
+              void sendLicenseConfirmationEmail({
+                externalRef: intent.id,
+                toEmail: receiptEmail,
+                billingName,
+                receiptRef: fulfillment.order.receiptRef,
+                totalCents: fulfillment.order.totalCents,
+                licenses: fulfillment.licenses,
+                dashboardUrl: dashUrl,
+              });
+            }
+            logOutcome = `Fulfilled Stripe payment intent ${intent.id.slice(-8).toUpperCase()} (•••• ${last4}).`;
           }
         } else if (event.type === 'charge.refunded') {
           const charge = event.data.object as Stripe.Charge;
@@ -2714,20 +2871,33 @@ export function createApiApp(): express.Express {
       stripePublishableKey: stripeModeMatches ? STRIPE_PUBLISHABLE_KEY : '',
       stripeElementsEnabled: Boolean(stripeClient && stripeModeMatches),
       stripeWebhookConfigured: Boolean(stripeClient && STRIPE_WEBHOOK_SECRET),
+      paypalConfigured: isPayPalConfigured(),
+      paypalEnv: getPayPalEnv(),
+      paypalWebhookConfigured: isPayPalWebhookConfigured(),
       plaidConfigured: isPlaidConfigured(),
       plaidEnv: getPlaidEnv(),
       googlePayConfigured: Boolean(GOOGLE_PAY_MERCHANT_ID && stripeClient),
+      googlePayMisconfigured: GOOGLE_PAY_MISCONFIGURED,
       googlePayMerchantId: GOOGLE_PAY_MERCHANT_ID || '',
       googlePayMerchantName: GOOGLE_PAY_MERCHANT_NAME,
       googlePayEnv: GOOGLE_PAY_ENV,
       googlePayGateway: stripeClient && GOOGLE_PAY_MERCHANT_ID ? 'stripe' : 'sandbox',
       manualBankEnabled: true,
       webhookConfigured: Boolean(
-        WHOP_WEBHOOK_SECRET || (stripeClient && STRIPE_WEBHOOK_SECRET) || isPlaidConfigured(),
+        WHOP_WEBHOOK_SECRET ||
+          (stripeClient && STRIPE_WEBHOOK_SECRET) ||
+          isPlaidConfigured() ||
+          isPayPalWebhookConfigured(),
       ),
       webhookEndpoint: WHOP_WEBHOOK_SECRET || whopActive || !stripeClient ? '/api/webhooks/whop' : '/api/webhooks/stripe',
       currency: 'USD',
     });
+  });
+
+  // Safe credential health check for PayPal Orders v2 (never exposes secrets).
+  app.get('/api/checkout/paypal-health', async (_req: Request, res: Response) => {
+    const result = await checkPayPalHealth();
+    res.json(result);
   });
 
   // Safe credential health check against the single configured Whop environment (never exposes secrets).
@@ -3744,19 +3914,153 @@ export function createApiApp(): express.Express {
     res.json({ license });
   });
 
+  // Public zero-PII license key verification (for buyers, partners, and support checks)
+  app.post('/api/licenses/public-verify', (req: Request, res: Response) => {
+    const parsed = publicVerifyLicenseSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please enter a valid license serial key.' });
+      return;
+    }
+
+    const normalizedKey = parsed.data.licenseKey.toUpperCase();
+    const validFormat = /^(MFX|MRDN)-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(normalizedKey);
+    const parts = normalizedKey.split('-');
+    const maskedKey = validFormat ? `${parts[0]}-••••-••••-${parts[3]}` : 'INVALID';
+
+    if (!validFormat) {
+      res.json({
+        validFormat: false,
+        found: false,
+        maskedKey,
+        status: 'invalid_format',
+        signatureChecked: false,
+        signatureValid: false,
+        checkedAt: new Date().toISOString(),
+      });
+      return;
+    }
+
+    let matchedRecord: {
+      uid: string;
+      paymentStatus: string;
+      lic: FulfilledLicenseItem;
+    } | null = null;
+
+    for (const record of fulfillmentsByRef.values()) {
+      const lic = record.licenses.find((l) => l.licenseKey.toUpperCase() === normalizedKey);
+      if (lic) {
+        matchedRecord = {
+          uid: record.order.ownerId,
+          paymentStatus: record.order.paymentStatus,
+          lic,
+        };
+        break;
+      }
+    }
+
+    const signatureInput = parsed.data.keySignature?.trim() || '';
+    if (!matchedRecord) {
+      const knownInRegistry = issuedLicenseKeys.has(normalizedKey);
+      res.json({
+        validFormat: true,
+        found: knownInRegistry,
+        maskedKey,
+        status: knownInRegistry ? 'issued' : 'not_found',
+        signatureChecked: false,
+        signatureValid: false,
+        checkedAt: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const expired =
+      matchedRecord.lic.planType !== 'lifetime' &&
+      Boolean(matchedRecord.lic.expiresAt) &&
+      Number.isFinite(Date.parse(matchedRecord.lic.expiresAt)) &&
+      Date.parse(matchedRecord.lic.expiresAt) < Date.now();
+    const status =
+      matchedRecord.paymentStatus === 'refunded'
+        ? 'revoked'
+        : expired
+          ? 'expired'
+          : 'active';
+
+    const signatureValid = signatureInput
+      ? safeEqualHex(signatureInput.toLowerCase(), matchedRecord.lic.keySignature.toLowerCase())
+      : false;
+
+    res.json({
+      validFormat: true,
+      found: true,
+      maskedKey,
+      status,
+      productName: matchedRecord.lic.productName,
+      planType: matchedRecord.lic.planType,
+      seatLimit: matchedRecord.lic.seatLimit,
+      expiresAt: matchedRecord.lic.expiresAt,
+      signatureChecked: Boolean(signatureInput),
+      signatureValid,
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/licenses/verify-signature', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+
+    const parsed = verifySignatureSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid license verification request.' });
+      return;
+    }
+
+    const valid = verifyLicenseSignature({
+      uid: caller.uid,
+      productId: parsed.data.productId,
+      licenseKey: parsed.data.licenseKey,
+      planType: parsed.data.planType,
+      keySignature: parsed.data.keySignature,
+    });
+
+    const fingerprint = `${parsed.data.keySignature.slice(0, 8).toUpperCase()}…${parsed.data.keySignature.slice(-8).toUpperCase()}`;
+    res.json({
+      valid,
+      algorithm: 'HMAC-SHA256',
+      fingerprint,
+      verifiedAt: new Date().toISOString(),
+    });
+  });
+
   app.post('/api/licenses/rotate', async (req: Request, res: Response) => {
     const caller = await verifyBearerUser(req, res);
     if (!caller) return;
 
     const parsed = rotateLicenseSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid license rotation request.' });
+      res.status(400).json({ error: 'Valid existing license key and signature are required to rotate.' });
       return;
     }
     const product = getProductById(parsed.data.productId);
     const indicator = indicatorAllowlist.get(parsed.data.productId);
     if (!product && !indicator) {
       res.status(404).json({ error: 'Product not found.' });
+      return;
+    }
+    const sigValid = verifyLicenseSignature({
+      uid: caller.uid,
+      productId: parsed.data.productId,
+      licenseKey: parsed.data.currentLicenseKey,
+      planType: parsed.data.planType,
+      keySignature: parsed.data.currentKeySignature,
+    });
+    if (!sigValid) {
+      recordSecurityEvent({
+        event: 'license.hwid_failed',
+        req,
+        uid: caller.uid,
+        detail: `Blocked unauthorized license rotation attempt for ${parsed.data.productId}`,
+      });
+      res.status(403).json({ error: 'Existing license signature could not be verified for your account.' });
       return;
     }
     const licenseKey = generateLicenseKey();
@@ -4550,10 +4854,34 @@ export function createApiApp(): express.Express {
         stripeConfigured: Boolean(stripeClient),
         whopWebhookConfigured: Boolean(WHOP_WEBHOOK_SECRET),
         stripeWebhookConfigured: Boolean(stripeClient && STRIPE_WEBHOOK_SECRET),
+        paypalConfigured: isPayPalConfigured(),
+        paypalEnv: getPayPalEnv(),
+        paypalWebhookConfigured: isPayPalWebhookConfigured(),
         plaidConfigured: isPlaidConfigured(),
         plaidEnv: getPlaidEnv(),
         googlePayConfigured: Boolean(GOOGLE_PAY_MERCHANT_ID && stripeClient),
+        googlePayMisconfigured: GOOGLE_PAY_MISCONFIGURED,
         googlePayEnv: GOOGLE_PAY_ENV,
+        configWarnings: [
+          ...(GOOGLE_PAY_MERCHANT_ID_MISCONFIGURED
+            ? [
+                {
+                  key: 'GOOGLE_PAY_MERCHANT_ID',
+                  message:
+                    'Contains a token-like or invalid merchant ID value. Value has been suppressed from client responses — replace it with your Google Pay Business Console Merchant ID or leave blank for TEST mode.',
+                },
+              ]
+            : []),
+          ...(GOOGLE_PAY_MERCHANT_NAME_MISCONFIGURED
+            ? [
+                {
+                  key: 'GOOGLE_PAY_MERCHANT_NAME',
+                  message:
+                    'Contains a token-like secret value instead of a display name. Value has been suppressed — set it to your business name (e.g. MaximeFX Trading Systems).',
+                },
+              ]
+            : []),
+        ],
         firebaseAdminReady: Boolean(tokenVerifierApp),
         firebaseServiceAccountConfigured,
         firebaseProjectMatchesClient,
@@ -4563,6 +4891,7 @@ export function createApiApp(): express.Express {
         firestoreDegraded: persistence.degraded,
         firestoreDatabaseId: persistence.databaseId,
         adminPasscodeConfigured: Boolean(ADMIN_PASSCODE),
+        emailConfigured: isEmailConfigured(),
         isProduction: IS_PROD,
         nodeVersion: process.version,
         uptimeSeconds: Math.floor(process.uptime()),
@@ -4974,6 +5303,8 @@ export function createApiApp(): express.Express {
       gatewayNote = 'Stripe key is not configured on this server; refund recorded locally only.';
     } else if (fulfillment?.order.paymentMethod === 'whop' || paymentMethodHint === 'whop') {
       gatewayNote = 'Whop refunds must be finalized in the Whop Dashboard; order marked refunded and licenses revoked here.';
+    } else if (fulfillment?.order.paymentMethod === 'paypal' || paymentMethodHint === 'paypal') {
+      gatewayNote = 'PayPal refunds must be finalized in your PayPal Business Dashboard; order marked refunded and licenses revoked here.';
     } else {
       gatewayNote = 'Order marked refunded and associated licenses revoked.';
     }
@@ -5089,6 +5420,61 @@ export function createApiApp(): express.Express {
     promoCodesByCode.set(code, record);
     await savePromoCodeDoc(record);
     res.json({ ok: true, promo: record });
+  });
+
+  app.post('/api/admin/promos/bulk', async (req: Request, res: Response) => {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const parsed = adminBulkPromoSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid bulk promo settings. Use a 2–12 char prefix and 1–25 codes.' });
+      return;
+    }
+    if (parsed.data.discountType === 'percent' && parsed.data.discountValue > 90) {
+      res.status(400).json({ error: 'Percentage discount cannot exceed 90%.' });
+      return;
+    }
+
+    const prefix = parsed.data.prefix.toUpperCase();
+    const nowIso = new Date().toISOString();
+    const created: PersistedPromoCode[] = [];
+    const seen = new Set<string>();
+    const defaultLabel =
+      parsed.data.label ||
+      (parsed.data.discountType === 'percent'
+        ? `${parsed.data.discountValue}% off`
+        : `$${(parsed.data.discountValue / 100).toFixed(2)} off`);
+
+    for (let i = 0; i < parsed.data.count; i += 1) {
+      let code = '';
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        const candidate = `${prefix}-${generateSegment(5)}`.slice(0, 24);
+        if (!seen.has(candidate) && !promoCodesByCode.has(candidate)) {
+          code = candidate;
+          break;
+        }
+      }
+      if (!code) continue;
+      seen.add(code);
+      const record: PersistedPromoCode = {
+        code,
+        discountType: parsed.data.discountType,
+        discountValue: parsed.data.discountValue,
+        label: defaultLabel,
+        active: true,
+        maxRedemptions: parsed.data.maxRedemptions,
+        redemptions: 0,
+        expiresAt: parsed.data.expiresAt || undefined,
+        createdBy: admin.label,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      promoCodesByCode.set(code, record);
+      await savePromoCodeDoc(record);
+      created.push(record);
+    }
+
+    res.json({ ok: true, count: created.length, promos: created });
   });
 
   app.delete('/api/admin/promos/:code', async (req: Request, res: Response) => {
@@ -5226,7 +5612,20 @@ export function createApiApp(): express.Express {
     };
 
     const persistence = getPersistenceStatus();
-    const [whop, stripe, plaid] = await Promise.all([probeWhop(), probeStripe(), probePlaid()]);
+    const [whop, stripe, plaid, paypalHealth] = await Promise.all([
+      probeWhop(),
+      probeStripe(),
+      probePlaid(),
+      checkPayPalHealth(),
+    ]);
+    const paypal = {
+      provider: 'paypal' as const,
+      configured: paypalHealth.configured,
+      ok: paypalHealth.ok,
+      latencyMs: paypalHealth.latencyMs,
+      mode: paypalHealth.environment,
+      detail: paypalHealth.detail,
+    };
     const firebase = {
       provider: 'firebase',
       configured: Boolean(tokenVerifierApp),
@@ -5255,24 +5654,26 @@ export function createApiApp(): express.Express {
     const google_pay = {
       provider: 'google_pay' as const,
       configured: googlePayConfigured,
-      ok: googlePayConfigured && (GOOGLE_PAY_ENV !== 'PRODUCTION' || googlePayLiveReady),
+      ok: !GOOGLE_PAY_MISCONFIGURED && googlePayConfigured && (GOOGLE_PAY_ENV !== 'PRODUCTION' || googlePayLiveReady),
       latencyMs: 0,
       mode: GOOGLE_PAY_ENV === 'PRODUCTION' ? 'production' : 'test',
-      detail: googlePayLiveReady
-        ? 'Production merchant ID and Stripe gateway key are configured.'
-        : GOOGLE_PAY_ENV === 'PRODUCTION'
-          ? 'PRODUCTION mode requires both GOOGLE_PAY_MERCHANT_ID and STRIPE_SECRET_KEY.'
-          : googlePayConfigured
-            ? 'TEST mode active with merchant ID and Stripe gateway ready.'
-            : !GOOGLE_PAY_MERCHANT_ID && !stripeClient
-              ? 'Sandbox active. Set GOOGLE_PAY_MERCHANT_ID and STRIPE_SECRET_KEY for live charges.'
-              : !GOOGLE_PAY_MERCHANT_ID
-                ? 'Stripe ready; set GOOGLE_PAY_MERCHANT_ID to enable live Google Pay.'
-                : 'GOOGLE_PAY_MERCHANT_ID set; connect STRIPE_SECRET_KEY to process live tokens.',
+      detail: GOOGLE_PAY_MISCONFIGURED
+        ? 'Misconfigured token-like value detected in GOOGLE_PAY_MERCHANT_ID or GOOGLE_PAY_MERCHANT_NAME (suppressed for safety). Replace with valid merchant details or clear the env var.'
+        : googlePayLiveReady
+          ? 'Production merchant ID and Stripe gateway key are configured.'
+          : GOOGLE_PAY_ENV === 'PRODUCTION'
+            ? 'PRODUCTION mode requires both GOOGLE_PAY_MERCHANT_ID and STRIPE_SECRET_KEY.'
+            : googlePayConfigured
+              ? 'TEST mode active with merchant ID and Stripe gateway ready.'
+              : !GOOGLE_PAY_MERCHANT_ID && !stripeClient
+                ? 'Sandbox active. Set GOOGLE_PAY_MERCHANT_ID and STRIPE_SECRET_KEY for live charges.'
+                : !GOOGLE_PAY_MERCHANT_ID
+                  ? 'Stripe ready; set GOOGLE_PAY_MERCHANT_ID to enable live Google Pay.'
+                  : 'GOOGLE_PAY_MERCHANT_ID set; connect STRIPE_SECRET_KEY to process live tokens.',
     };
 
     res.json({
-      providers: [whop, stripe, plaid, google_pay, firebase],
+      providers: [whop, stripe, paypal, plaid, google_pay, firebase],
       checkedAt: new Date().toISOString(),
     });
   });
@@ -6575,6 +6976,315 @@ export function createApiApp(): express.Express {
     }
   });
 
+  const stripeCustomerByUid = new Map<string, string>();
+  const SAFE_STRIPE_UID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+  const SAFE_STRIPE_PM_PATTERN = /^pm_[a-zA-Z0-9_]+$/;
+
+  const stripePaymentIntentSchema = createCheckoutSchema.extend({
+    saveCard: z.boolean().optional(),
+  });
+
+  const stripeChargeSavedSchema = z.object({
+    items: z.array(cartItemSchema).min(1).max(10),
+    paymentMethodId: z.string().trim().regex(SAFE_STRIPE_PM_PATTERN),
+    promoCode: z.string().trim().max(32).optional(),
+    referralCode: z.string().trim().max(24).optional(),
+    billingName: z.string().trim().max(120).optional(),
+  });
+
+  async function getOrCreateStripeCustomer(caller: VerifiedCaller): Promise<Stripe.Customer> {
+    if (!stripeClient) {
+      throw new Error('Stripe is not configured.');
+    }
+    if (!SAFE_STRIPE_UID_PATTERN.test(caller.uid)) {
+      throw new Error('Invalid member identifier.');
+    }
+
+    const cachedId = stripeCustomerByUid.get(caller.uid);
+    if (cachedId) {
+      try {
+        const existing = await stripeClient.customers.retrieve(cachedId);
+        if (!('deleted' in existing && existing.deleted)) {
+          return existing as Stripe.Customer;
+        }
+      } catch {
+        // Fall through to lookup/create
+      }
+      stripeCustomerByUid.delete(caller.uid);
+    }
+
+    try {
+      const searched = await stripeClient.customers.search({
+        query: `metadata['uid']:'${caller.uid}'`,
+        limit: 1,
+      });
+      const match = searched.data.find((c) => !('deleted' in c && c.deleted));
+      if (match) {
+        stripeCustomerByUid.set(caller.uid, match.id);
+        return match;
+      }
+    } catch {
+      // Search may be unavailable in older/restricted environments; fall back below.
+    }
+
+    if (caller.email && caller.emailVerified) {
+      try {
+        const listed = await stripeClient.customers.list({
+          email: caller.email,
+          limit: 5,
+        });
+        const ownMatch = listed.data.find(
+          (c) => !('deleted' in c && c.deleted) && c.metadata?.uid === caller.uid,
+        );
+        if (ownMatch) {
+          stripeCustomerByUid.set(caller.uid, ownMatch.id);
+          return ownMatch;
+        }
+        const untagged = listed.data.find(
+          (c) => !('deleted' in c && c.deleted) && !c.metadata?.uid,
+        );
+        if (untagged) {
+          const bound = await stripeClient.customers.update(untagged.id, {
+            metadata: { ...untagged.metadata, uid: caller.uid },
+          });
+          stripeCustomerByUid.set(caller.uid, bound.id);
+          return bound;
+        }
+      } catch {
+        // Proceed to create a fresh customer bound to caller.uid
+      }
+    }
+
+    const created = await stripeClient.customers.create({
+      email: caller.email || undefined,
+      metadata: { uid: caller.uid },
+    });
+    stripeCustomerByUid.set(caller.uid, created.id);
+    return created;
+  }
+
+  function sanitizeSavedCard(pm: Stripe.PaymentMethod) {
+    return {
+      id: pm.id,
+      brand: pm.card?.brand || 'card',
+      last4: pm.card?.last4 || '••••',
+      expMonth: pm.card?.exp_month || 0,
+      expYear: pm.card?.exp_year || 0,
+    };
+  }
+
+  app.get('/api/checkout/stripe-payment-methods', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+
+    if (!stripeClient || !stripeModeMatches) {
+      res.json({ enabled: false, paymentMethods: [] });
+      return;
+    }
+
+    try {
+      const customer = await getOrCreateStripeCustomer(caller);
+      const list = await stripeClient.paymentMethods.list({
+        customer: customer.id,
+        type: 'card',
+        limit: 10,
+      });
+      res.json({
+        enabled: true,
+        paymentMethods: list.data.map(sanitizeSavedCard),
+      });
+    } catch (err) {
+      console.error(
+        '[Stripe saved cards list error]',
+        err instanceof Error ? err.message : 'unknown error',
+      );
+      res.status(502).json({ error: 'Unable to load saved cards right now.' });
+    }
+  });
+
+  app.get('/api/checkout/stripe-billing-summary', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+
+    if (!stripeClient || !stripeModeMatches) {
+      res.json({
+        enabled: false,
+        subscriptions: [],
+        invoices: [],
+        hasPaymentFailure: false,
+        pastDueCount: 0,
+        openInvoiceCount: 0,
+      });
+      return;
+    }
+
+    try {
+      const customer = await getOrCreateStripeCustomer(caller);
+      const [subsList, invList] = await Promise.all([
+        stripeClient.subscriptions.list({
+          customer: customer.id,
+          status: 'all',
+          limit: 20,
+        }),
+        stripeClient.invoices.list({
+          customer: customer.id,
+          limit: 25,
+        }),
+      ]);
+
+      const subscriptions = subsList.data.map((sub) => {
+        const firstItem = sub.items?.data?.[0];
+        const periodEndSec = firstItem?.current_period_end;
+        const price = firstItem?.price;
+        return {
+          id: sub.id,
+          status: sub.status,
+          currentPeriodEnd:
+            typeof periodEndSec === 'number' ? new Date(periodEndSec * 1000).toISOString() : null,
+          cancelAtPeriodEnd: Boolean(sub.cancel_at_period_end),
+          amountCents: typeof price?.unit_amount === 'number' ? price.unit_amount : 0,
+          currency: String(price?.currency || sub.currency || 'usd').toUpperCase(),
+          interval: price?.recurring?.interval || 'month',
+          productLabel:
+            typeof price?.nickname === 'string' && price.nickname.trim()
+              ? price.nickname.trim()
+              : 'MaximeFX Subscription',
+        };
+      });
+
+      const invoices = invList.data.map((inv) => {
+        const safePdf =
+          typeof inv.invoice_pdf === 'string' && inv.invoice_pdf.startsWith('https://')
+            ? inv.invoice_pdf
+            : null;
+        const safeHosted =
+          typeof inv.hosted_invoice_url === 'string' && inv.hosted_invoice_url.startsWith('https://')
+            ? inv.hosted_invoice_url
+            : null;
+        return {
+          id: inv.id,
+          number: inv.number || inv.id.slice(-8).toUpperCase(),
+          status: inv.status || 'draft',
+          amountDueCents: typeof inv.amount_due === 'number' ? inv.amount_due : 0,
+          amountPaidCents: typeof inv.amount_paid === 'number' ? inv.amount_paid : 0,
+          currency: String(inv.currency || 'usd').toUpperCase(),
+          createdAt:
+            typeof inv.created === 'number' ? new Date(inv.created * 1000).toISOString() : null,
+          attemptCount: typeof inv.attempt_count === 'number' ? inv.attempt_count : 0,
+          invoicePdf: safePdf,
+          hostedInvoiceUrl: safeHosted,
+          description:
+            typeof inv.description === 'string' && inv.description.trim()
+              ? inv.description.trim().slice(0, 140)
+              : 'MaximeFX Software Billing',
+        };
+      });
+
+      const pastDueCount = subscriptions.filter((s) =>
+        ['past_due', 'unpaid', 'incomplete'].includes(s.status),
+      ).length;
+      const openInvoiceCount = invoices.filter(
+        (i) => (i.status === 'open' || i.status === 'uncollectible') && i.attemptCount > 0,
+      ).length;
+
+      res.json({
+        enabled: true,
+        subscriptions,
+        invoices,
+        hasPaymentFailure: pastDueCount > 0 || openInvoiceCount > 0,
+        pastDueCount,
+        openInvoiceCount,
+      });
+    } catch (err) {
+      console.error(
+        '[Stripe billing summary error]',
+        err instanceof Error ? err.message : 'unknown error',
+      );
+      res.status(502).json({ error: 'Unable to load Stripe billing history right now.' });
+    }
+  });
+
+  app.post('/api/checkout/stripe-billing-portal', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+
+    if (!stripeClient || !stripeModeMatches) {
+      res.status(503).json({
+        error: 'Stripe Billing Portal is not currently active. Add your matching Stripe keys in Settings → Secrets to enable self-service invoices and card management.',
+      });
+      return;
+    }
+
+    const originHeader = String(req.headers.origin || '').trim();
+    const configuredAppUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    let safeReturnUrl = configuredAppUrl || 'http://localhost:3000';
+    if (originHeader && /^https?:\/\/[a-zA-Z0-9.-]+(:[0-9]{1,5})?$/.test(originHeader)) {
+      safeReturnUrl = originHeader;
+    }
+
+    try {
+      const customer = await getOrCreateStripeCustomer(caller);
+      const session = await stripeClient.billingPortal.sessions.create({
+        customer: customer.id,
+        return_url: `${safeReturnUrl}/`,
+      });
+      res.json({ url: session.url });
+    } catch (err) {
+      console.error(
+        '[Stripe billing portal error]',
+        err instanceof Error ? err.message : 'unknown error',
+      );
+      res.status(502).json({
+        error: 'Unable to open Stripe Billing Portal. Confirm Customer Portal is enabled in your Stripe Dashboard settings.',
+      });
+    }
+  });
+
+  app.delete(
+    '/api/checkout/stripe-payment-methods/:id',
+    paymentVerifyLimit,
+    async (req: Request, res: Response) => {
+      const caller = await verifyBearerUser(req, res);
+      if (!caller) return;
+
+      if (!stripeClient || !stripeModeMatches) {
+        res.status(503).json({ error: 'Saved cards are not currently enabled on this server.' });
+        return;
+      }
+
+      const paymentMethodId = String(req.params.id || '').trim();
+      if (!SAFE_STRIPE_PM_PATTERN.test(paymentMethodId)) {
+        res.status(400).json({ error: 'Invalid payment method identifier.' });
+        return;
+      }
+
+      try {
+        const customer = await getOrCreateStripeCustomer(caller);
+        const pm = await stripeClient.paymentMethods.retrieve(paymentMethodId);
+        const pmCustomerId =
+          typeof pm.customer === 'string' ? pm.customer : pm.customer?.id || '';
+        if (!pmCustomerId || pmCustomerId !== customer.id) {
+          res.status(403).json({ error: 'Payment method does not belong to the signed-in member.' });
+          return;
+        }
+        await stripeClient.paymentMethods.detach(pm.id);
+        recordSecurityEvent({
+          event: 'stripe.saved_card_removed',
+          req,
+          uid: caller.uid,
+          detail: `Detached saved card •••• ${pm.card?.last4 || 'XXXX'}`,
+        });
+        res.json({ ok: true, id: pm.id });
+      } catch (err) {
+        console.error(
+          '[Stripe saved card delete error]',
+          err instanceof Error ? err.message : 'unknown error',
+        );
+        res.status(502).json({ error: 'Unable to remove saved card right now.' });
+      }
+    },
+  );
+
   app.post('/api/checkout/stripe-payment-intent', async (req: Request, res: Response) => {
     const caller = await verifyBearerUser(req, res);
     if (!caller) return;
@@ -6586,7 +7296,7 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const parsed = createCheckoutSchema.safeParse(req.body);
+    const parsed = stripePaymentIntentSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Please provide valid cart items.' });
       return;
@@ -6634,9 +7344,12 @@ export function createApiApp(): express.Express {
     ).slice(0, 500);
 
     try {
+      const customer = await getOrCreateStripeCustomer(caller);
       const intent = await stripeClient.paymentIntents.create({
         amount: Math.round(finalAmountCents),
         currency: 'usd',
+        customer: customer.id,
+        ...(parsed.data.saveCard ? { setup_future_usage: 'off_session' as const } : {}),
         automatic_payment_methods: { enabled: true },
         receipt_email: caller.email || undefined,
         description: summary.resolved
@@ -6656,7 +7369,7 @@ export function createApiApp(): express.Express {
         event: 'stripe.checkout_created',
         req,
         uid: caller.uid,
-        detail: `Created PaymentIntent ${intent.id.slice(-8).toUpperCase()} (${finalAmountCents} cents)`,
+        detail: `Created PaymentIntent ${intent.id.slice(-8).toUpperCase()} (${finalAmountCents} cents${parsed.data.saveCard ? ', saveCard' : ''})`,
       });
 
       res.json({
@@ -6672,6 +7385,201 @@ export function createApiApp(): express.Express {
         err instanceof Error ? err.message : 'unknown error',
       );
       res.status(502).json({ error: 'Unable to initialize card payment right now.' });
+    }
+  });
+
+  app.post('/api/checkout/stripe-charge-saved', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+
+    if (!stripeClient || !stripeModeMatches) {
+      res.status(503).json({
+        error: 'Saved card checkout is not currently enabled on this server.',
+      });
+      return;
+    }
+
+    const parsed = stripeChargeSavedSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please select a valid saved card and cart items.' });
+      return;
+    }
+
+    let summary;
+    try {
+      const overrides = await listCatalogOverrideDocs();
+      summary = buildPriceLineItems(parsed.data.items, overrides);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid product.' });
+      return;
+    }
+
+    const checkoutDiscount = await applyCheckoutDiscount({
+      promoCode: parsed.data.promoCode,
+      referralCode: parsed.data.referralCode,
+      subtotalCents: summary.totalCents,
+      buyerUid: caller.uid,
+    });
+    if (checkoutDiscount.error) {
+      res.status(400).json({ error: checkoutDiscount.error });
+      return;
+    }
+    const finalAmountCents = checkoutDiscount.applied
+      ? checkoutDiscount.totalCents
+      : summary.totalCents;
+
+    if (!Number.isFinite(finalAmountCents) || finalAmountCents < 50) {
+      res.status(400).json({ error: 'Order total must be at least $0.50 USD.' });
+      return;
+    }
+
+    let customer: Stripe.Customer;
+    let pm: Stripe.PaymentMethod;
+    try {
+      customer = await getOrCreateStripeCustomer(caller);
+      pm = await stripeClient.paymentMethods.retrieve(parsed.data.paymentMethodId);
+    } catch {
+      res.status(502).json({ error: 'Unable to verify selected saved card.' });
+      return;
+    }
+
+    const pmCustomerId = typeof pm.customer === 'string' ? pm.customer : pm.customer?.id || '';
+    if (!pmCustomerId || pmCustomerId !== customer.id) {
+      res.status(403).json({ error: 'Payment method does not belong to the signed-in member.' });
+      return;
+    }
+
+    const appliedPromoCode =
+      checkoutDiscount.applied && checkoutDiscount.kind === 'promo'
+        ? checkoutDiscount.code
+        : undefined;
+    const appliedReferralCode =
+      checkoutDiscount.applied && checkoutDiscount.kind === 'referral'
+        ? checkoutDiscount.code
+        : undefined;
+
+    const resolvedItems = summary.resolved.map((i) => ({
+      productId: i.productId,
+      planType: i.planType,
+    }));
+    const metadataItems = JSON.stringify(resolvedItems).slice(0, 500);
+
+    try {
+      const intent = await stripeClient.paymentIntents.create({
+        amount: Math.round(finalAmountCents),
+        currency: 'usd',
+        customer: customer.id,
+        payment_method: pm.id,
+        confirm: true,
+        off_session: true,
+        automatic_payment_methods: { enabled: true, allow_redirects: 'never' },
+        receipt_email: caller.email || undefined,
+        description: summary.resolved
+          .map((i) => i.productName)
+          .join(', ')
+          .slice(0, 200),
+        metadata: {
+          uid: caller.uid,
+          email: (caller.email || '').slice(0, 120),
+          items: metadataItems,
+          ...(appliedPromoCode ? { promoCode: appliedPromoCode } : {}),
+          ...(appliedReferralCode ? { referralCode: appliedReferralCode } : {}),
+        },
+        expand: ['latest_charge'],
+      });
+
+      if (intent.status === 'requires_action' && intent.client_secret) {
+        res.json({
+          requiresAction: true,
+          clientSecret: intent.client_secret,
+          paymentIntentId: intent.id,
+          amountCents: Math.round(finalAmountCents),
+          publishableKey: STRIPE_PUBLISHABLE_KEY,
+        });
+        return;
+      }
+
+      if (intent.status !== 'succeeded') {
+        res.status(402).json({ error: 'Your saved card could not complete this payment.' });
+        return;
+      }
+
+      let last4 = pm.card?.last4 || '4242';
+      let billingName = String(
+        parsed.data.billingName || pm.billing_details?.name || 'MaximeFX Member',
+      ).slice(0, 120);
+      const latestCharge = intent.latest_charge;
+      if (latestCharge && typeof latestCharge === 'object') {
+        const cardLast4 = latestCharge.payment_method_details?.card?.last4;
+        if (cardLast4 && /^\d{4}$/.test(cardLast4)) last4 = cardLast4;
+        if (latestCharge.billing_details?.name) {
+          billingName = String(latestCharge.billing_details.name).slice(0, 120);
+        }
+      }
+
+      if (appliedPromoCode) {
+        void incrementPromoRedemptionDoc(appliedPromoCode);
+      }
+
+      const fulfillment = buildFulfillmentFromItems({
+        externalRef: intent.id,
+        eventType: 'payment_intent.succeeded',
+        uid: caller.uid,
+        items: resolvedItems,
+        paymentMethod: 'stripe',
+        receiptRef: `STR-${intent.id.slice(-8).toUpperCase()}`,
+        billingName,
+        last4,
+        amountTotalCents:
+          typeof intent.amount_received === 'number' ? intent.amount_received : intent.amount,
+      });
+
+      recordSecurityEvent({
+        event: 'stripe.saved_card_charged',
+        req,
+        uid: caller.uid,
+        detail: `One-click charged saved card •••• ${last4} (${intent.id.slice(-8).toUpperCase()})`,
+      });
+
+      res.json({
+        requiresAction: false,
+        order: fulfillment.order,
+        licenses: fulfillment.licenses,
+        fulfilledVia: 'saved_card',
+      });
+    } catch (err) {
+      const stripeErr = err as {
+        code?: string;
+        message?: string;
+        raw?: { payment_intent?: { id?: string; client_secret?: string; status?: string } };
+        payment_intent?: { id?: string; client_secret?: string; status?: string };
+      };
+      const pi = stripeErr?.raw?.payment_intent || stripeErr?.payment_intent;
+      if (
+        (stripeErr?.code === 'authentication_required' || pi?.status === 'requires_action') &&
+        pi?.id &&
+        pi?.client_secret
+      ) {
+        res.json({
+          requiresAction: true,
+          clientSecret: pi.client_secret,
+          paymentIntentId: pi.id,
+          amountCents: Math.round(finalAmountCents),
+          publishableKey: STRIPE_PUBLISHABLE_KEY,
+        });
+        return;
+      }
+      if (stripeErr?.code) {
+        res.status(402).json({
+          error: stripeErr.message || 'Your saved card was declined. Please try another card.',
+        });
+        return;
+      }
+      console.error(
+        '[Stripe saved card charge error]',
+        err instanceof Error ? err.message : 'unknown error',
+      );
+      res.status(502).json({ error: 'Unable to charge saved card right now.' });
     }
   });
 
@@ -6696,10 +7604,20 @@ export function createApiApp(): express.Express {
           res.status(403).json({ error: 'Payment does not belong to the signed-in member.' });
           return;
         }
+        const emailDelivery = await sendLicenseConfirmationEmail({
+          externalRef: paymentIntentId,
+          toEmail: caller.email,
+          billingName: cached.order.billingName,
+          receiptRef: cached.order.receiptRef,
+          totalCents: cached.order.totalCents,
+          licenses: cached.licenses,
+          dashboardUrl: `${getValidatedOrigin(req)}/`,
+        });
         res.json({
           order: cached.order,
           licenses: cached.licenses,
           fulfilledVia: 'webhook',
+          emailDelivery,
         });
         return;
       }
@@ -6757,10 +7675,20 @@ export function createApiApp(): express.Express {
             typeof intent.amount_received === 'number' ? intent.amount_received : intent.amount,
         });
 
+        const emailDelivery = await sendLicenseConfirmationEmail({
+          externalRef: intent.id,
+          toEmail: caller.email,
+          billingName: fulfillment.order.billingName,
+          receiptRef: fulfillment.order.receiptRef,
+          totalCents: fulfillment.order.totalCents,
+          licenses: fulfillment.licenses,
+          dashboardUrl: `${getValidatedOrigin(req)}/`,
+        });
         res.json({
           order: fulfillment.order,
           licenses: fulfillment.licenses,
           fulfilledVia: 'verify',
+          emailDelivery,
         });
         return;
       } catch {
@@ -6787,10 +7715,20 @@ export function createApiApp(): express.Express {
         res.status(403).json({ error: 'Payment session does not belong to the signed-in member.' });
         return;
       }
+      const emailDelivery = await sendLicenseConfirmationEmail({
+        externalRef: sessionId,
+        toEmail: caller.email,
+        billingName: cached.order.billingName,
+        receiptRef: cached.order.receiptRef,
+        totalCents: cached.order.totalCents,
+        licenses: cached.licenses,
+        dashboardUrl: `${getValidatedOrigin(req)}/`,
+      });
       res.json({
         order: cached.order,
         licenses: cached.licenses,
         fulfilledVia: 'webhook',
+        emailDelivery,
       });
       return;
     }
@@ -6830,14 +7768,470 @@ export function createApiApp(): express.Express {
         amountTotalCents: typeof session.amount_total === 'number' ? session.amount_total : undefined,
       });
 
+      const emailDelivery = await sendLicenseConfirmationEmail({
+        externalRef: session.id,
+        toEmail: caller.email || String(session.customer_details?.email || session.customer_email || ''),
+        billingName: fulfillment.order.billingName,
+        receiptRef: fulfillment.order.receiptRef,
+        totalCents: fulfillment.order.totalCents,
+        licenses: fulfillment.licenses,
+        dashboardUrl: `${getValidatedOrigin(req)}/`,
+      });
+
       res.json({
         order: fulfillment.order,
         licenses: fulfillment.licenses,
         fulfilledVia: 'verify',
+        emailDelivery,
       });
     } catch {
       res.status(502).json({ error: 'Unable to verify Stripe payment session.' });
     }
+  });
+
+  app.post(
+    '/api/orders/resend-license-email',
+    paymentVerifyLimit,
+    async (req: Request, res: Response) => {
+      const caller = await verifyBearerUser(req, res);
+      if (!caller) return;
+      const externalRef = String(req.body?.externalRef || '').trim();
+      if (!externalRef || !/^[a-zA-Z0-9_#-]{4,128}$/.test(externalRef)) {
+        res.status(400).json({ error: 'Invalid order reference.' });
+        return;
+      }
+      let resolvedRef = externalRef;
+      let record = fulfillmentsByRef.get(externalRef);
+      if (!record) {
+        const persisted = await getFulfillmentDoc(externalRef);
+        if (persisted) {
+          record = persisted;
+          fulfillmentsByRef.set(externalRef, persisted);
+        }
+      }
+      if (!record) {
+        for (const [key, candidate] of fulfillmentsByRef.entries()) {
+          if (
+            candidate.order.ownerId === caller.uid &&
+            (candidate.order.id === externalRef || candidate.order.receiptRef === externalRef)
+          ) {
+            resolvedRef = key;
+            record = candidate;
+            break;
+          }
+        }
+      }
+      if (!record) {
+        res.status(404).json({ error: 'Order fulfillment record not found on server.' });
+        return;
+      }
+      if (record.order.ownerId !== caller.uid) {
+        res.status(403).json({ error: 'Order does not belong to the signed-in member.' });
+        return;
+      }
+      const delivery = await sendLicenseConfirmationEmail({
+        externalRef: resolvedRef,
+        toEmail: caller.email,
+        billingName: record.order.billingName,
+        receiptRef: record.order.receiptRef,
+        totalCents: record.order.totalCents,
+        licenses: record.licenses,
+        dashboardUrl: `${getValidatedOrigin(req)}/`,
+        forceResend: true,
+      });
+      res.json({
+        emailDelivery: delivery,
+        previousStatus: getEmailDeliveryStatus(resolvedRef) ?? delivery,
+      });
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // PayPal Orders v2 Checkout & Verified Webhook Fulfillment
+  // ---------------------------------------------------------------------------
+  interface PendingPayPalOrder {
+    orderId: string;
+    uid: string;
+    email: string;
+    items: { productId: string; planType: BillingPlan }[];
+    totalCents: number;
+    discountCents: number;
+    promoCode?: string;
+    referralCode?: string;
+    expiresAtMs: number;
+  }
+
+  const pendingPayPalOrders = new Map<string, PendingPayPalOrder>();
+  const PAYPAL_PENDING_TTL_MS = 2 * 60 * 60 * 1000;
+
+  const prunePendingPayPalOrders = () => {
+    const now = Date.now();
+    for (const [k, v] of pendingPayPalOrders.entries()) {
+      if (v.expiresAtMs <= now) pendingPayPalOrders.delete(k);
+    }
+    if (pendingPayPalOrders.size > 2000) {
+      const oldest = pendingPayPalOrders.keys().next().value;
+      if (oldest) pendingPayPalOrders.delete(oldest);
+    }
+  };
+
+  const paypalCreateOrderSchema = z.object({
+    items: z.array(cartItemSchema).min(1).max(10),
+    promoCode: z.string().trim().max(32).optional(),
+    referralCode: z.string().trim().max(24).optional(),
+  });
+
+  const paypalCaptureOrderSchema = z.object({
+    orderId: z.string().trim().min(10).max(32),
+  });
+
+  app.post('/api/checkout/paypal-create-order', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+
+    if (!isPayPalConfigured()) {
+      res.status(503).json({ error: 'PayPal checkout is currently unavailable.' });
+      return;
+    }
+
+    const parsed = paypalCreateOrderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please provide valid cart items.' });
+      return;
+    }
+
+    let summary;
+    try {
+      const overrides = await listCatalogOverrideDocs();
+      summary = buildPriceLineItems(parsed.data.items, overrides);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid product.' });
+      return;
+    }
+
+    const checkoutDiscount = await applyCheckoutDiscount({
+      promoCode: parsed.data.promoCode,
+      referralCode: parsed.data.referralCode,
+      subtotalCents: summary.totalCents,
+      buyerUid: caller.uid,
+    });
+    if (checkoutDiscount.error) {
+      res.status(400).json({ error: checkoutDiscount.error });
+      return;
+    }
+
+    const finalTotalCents = checkoutDiscount.applied ? checkoutDiscount.totalCents : summary.totalCents;
+    const discountCents = checkoutDiscount.applied ? checkoutDiscount.discountCents : 0;
+    const appliedPromoCode =
+      checkoutDiscount.applied && checkoutDiscount.kind === 'promo' ? checkoutDiscount.code : undefined;
+    const appliedReferralCode =
+      checkoutDiscount.applied && checkoutDiscount.kind === 'referral' ? checkoutDiscount.code : undefined;
+
+    if (!Number.isFinite(finalTotalCents) || finalTotalCents <= 0) {
+      res.status(400).json({ error: 'Order total must be greater than zero.' });
+      return;
+    }
+
+    try {
+      prunePendingPayPalOrders();
+      const origin = getValidatedOrigin(req);
+      const refId = makeSafeId('pp');
+      const description = summary.resolved
+        .map((i) => `${i.productName} (${i.planType === 'lifetime' ? 'Lifetime' : 'Monthly'})`)
+        .join(', ')
+        .slice(0, 120);
+
+      const created = await createPayPalOrder({
+        amountCents: finalTotalCents,
+        currency: 'USD',
+        description: description || 'MaximeFX Software License',
+        customId: caller.uid,
+        referenceId: refId,
+        returnUrl: `${origin}/?checkout=success&provider=paypal`,
+        cancelUrl: `${origin}/?checkout=cancelled&provider=paypal`,
+      });
+
+      pendingPayPalOrders.set(created.orderId, {
+        orderId: created.orderId,
+        uid: caller.uid,
+        email: caller.email || '',
+        items: summary.resolved.map((i) => ({ productId: i.productId, planType: i.planType })),
+        totalCents: finalTotalCents,
+        discountCents,
+        promoCode: appliedPromoCode,
+        referralCode: appliedReferralCode,
+        expiresAtMs: Date.now() + PAYPAL_PENDING_TTL_MS,
+      });
+
+      recordSecurityEvent({
+        event: 'paypal.order_created',
+        req,
+        uid: caller.uid,
+        detail: `PayPal ${created.env} order ${created.orderId} ($${(finalTotalCents / 100).toFixed(2)})`,
+      });
+
+      res.json({
+        orderId: created.orderId,
+        approvalUrl: created.approvalUrl,
+        amountCents: finalTotalCents,
+        env: created.env,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to initialize PayPal checkout.',
+      });
+    }
+  });
+
+  app.post('/api/checkout/paypal-capture-order', async (req: Request, res: Response) => {
+    const caller = await verifyBearerUser(req, res);
+    if (!caller) return;
+
+    if (!isPayPalConfigured()) {
+      res.status(503).json({ error: 'PayPal checkout is currently unavailable.' });
+      return;
+    }
+
+    const parsed = paypalCaptureOrderSchema.safeParse(req.body);
+    if (!parsed.success || !validatePayPalOrderId(parsed.data.orderId)) {
+      res.status(400).json({ error: 'Invalid PayPal order ID.' });
+      return;
+    }
+    const orderId = parsed.data.orderId.trim();
+
+    // Idempotent check: already fulfilled?
+    let cached = fulfillmentsByRef.get(orderId);
+    if (!cached) {
+      const persisted = await getFulfillmentDoc(orderId);
+      if (persisted) {
+        cached = persisted;
+        fulfillmentsByRef.set(orderId, persisted);
+      }
+    }
+    if (cached) {
+      if (cached.order.ownerId !== caller.uid) {
+        res.status(403).json({ error: 'PayPal order does not belong to the signed-in member.' });
+        return;
+      }
+      res.json({
+        order: cached.order,
+        licenses: cached.licenses,
+        eventType: cached.eventType,
+        duplicate: true,
+      });
+      return;
+    }
+
+    prunePendingPayPalOrders();
+    const pending = pendingPayPalOrders.get(orderId);
+    if (!pending) {
+      res.status(404).json({
+        error: 'PayPal order session expired or was not found. Please start checkout again.',
+      });
+      return;
+    }
+    if (pending.uid !== caller.uid) {
+      res.status(403).json({ error: 'PayPal order does not belong to the signed-in member.' });
+      return;
+    }
+
+    try {
+      const captured = await capturePayPalOrder(orderId);
+      if (captured.status !== 'COMPLETED') {
+        res.status(409).json({
+          pending: true,
+          error: `PayPal payment status is ${captured.status}. Please approve the payment in PayPal and try again.`,
+        });
+        return;
+      }
+      if (captured.currency !== 'USD') {
+        res.status(400).json({ error: 'Unexpected PayPal currency received.' });
+        return;
+      }
+      if (captured.amountCents !== pending.totalCents) {
+        recordSecurityEvent({
+          event: 'checkout.failed',
+          req,
+          uid: caller.uid,
+          detail: `PayPal amount mismatch for ${orderId}: expected ${pending.totalCents}, got ${captured.amountCents}`,
+        });
+        res.status(400).json({ error: 'Captured PayPal amount did not match the order total.' });
+        return;
+      }
+
+      if (pending.promoCode) {
+        void incrementPromoRedemptionDoc(pending.promoCode);
+      }
+
+      const fulfillment = buildFulfillmentFromItems({
+        externalRef: orderId,
+        eventType: 'paypal.order.captured',
+        uid: caller.uid,
+        items: pending.items,
+        paymentMethod: 'paypal',
+        receiptRef: `PP-${orderId.slice(-8).toUpperCase()}`,
+        billingName: captured.payerName || caller.email || 'PayPal Member',
+        last4: '0000',
+        amountTotalCents: captured.amountCents,
+      });
+
+      pendingPayPalOrders.delete(orderId);
+
+      recordSecurityEvent({
+        event: 'paypal.order_captured',
+        req,
+        uid: caller.uid,
+        detail: `Captured PayPal order ${orderId} (${fulfillment.licenses.length} license key(s) issued)`,
+      });
+
+      res.json({
+        order: fulfillment.order,
+        licenses: fulfillment.licenses,
+        eventType: fulfillment.eventType,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to capture PayPal payment.',
+      });
+    }
+  });
+
+  app.post('/api/webhooks/paypal', async (req: Request, res: Response) => {
+    if (!isPayPalWebhookConfigured()) {
+      res.status(503).json({ error: 'PayPal webhook verification is not configured.' });
+      return;
+    }
+
+    const transmissionId = String(req.headers['paypal-transmission-id'] || '').trim();
+    const transmissionTime = String(req.headers['paypal-transmission-time'] || '').trim();
+    const certUrl = String(req.headers['paypal-cert-url'] || '').trim();
+    const authAlgo = String(req.headers['paypal-auth-algo'] || '').trim();
+    const transmissionSig = String(req.headers['paypal-transmission-sig'] || '').trim();
+
+    if (!transmissionId || !transmissionTime || !certUrl || !authAlgo || !transmissionSig) {
+      recordSecurityEvent({
+        event: 'paypal.webhook_invalid',
+        req,
+        route: '/api/webhooks/paypal',
+        detail: 'Missing required PayPal signature headers',
+      });
+      res.status(400).json({ error: 'Missing PayPal webhook verification headers.' });
+      return;
+    }
+
+    const eventBody =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const verified = await verifyPayPalWebhookSignature({
+      transmissionId,
+      transmissionTime,
+      certUrl,
+      authAlgo,
+      transmissionSig,
+      webhookEvent: eventBody,
+    }).catch(() => false);
+
+    if (!verified) {
+      recordSecurityEvent({
+        event: 'paypal.webhook_invalid',
+        req,
+        route: '/api/webhooks/paypal',
+        detail: 'PayPal webhook signature verification failed',
+      });
+      res.status(401).json({ error: 'Invalid PayPal webhook signature.' });
+      return;
+    }
+
+    const eventId = String(eventBody.id || transmissionId).slice(0, 120);
+    const eventType = String(eventBody.event_type || 'unknown').slice(0, 120);
+    const alreadySeen =
+      processedWebhookEvents.has(`paypal:${eventId}`) ||
+      (await hasProcessedWebhookDoc(`paypal:${eventId}`));
+
+    if (alreadySeen) {
+      res.json({ received: true, duplicate: true });
+      return;
+    }
+    processedWebhookEvents.add(`paypal:${eventId}`);
+    void markProcessedWebhookDoc(`paypal:${eventId}`, { provider: 'paypal', eventType });
+
+    const resource =
+      eventBody.resource && typeof eventBody.resource === 'object'
+        ? (eventBody.resource as Record<string, unknown>)
+        : {};
+    const supplementaryData =
+      resource.supplementary_data && typeof resource.supplementary_data === 'object'
+        ? (resource.supplementary_data as Record<string, unknown>)
+        : {};
+    const relatedIds =
+      supplementaryData.related_ids && typeof supplementaryData.related_ids === 'object'
+        ? (supplementaryData.related_ids as Record<string, unknown>)
+        : {};
+    const orderId = String(relatedIds.order_id || resource.id || '').trim();
+
+    let logUid = 'unknown';
+    let logAmountCents = 0;
+    let logOutcome = `Verified PayPal event: ${eventType}`;
+
+    if (eventType === 'PAYMENT.CAPTURE.COMPLETED' && validatePayPalOrderId(orderId)) {
+      const amountObj =
+        resource.amount && typeof resource.amount === 'object'
+          ? (resource.amount as { value?: string; currency_code?: string })
+          : {};
+      const valNum = Number(amountObj.value || 0);
+      if (Number.isFinite(valNum) && valNum > 0) {
+        logAmountCents = Math.round(valNum * 100);
+      }
+
+      const pending = pendingPayPalOrders.get(orderId);
+      if (pending && String(amountObj.currency_code || 'USD').toUpperCase() === 'USD' && logAmountCents === pending.totalCents) {
+        logUid = pending.uid;
+        if (pending.promoCode) void incrementPromoRedemptionDoc(pending.promoCode);
+        const fulfillment = buildFulfillmentFromItems({
+          externalRef: orderId,
+          eventType: 'PAYMENT.CAPTURE.COMPLETED',
+          uid: pending.uid,
+          items: pending.items,
+          paymentMethod: 'paypal',
+          receiptRef: `PP-${orderId.slice(-8).toUpperCase()}`,
+          billingName: 'PayPal Member',
+          last4: '0000',
+          amountTotalCents: logAmountCents,
+        });
+        pendingPayPalOrders.delete(orderId);
+        logOutcome = `Fulfilled PayPal order ${orderId} (${fulfillment.licenses.length} license key(s))`;
+      } else if (fulfillmentsByRef.has(orderId)) {
+        logUid = fulfillmentsByRef.get(orderId)!.order.ownerId;
+        logOutcome = `PayPal order ${orderId} already fulfilled.`;
+      }
+    }
+
+    appendWebhookLog({
+      webhookId: eventId,
+      uid: logUid,
+      eventType,
+      billingReason: 'paypal',
+      paymentId: orderId || eventId,
+      amountCents: logAmountCents,
+      currency: 'USD',
+      cardLast4: '0000',
+      status: String(resource.status || 'COMPLETED'),
+      substatus: '',
+      signatureVerified: true,
+      simulated: false,
+      outcome: logOutcome,
+      receivedAt: new Date().toISOString(),
+      payload: eventBody,
+    });
+
+    recordSecurityEvent({
+      event: 'paypal.webhook_verified',
+      req,
+      uid: logUid !== 'unknown' ? logUid : undefined,
+      route: '/api/webhooks/paypal',
+      detail: logOutcome,
+    });
+
+    res.json({ received: true });
   });
 
   app.post('/api/download', async (req: Request, res: Response) => {

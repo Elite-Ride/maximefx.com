@@ -92,6 +92,7 @@ export function DiagnosticsPanel({
     const probes = [
       { endpoint: '/api/health', label: 'API Health' },
       { endpoint: '/api/checkout/config', label: 'Checkout Gateway Config' },
+      { endpoint: '/api/checkout/paypal-health', label: 'PayPal Orders v2 Health' },
       { endpoint: '/api/webhooks/whop', label: 'Whop Webhook Endpoint' },
       { endpoint: '/api/market/quotes?category=stocks', label: 'Market Quotes Feed' },
     ];
@@ -114,12 +115,26 @@ export function DiagnosticsPanel({
         } else if (probe.endpoint === '/api/checkout/config') {
           const mode = String(data.mode || 'unknown');
           const whOk = Boolean(data.whopWebhookConfigured);
+          const ppOk = Boolean(data.paypalConfigured);
+          const gpayMis = Boolean(data.googlePayMisconfigured);
           results.push({
             endpoint: probe.endpoint,
             label: probe.label,
-            status: mode === 'sandbox' ? 'warn' : 'ok',
+            status: gpayMis ? 'fail' : mode === 'sandbox' && !ppOk ? 'warn' : 'ok',
             latencyMs,
-            detail: `Mode: ${mode} · Whop webhook: ${whOk ? 'configured' : 'missing'}`,
+            detail: `Mode: ${mode} · PayPal: ${ppOk ? 'ready' : 'unset'} · Whop webhook: ${whOk ? 'ok' : 'unset'}${gpayMis ? ' · Google Pay env misconfigured (suppressed)' : ''}`,
+          });
+        } else if (probe.endpoint === '/api/checkout/paypal-health') {
+          const cfg = Boolean(data.configured);
+          const ok = Boolean(data.ok);
+          const env = String(data.environment || 'sandbox');
+          const detail = String(data.detail || 'Unavailable');
+          results.push({
+            endpoint: probe.endpoint,
+            label: probe.label,
+            status: ok ? 'ok' : cfg ? 'fail' : 'warn',
+            latencyMs,
+            detail: `[${env}] ${detail}`,
           });
         } else if (probe.endpoint === '/api/webhooks/whop') {
           const cfg = Boolean(data.configured);

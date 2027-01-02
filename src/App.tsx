@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { ArrowRight, Check } from 'lucide-react';
+import { ArrowRight, Check, CreditCard, Lock, QrCode, ShieldCheck } from 'lucide-react';
 import {
   SOFTWARE_CATALOG,
   type AssetCategory,
@@ -16,6 +16,7 @@ import {
   testFirestoreConnection,
 } from './lib/firebase';
 import {
+  capturePayPalCheckoutOrder,
   logoutBackendAdmin,
   verifyStripeCheckout,
   verifyWhopCheckout,
@@ -70,6 +71,10 @@ import { useI18n } from './lib/i18n';
 import { useCurrency } from './lib/currency';
 import { injectStorefrontJsonLd } from './lib/seoSchema';
 import { sendPriceAlertNotification } from './lib/notifications';
+import { VerifyLicensePage } from './components/VerifyLicensePage';
+import { parseCartItemsFromQrParam } from './lib/paymentQr';
+import type { PaymentQrTriggerContext } from './components/PaymentQrModal';
+import type { ConfirmedOrderData } from './components/OrderConfirmationPage';
 
 const MarketOverviewSection = lazy(() =>
   import('./components/MarketOverviewSection').then((m) => ({ default: m.MarketOverviewSection })),
@@ -79,6 +84,15 @@ const IndicatorsLibrarySection = lazy(() =>
 );
 const CartCheckoutDrawer = lazy(() =>
   import('./components/CartCheckoutDrawer').then((m) => ({ default: m.CartCheckoutDrawer })),
+);
+const QuickPayModal = lazy(() =>
+  import('./components/QuickPayModal').then((m) => ({ default: m.QuickPayModal })),
+);
+const PaymentQrModal = lazy(() =>
+  import('./components/PaymentQrModal').then((m) => ({ default: m.PaymentQrModal })),
+);
+const OrderConfirmationPage = lazy(() =>
+  import('./components/OrderConfirmationPage').then((m) => ({ default: m.OrderConfirmationPage })),
 );
 const ProductDetailModal = lazy(() =>
   import('./components/ProductDetailModal').then((m) => ({ default: m.ProductDetailModal })),
@@ -151,6 +165,11 @@ export default function App() {
     }
   });
   const [cartOpen, setCartOpen] = useState(false);
+  const [quickPayOpen, setQuickPayOpen] = useState(false);
+  const [paymentQrOpen, setPaymentQrOpen] = useState(false);
+  const [paymentQrContext, setPaymentQrContext] = useState<PaymentQrTriggerContext>('secure');
+  const [pendingQrPayMode, setPendingQrPayMode] = useState<'quick' | 'checkout' | null>(null);
+  const [confirmedOrder, setConfirmedOrder] = useState<ConfirmedOrderData | null>(null);
   const [cartReminderDismissed, setCartReminderDismissed] = useState(false);
   const [favoriteIndicators, setFavoriteIndicators] = useState<string[]>(() => {
     try {
@@ -235,7 +254,59 @@ export default function App() {
       const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
       window.history.replaceState({}, document.title, nextUrl);
     }
+
+    const payMode = params.get('pay');
+    if (payMode === 'quick' || payMode === 'checkout') {
+      const itemsParam = params.get('items');
+      const hydrated = parseCartItemsFromQrParam(itemsParam, SOFTWARE_CATALOG);
+      if (hydrated.length > 0) {
+        setCart((prev) => {
+          const existing = new Set(
+            prev.map((i) => `${i.productId}:${i.planType}:${i.platform}`),
+          );
+          const merged = [...prev];
+          for (const item of hydrated) {
+            const key = `${item.productId}:${item.planType}:${item.platform}`;
+            if (!existing.has(key)) {
+              existing.add(key);
+              merged.push(item);
+            }
+          }
+          return merged;
+        });
+      }
+      setPendingQrPayMode(payMode);
+      params.delete('pay');
+      params.delete('items');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, document.title, nextUrl);
+    }
+
+    const productIdParam = params.get('product');
+    if (productIdParam) {
+      const match = SOFTWARE_CATALOG.find((p) => p.id === productIdParam.trim());
+      if (match) {
+        setSelectedProduct(match);
+        setProductModalTab('overview');
+        setView('store');
+      }
+      params.delete('product');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, document.title, nextUrl);
+    }
   }, [showToast]);
+
+  useEffect(() => {
+    if (!pendingQrPayMode || !authReady) return;
+    if (pendingQrPayMode === 'quick' && user) {
+      setQuickPayOpen(true);
+    } else {
+      setCartOpen(true);
+    }
+    setPendingQrPayMode(null);
+  }, [pendingQrPayMode, authReady, user]);
 
   useEffect(() => {
     if (profile?.favoriteIndicators && Array.isArray(profile.favoriteIndicators)) {
@@ -305,6 +376,10 @@ export default function App() {
         title: 'Member Dashboard — MaximeFX',
         path: '/',
       },
+      confirmation: {
+        title: 'Order Confirmation — MaximeFX',
+        path: '/confirmation',
+      },
       admin: {
         title: 'Admin Console — MaximeFX',
         path: '/admin',
@@ -344,6 +419,10 @@ export default function App() {
       faq: {
         title: 'FAQ & Troubleshooting — MaximeFX',
         path: '/faq',
+      },
+      verify: {
+        title: 'Verify License Key — MaximeFX',
+        path: '/verify',
       },
     };
     const meta = seoByView[view];
@@ -436,6 +515,13 @@ export default function App() {
         window.scrollTo({ top: 0, behavior: 'smooth' });
         return;
       }
+      if (p === '/verify' || p === '/verify-license') {
+        setAuthModalOpen(false);
+        setCartOpen(false);
+        setView('verify');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
       if (p === '/es' || p === '/de' || p === '/ja') {
         setLocale(p.slice(1) as 'es' | 'de' | 'ja');
         setView('store');
@@ -522,6 +608,16 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
+  const openVerifyPage = useCallback(() => {
+    if (typeof window !== 'undefined' && window.location.pathname !== '/verify') {
+      window.history.pushState({}, document.title, '/verify');
+    }
+    setAuthModalOpen(false);
+    setCartOpen(false);
+    setView('verify');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
   const exitLegalPage = useCallback(() => {
     if (typeof window !== 'undefined') {
       const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
@@ -547,7 +643,9 @@ export default function App() {
         p === '/guide' ||
         p === '/faq' ||
         p === '/help' ||
-        p === '/troubleshooting'
+        p === '/troubleshooting' ||
+        p === '/verify' ||
+        p === '/verify-license'
       ) {
         window.history.pushState({}, document.title, '/');
       }
@@ -715,6 +813,57 @@ export default function App() {
       return;
     }
 
+    const paypalToken = params.get('token');
+    if (status === 'success' && provider === 'paypal' && paypalToken) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+      capturePayPalCheckoutOrder({ orderId: paypalToken })
+        .then(async (result) => {
+          await persistCompletedPurchase({
+            uid: user.uid,
+            order: result.order,
+            licenses: result.licenses,
+          });
+          void dispatchLifecycleEventToEndpoints(user.uid, 'order.paid', {
+            order_id: result.order.id,
+            receipt_ref: result.order.receiptRef,
+            amount_cents: result.order.totalCents,
+            currency: result.order.currency,
+            payment_method: result.order.paymentMethod,
+            status: 'paid',
+          });
+          for (const lic of result.licenses) {
+            void dispatchLifecycleEventToEndpoints(user.uid, 'license.issued', {
+              license_id: lic.id,
+              order_id: result.order.id,
+              product_id: lic.productId,
+              product_name: lic.productName,
+              plan_type: lic.planType,
+              license_key_masked: maskLicenseKeyForWebhook(lic.licenseKey),
+              seat_limit: lic.seatLimit,
+              status: 'active',
+            });
+          }
+          await refreshMemberData(user);
+          setCart([]);
+          setView('dashboard');
+          showToast('PayPal payment confirmed and license keys generated.');
+        })
+        .catch((err) => {
+          showToast(
+            err instanceof Error
+              ? err.message
+              : 'Could not capture PayPal payment yet. Please retry from checkout.',
+          );
+        });
+      return;
+    }
+
+    if (status === 'cancelled') {
+      window.history.replaceState({}, document.title, window.location.pathname);
+      showToast('Checkout was cancelled. Your cart items are still saved.');
+      return;
+    }
+
     if (status === 'success' && sessionId) {
       window.history.replaceState({}, document.title, window.location.pathname);
       verifyStripeCheckout({ sessionId })
@@ -746,7 +895,15 @@ export default function App() {
           }
           await refreshMemberData(user);
           setCart([]);
-          setView('dashboard');
+          setConfirmedOrder({
+            externalRef: sessionId,
+            order: result.order,
+            licenses: result.licenses,
+            emailDelivery: result.emailDelivery,
+            ownerEmail: user.email || result.order.billingName,
+          });
+          setView('confirmation');
+          window.scrollTo({ top: 0, behavior: 'smooth' });
           showToast('Payment confirmed and license keys generated.');
         })
         .catch(() => {
@@ -1067,7 +1224,6 @@ export default function App() {
             if (signedIn) setView('dashboard');
           }
         }}
-        onOpenAdmin={openAdminPortal}
       />
 
       <AnnouncementBanner
@@ -1240,6 +1396,7 @@ export default function App() {
             onToggleFavorite={handleToggleFavoriteIndicator}
             preferredPlatform={preferredPlatform}
             onChangePreferredPlatform={handleChangePreferredPlatform}
+            onOpenVerifyKey={openVerifyPage}
           />
         </Suspense>
       ) : view === 'privacy' ? (
@@ -1317,6 +1474,33 @@ export default function App() {
             onBack={exitLegalPage}
             onOpenDocs={openDocsPage}
             onOpenContact={openContactPage}
+          />
+        </Suspense>
+      ) : view === 'verify' ? (
+        <VerifyLicensePage
+          onBack={exitLegalPage}
+          onOpenContact={openContactPage}
+        />
+      ) : view === 'confirmation' && confirmedOrder ? (
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center py-20 text-xs text-[#8E98A8]">
+              Loading order confirmation...
+            </div>
+          }
+        >
+          <OrderConfirmationPage
+            data={confirmedOrder}
+            defaultPlatform={preferredPlatform}
+            onOpenDashboard={() => {
+              setDashboardTab('licenses');
+              setView('dashboard');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onBackToStore={() => {
+              setView('store');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
           />
         </Suspense>
       ) : (
@@ -1412,6 +1596,46 @@ export default function App() {
                 </p>
                 <p className="text-xs text-[#8E98A8] mt-1">{t.hero.stripPricingDesc}</p>
               </div>
+            </div>
+          </section>
+
+          {/* Compact Verified Trust & Delivery Strip */}
+          <section
+            aria-label="Security and verified delivery guarantees"
+            className="border-y border-white/[0.06] bg-[#0E121A]"
+          >
+            <div className="max-w-[1200px] mx-auto px-6 py-4 flex flex-wrap items-center justify-between gap-x-6 gap-y-2.5 text-[11px] font-mono text-[#A5AEBD]">
+              <span className="inline-flex items-center gap-1.5 text-[#D6DCE6]">
+                <ShieldCheck className="w-3.5 h-3.5 text-[#14B87A] shrink-0" />
+                HMAC-SHA256 Signed Keys
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <Lock className="w-3.5 h-3.5 text-[#14B87A] shrink-0" />
+                256-bit SSL Encrypted Checkout
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <CreditCard className="w-3.5 h-3.5 text-[#14B87A] shrink-0" />
+                Self-Service Stripe Billing Portal
+              </span>
+              {user ? (
+                <a
+                  href="/verify"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    openVerifyPage();
+                  }}
+                  className="inline-flex items-center gap-1.5 text-[#14B87A] hover:underline"
+                >
+                  <Check className="w-3.5 h-3.5 shrink-0" />
+                  Verify Serial Key
+                  <ArrowRight className="w-3 h-3 shrink-0" />
+                </a>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 text-[#D6DCE6]">
+                  <Check className="w-3.5 h-3.5 text-[#14B87A] shrink-0" />
+                  Instant Automated License Delivery
+                </span>
+              )}
             </div>
           </section>
 
@@ -1788,21 +2012,70 @@ export default function App() {
       )}
 
       <footer className="border-t border-white/[0.08] bg-[#0B0E14]">
-        <div className="max-w-[1200px] mx-auto px-6 py-10 flex flex-col md:flex-row md:items-center justify-between gap-6 text-xs text-[#8E98A8]">
-          <div className="flex items-start gap-4">
-            <img
-              src="/assets/aistudio/Main_1x_3b8ee56e.png"
-              alt="MaximeFX logo"
-              className="h-14 w-auto rounded-md border border-[#E6DE8A]/25 object-contain shrink-0 bg-[#292407]"
-            />
-            <div>
-              <p className="font-display font-semibold text-[#F3F5F8] text-sm">MaximeFX</p>
-              <p className="mt-1 max-w-md leading-relaxed">
-                {t.footer.disclaimer}
-              </p>
+        <div className="max-w-[1200px] mx-auto px-6 py-10 flex flex-col gap-6 text-xs text-[#8E98A8]">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-white/[0.06]">
+            <div className="flex items-start gap-4">
+              <img
+                src="/assets/aistudio/Main_1x_3b8ee56e.png"
+                alt="MaximeFX logo"
+                className="h-14 w-auto rounded-md border border-[#E6DE8A]/25 object-contain shrink-0 bg-[#292407]"
+              />
+              <div>
+                <p className="font-display font-semibold text-[#F3F5F8] text-sm">MaximeFX</p>
+                <p className="mt-1 max-w-md leading-relaxed">
+                  {t.footer.disclaimer}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 flex-wrap shrink-0">
+              {user && (
+                <button
+                  type="button"
+                  onClick={() => setQuickPayOpen(true)}
+                  className="px-4 py-2.5 text-xs font-semibold text-[#06140E] bg-[#14B87A] rounded-md hover:bg-[#10A36C] transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 shadow-[0_0_0_1px_rgba(20,184,122,0.35)]"
+                >
+                  <CreditCard className="w-4 h-4" />
+                  {cart.length > 0
+                    ? `Quick Pay with Saved Card (${cart.length})`
+                    : 'Quick Pay with Saved Card'}
+                </button>
+              )}
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPaymentQrContext('secure');
+                    setPaymentQrOpen(true);
+                  }}
+                  aria-label="Open mobile payment QR code from Secure Payment badge"
+                  title="Click to generate a scannable mobile QR code for Secure Payment"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[#14B87A]/35 bg-[#14B87A]/10 hover:bg-[#14B87A]/15 hover:border-[#14B87A]/60 text-[11px] font-mono font-medium text-[#14B87A] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  <span>Secure Payment</span>
+                  <QrCode className="w-3.5 h-3.5 opacity-80 shrink-0" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPaymentQrContext('ssl');
+                    setPaymentQrOpen(true);
+                  }}
+                  aria-label="Open mobile payment QR code from 256-bit SSL Encrypted badge"
+                  title="All transactions are protected with 256-bit TLS/SSL encryption — click for instant mobile QR scan"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-white/[0.12] bg-[#111620] hover:border-[#14B87A]/45 hover:text-[#F3F5F8] text-[11px] font-mono text-[#D6DCE6] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Lock className="w-3.5 h-3.5 text-[#14B87A] shrink-0" />
+                  <span>256-bit SSL Encrypted</span>
+                  <span className="text-[10px] text-[#8E98A8] hidden md:inline">· Guaranteed</span>
+                  <QrCode className="w-3.5 h-3.5 text-[#14B87A]/80 shrink-0" />
+                </button>
+              </div>
             </div>
           </div>
-          <div className="flex items-center gap-6 shrink-0 flex-wrap">
+
+          <div className="flex items-center justify-between gap-x-6 gap-y-3 flex-wrap">
             <button
               type="button"
               onClick={() => {
@@ -1963,6 +2236,50 @@ export default function App() {
               setView('dashboard');
               showToast('Order complete. Your license keys are ready to download.');
             }}
+          />
+        </Suspense>
+      )}
+
+      {quickPayOpen && user && (
+        <Suspense fallback={null}>
+          <QuickPayModal
+            open={quickPayOpen}
+            user={user}
+            items={cart}
+            catalogOverrides={catalogOverrides}
+            onClose={() => setQuickPayOpen(false)}
+            onOpenFullCheckout={() => setCartOpen(true)}
+            onOpenBillingPortal={() => {
+              setDashboardTab('portal');
+              setView('dashboard');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onBrowseSoftware={() => {
+              setView('store');
+              window.setTimeout(() => {
+                document.getElementById('software')?.scrollIntoView({ behavior: 'smooth' });
+              }, 80);
+            }}
+            onPurchaseComplete={async () => {
+              setCart([]);
+              await refreshMemberData(user);
+              setDashboardTab('licenses');
+              setView('dashboard');
+              showToast('Order complete. Your license keys are ready to download.');
+            }}
+          />
+        </Suspense>
+      )}
+
+      {paymentQrOpen && (
+        <Suspense fallback={null}>
+          <PaymentQrModal
+            open={paymentQrOpen}
+            onClose={() => setPaymentQrOpen(false)}
+            context={paymentQrContext}
+            cart={cart}
+            catalog={effectiveCatalog}
+            isSignedIn={Boolean(user)}
           />
         </Suspense>
       )}

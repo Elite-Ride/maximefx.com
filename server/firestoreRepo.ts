@@ -6,7 +6,7 @@ import type { SecurityAuditEntry } from './security.ts';
 
 export interface PersistedWebhookLog {
   webhookId: string;
-  provider?: 'whop' | 'stripe' | 'plaid' | 'other';
+  provider?: 'whop' | 'stripe' | 'plaid' | 'paypal' | 'other';
   uid: string;
   eventType: string;
   billingReason: string;
@@ -47,7 +47,7 @@ export interface PersistedFulfillmentRecord {
     productIds: string[];
     totalCents: number;
     currency: 'USD';
-    paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay';
+    paymentMethod: 'whop' | 'stripe' | 'sandbox_card' | 'google_pay' | 'paypal';
     paymentStatus: 'paid' | 'refunded';
     receiptRef: string;
     billingName: string;
@@ -226,11 +226,15 @@ function clampPayload(payload: Record<string, unknown>): Record<string, unknown>
   }
 }
 
-function inferProvider(entry: PersistedWebhookLog): 'whop' | 'stripe' | 'plaid' | 'other' {
+function inferProvider(entry: PersistedWebhookLog): 'whop' | 'stripe' | 'plaid' | 'paypal' | 'other' {
   if (entry.provider) return entry.provider;
   const eventType = String(entry.eventType || '').toLowerCase();
+  const billingReason = String(entry.billingReason || '').toLowerCase();
   const id = String(entry.webhookId || '').toLowerCase();
   if (eventType.startsWith('plaid') || id.startsWith('plaid_')) return 'plaid';
+  if (billingReason === 'paypal' || eventType.startsWith('payment.capture.') || id.startsWith('wh-')) {
+    return 'paypal';
+  }
   if (
     eventType.startsWith('checkout.session') ||
     eventType.startsWith('payment_intent') ||

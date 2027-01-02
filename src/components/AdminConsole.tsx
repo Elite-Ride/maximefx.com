@@ -70,7 +70,9 @@ import type {
   SupportTicketRecord,
 } from '../types';
 import { AdminAnnouncementEditor } from './AdminAnnouncementEditor';
+import { AdminBulkPromoPanel } from './AdminBulkPromoPanel';
 import { AdminCatalogOverridesPanel } from './AdminCatalogOverridesPanel';
+import { AdminChangelogEditor } from './AdminChangelogEditor';
 import { AdminContactInquiriesPanel } from './AdminContactInquiriesPanel';
 import { AdminCustomerDirectory } from './AdminCustomerDirectory';
 import { AdminCustomerOrdersPanel } from './AdminCustomerOrdersPanel';
@@ -80,8 +82,10 @@ import { AdminReferralsPanel } from './AdminReferralsPanel';
 import { AdminRevenueAnalytics } from './AdminRevenueAnalytics';
 import { AdminSupportQueue } from './AdminSupportQueue';
 import { AdminWebhookActivityViewer } from './AdminWebhookActivityViewer';
+import { AdminEmailTemplatesPanel } from './AdminEmailTemplatesPanel';
 import { AdminMerchantDashboard } from './AdminMerchantDashboard';
 import { AdminSecretsChecklist } from './AdminSecretsChecklist';
+import { AdminSubscriptionsPanel } from './AdminSubscriptionsPanel';
 import { DiagnosticsPanel } from './DiagnosticsPanel';
 import { GooglePayPortalPage } from './GooglePayPortal';
 import { SystemStatusPage } from './SystemStatusPage';
@@ -168,6 +172,9 @@ export function AdminConsole({
     }
   });
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState('');
+  const [paletteIndex, setPaletteIndex] = useState(0);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
     overview: true,
     commerce: true,
@@ -212,6 +219,8 @@ export function AdminConsole({
   const [copiedGenKey, setCopiedGenKey] = useState(false);
 
   const [auditFilter, setAuditFilter] = useState('all');
+  const [auditSearch, setAuditSearch] = useState('');
+  const [copiedAuditId, setCopiedAuditId] = useState<string | null>(null);
   const [memberSearch, setMemberSearch] = useState('');
   const [webhookSubTab, setWebhookSubTab] = useState<'log' | 'endpoints' | 'inspector'>('log');
   const [notes, setNotes] = useState<Record<string, string>>({});
@@ -301,6 +310,17 @@ export function AdminConsole({
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'd') {
         e.preventDefault();
         setTab((prev) => (prev === 'diagnostics' ? 'overview' : 'diagnostics'));
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+        setPaletteQuery('');
+        setPaletteIndex(0);
+        return;
+      }
+      if (e.key === 'Escape') {
+        setPaletteOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -308,9 +328,19 @@ export function AdminConsole({
   }, []);
 
   const combinedAuditEvents = useMemo(() => {
-    if (auditFilter === 'all') return auditEvents;
-    return auditEvents.filter((ev) => ev.event.startsWith(auditFilter));
-  }, [auditEvents, auditFilter]);
+    const byPrefix =
+      auditFilter === 'all'
+        ? auditEvents
+        : auditEvents.filter((ev) => ev.event.startsWith(auditFilter));
+    const q = auditSearch.trim().toLowerCase();
+    if (!q) return byPrefix;
+    return byPrefix.filter((ev) =>
+      [ev.event, ev.route, ev.ip, ev.detail || '', ev.id]
+        .join(' ')
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [auditEvents, auditFilter, auditSearch]);
 
   const filteredUsers = useMemo(() => {
     if (!workspace) return [];
@@ -338,7 +368,7 @@ export function AdminConsole({
 
   const handleExportAuditCsv = () => {
     const header = ['id', 'timestamp', 'event', 'ip', 'route', 'detail'];
-    const rows = auditEvents.map((e) =>
+    const rows = combinedAuditEvents.map((e) =>
       [e.id, e.timestamp, e.event, e.ip, e.route, e.detail || ''].map(escapeCsvCell).join(','),
     );
     const csv = [header.join(','), ...rows].join('\n');
@@ -351,7 +381,7 @@ export function AdminConsole({
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 4000);
-    onNotify('Exported security audit log to CSV.');
+    onNotify(`Exported ${combinedAuditEvents.length} security audit event${combinedAuditEvents.length === 1 ? '' : 's'} to CSV.`);
   };
 
   const handleServerDecision = async (req: HwidResetRequestRecord, decision: 'approved' | 'denied') => {
@@ -500,6 +530,20 @@ export function AdminConsole({
 
   const activeNavItem = navGroups.flatMap((g) => g.items).find((i) => i.id === tab);
 
+  const flatNavItems = navGroups.flatMap((g) =>
+    g.items.map((item) => ({ ...item, groupLabel: g.label })),
+  );
+  const filteredPaletteItems = (() => {
+    const q = paletteQuery.trim().toLowerCase();
+    if (!q) return flatNavItems;
+    return flatNavItems.filter(
+      (item) =>
+        item.label.toLowerCase().includes(q) ||
+        item.groupLabel.toLowerCase().includes(q) ||
+        item.id.toLowerCase().includes(q),
+    );
+  })();
+
   const toggleGroup = (key: string) => {
     setOpenGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   };
@@ -608,6 +652,21 @@ export function AdminConsole({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setPaletteQuery('');
+                setPaletteIndex(0);
+                setPaletteOpen(true);
+              }}
+              className="px-3 py-1.5 text-xs font-medium text-[#D6DCE6] bg-[#111620] border border-white/[0.1] rounded-md hover:border-[#14B87A]/50 hover:text-white inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
+            >
+              <Search className="w-3.5 h-3.5 text-[#14B87A]" />
+              <span>Jump</span>
+              <kbd className="font-mono text-[10px] px-1 py-0.5 rounded bg-white/[0.06] border border-white/[0.1] text-[#8E98A8]">
+                ⌘K
+              </kbd>
+            </button>
             <button
               type="button"
               onClick={onBackToStore}
@@ -922,11 +981,17 @@ export function AdminConsole({
                       { label: 'Whop Webhook Secret', value: overview.readiness.whopWebhookConfigured ? 'Configured' : 'Not Set', ok: overview.readiness.whopWebhookConfigured },
                       { label: 'Stripe Card Gateway', value: overview.readiness.stripeConfigured ? 'Active' : 'Not Set', ok: overview.readiness.stripeConfigured },
                       { label: 'Stripe Webhook Secret', value: overview.readiness.stripeWebhookConfigured ? 'Configured' : 'Not Set', ok: overview.readiness.stripeWebhookConfigured },
+                      { label: `PayPal Orders v2 (${(overview.readiness.paypalEnv || 'sandbox').toUpperCase()})`, value: overview.readiness.paypalConfigured ? 'Active' : 'Not Set', ok: Boolean(overview.readiness.paypalConfigured) },
+                      { label: 'PayPal Webhook ID', value: overview.readiness.paypalWebhookConfigured ? 'Configured' : 'Not Set', ok: Boolean(overview.readiness.paypalWebhookConfigured) },
                       { label: `Plaid ACH (${(overview.readiness.plaidEnv || 'sandbox').toUpperCase()})`, value: overview.readiness.plaidConfigured ? 'Active' : 'Not Set', ok: Boolean(overview.readiness.plaidConfigured) },
                       {
                         label: `Google Pay (${(overview.readiness.googlePayEnv || 'TEST').toUpperCase()})`,
-                        value: overview.readiness.googlePayConfigured ? 'Active' : 'Sandbox',
-                        ok: Boolean(overview.readiness.googlePayConfigured),
+                        value: overview.readiness.googlePayMisconfigured
+                          ? 'Misconfigured'
+                          : overview.readiness.googlePayConfigured
+                            ? 'Active'
+                            : 'Sandbox',
+                        ok: !overview.readiness.googlePayMisconfigured && Boolean(overview.readiness.googlePayConfigured),
                       },
                       { label: 'Firebase Token Verifier', value: overview.readiness.firebaseAdminReady ? 'Ready' : 'Unavailable', ok: overview.readiness.firebaseAdminReady },
                       {
@@ -976,6 +1041,8 @@ export function AdminConsole({
 
             <AdminProviderHealthPanel adminToken={adminToken} onNotify={onNotify} />
 
+            <AdminEmailTemplatesPanel />
+
             <AdminLicenseVerifierPanel adminToken={adminToken} />
 
             <AdminAnnouncementEditor
@@ -995,21 +1062,28 @@ export function AdminConsole({
             supportTickets={supportTickets}
             isFirebaseAdmin={isFirebaseAdmin}
             onConnectFirebaseAdmin={onConnectFirebaseAdmin}
-          />
-        )}
-
-        {/* Catalog Pricing & Promo Badge Overrides */}
-        {tab === 'catalog' && (
-          <AdminCatalogOverridesPanel
-            isFirebaseAdmin={isFirebaseAdmin}
-            adminEmail={user?.email || adminSession?.label || 'admin@maximefx.com'}
-            onConnectFirebaseAdmin={onConnectFirebaseAdmin}
+            onRefresh={refreshAll}
             onNotify={onNotify}
           />
         )}
 
+        {/* Catalog Pricing, Promo Badge Overrides & Bulk Promo Generator */}
+        {tab === 'catalog' && (
+          <div className="space-y-6">
+            <AdminCatalogOverridesPanel
+              isFirebaseAdmin={isFirebaseAdmin}
+              adminEmail={user?.email || adminSession?.label || 'admin@maximefx.com'}
+              onConnectFirebaseAdmin={onConnectFirebaseAdmin}
+              onNotify={onNotify}
+            />
+            <AdminBulkPromoPanel adminToken={adminToken} onNotify={onNotify} />
+          </div>
+        )}
+
         {/* Referral & Affiliate Tracking */}
-        {tab === 'referrals' && <AdminReferralsPanel onNotify={onNotify} />}
+        {tab === 'referrals' && (
+          <AdminReferralsPanel adminEmail={user?.email || undefined} onNotify={onNotify} />
+        )}
 
         {/* Member Support Reply Queue */}
         {tab === 'support' && (
@@ -1034,21 +1108,30 @@ export function AdminConsole({
           />
         )}
 
-        {/* Customer & Order Management (Revoke / Refund) */}
+        {/* Customer & Order Management (Revoke / Refund) & Monthly Subscriptions */}
         {tab === 'orders' && (
-          <AdminCustomerOrdersPanel
-            workspace={workspace}
-            fulfillments={fulfillments}
-            bankOrders={bankOrders}
-            adminToken={adminToken}
-            isFirebaseAdmin={isFirebaseAdmin}
-            onConfirmManualBank={async (orderId) => {
-              const target = bankOrders.find((b) => b.id === orderId);
-              if (target) await handleConfirmManualBank(target);
-            }}
-            onRefresh={refreshAll}
-            onNotify={onNotify}
-          />
+          <div className="space-y-6">
+            <AdminSubscriptionsPanel
+              licenses={workspace?.licenses || []}
+              users={workspace?.users || []}
+              isFirebaseAdmin={isFirebaseAdmin}
+              onRefresh={refreshAll}
+              onNotify={onNotify}
+            />
+            <AdminCustomerOrdersPanel
+              workspace={workspace}
+              fulfillments={fulfillments}
+              bankOrders={bankOrders}
+              adminToken={adminToken}
+              isFirebaseAdmin={isFirebaseAdmin}
+              onConfirmManualBank={async (orderId) => {
+                const target = bankOrders.find((b) => b.id === orderId);
+                if (target) await handleConfirmManualBank(target);
+              }}
+              onRefresh={refreshAll}
+              onNotify={onNotify}
+            />
+          </div>
         )}
 
         {/* Members & Licenses (Firestore + Server Bank/ACH Orders) */}
@@ -1432,7 +1515,7 @@ export function AdminConsole({
         {/* Security Audit Log */}
         {tab === 'audit' && (
           <section className="bg-[#111620] border border-white/[0.08] rounded-lg overflow-hidden">
-            <div className="px-4 py-3 border-b border-white/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="px-4 py-3 border-b border-white/[0.06] flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
               <div className="flex items-center gap-1.5 flex-wrap">
                 {['all', 'admin.', 'auth.', 'checkout.', 'license.', 'webhook.'].map((prefix) => (
                   <button
@@ -1449,14 +1532,40 @@ export function AdminConsole({
                   </button>
                 ))}
               </div>
-              <button
-                type="button"
-                onClick={handleExportAuditCsv}
-                className="px-3 py-1.5 text-xs font-medium text-[#F3F5F8] bg-[#161C28] border border-white/[0.1] rounded hover:bg-[#1F2738] inline-flex items-center gap-1.5 self-start sm:self-auto"
-              >
-                <Download className="w-3.5 h-3.5 text-[#14B87A]" />
-                Export CSV
-              </button>
+              <div className="flex items-center gap-2 flex-wrap">
+                <div className="relative min-w-[200px] flex-1 sm:flex-initial">
+                  <Search className="w-3.5 h-3.5 text-[#6E788A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={auditSearch}
+                    onChange={(e) => setAuditSearch(e.target.value)}
+                    placeholder="Filter event, route, IP, detail..."
+                    aria-label="Filter security audit log"
+                    className="w-full pl-8 pr-7 py-1.5 text-xs bg-[#0B0E14] border border-white/[0.1] rounded text-[#F3F5F8] placeholder:text-[#6E788A] focus:outline-none focus:border-[#14B87A]/50"
+                  />
+                  {auditSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setAuditSearch('')}
+                      aria-label="Clear audit search"
+                      className="p-0.5 text-[#8E98A8] hover:text-white absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+                <span className="font-mono text-[11px] text-[#6E788A] tabular-nums">
+                  {combinedAuditEvents.length} rows
+                </span>
+                <button
+                  type="button"
+                  onClick={handleExportAuditCsv}
+                  className="px-3 py-1.5 text-xs font-medium text-[#F3F5F8] bg-[#161C28] border border-white/[0.1] rounded hover:bg-[#1F2738] inline-flex items-center gap-1.5 self-start sm:self-auto"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#14B87A]" />
+                  Export CSV
+                </button>
+              </div>
             </div>
             <div className="overflow-x-auto max-h-[540px] overflow-y-auto">
               <table className="w-full text-left text-xs">
@@ -1467,6 +1576,7 @@ export function AdminConsole({
                     <th className="px-4 py-2.5 font-medium">Route</th>
                     <th className="px-4 py-2.5 font-medium">IP</th>
                     <th className="px-4 py-2.5 font-medium">Detail</th>
+                    <th className="px-4 py-2.5 font-medium text-right">JSON</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/[0.05]">
@@ -1487,11 +1597,34 @@ export function AdminConsole({
                       <td className="px-4 py-2 text-[#D6DCE6] max-w-md truncate">
                         {ev.detail || '—'}
                       </td>
+                      <td className="px-4 py-2 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          title="Copy raw JSON for this audit row"
+                          onClick={() => {
+                            void copyTextSafe(JSON.stringify(ev, null, 2)).then((ok) => {
+                              if (ok) {
+                                setCopiedAuditId(ev.id);
+                                window.setTimeout(() => setCopiedAuditId(null), 1600);
+                                onNotify(`Copied audit JSON for ${ev.event}.`);
+                              }
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-mono text-[#A5AEBD] bg-[#0B0E14] border border-white/[0.1] rounded hover:border-[#14B87A]/50 hover:text-white cursor-pointer"
+                        >
+                          {copiedAuditId === ev.id ? (
+                            <Check className="w-3 h-3 text-[#14B87A]" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                          {copiedAuditId === ev.id ? 'Copied' : 'JSON'}
+                        </button>
+                      </td>
                     </tr>
                   ))}
                   {combinedAuditEvents.length === 0 && (
                     <tr>
-                      <td colSpan={5} className="px-4 py-8 text-center text-[#8E98A8]">
+                      <td colSpan={6} className="px-4 py-8 text-center text-[#8E98A8]">
                         {loading ? 'Loading audit log...' : 'No events recorded for this filter.'}
                       </td>
                     </tr>
@@ -1639,7 +1772,17 @@ export function AdminConsole({
         )}
 
         {/* Admin System Status & Release Notes */}
-        {tab === 'status' && <SystemStatusPage embedded />}
+        {tab === 'status' && (
+          <div className="space-y-6">
+            <AdminChangelogEditor
+              isFirebaseAdmin={isFirebaseAdmin}
+              adminEmail={user?.email || adminSession?.label || 'admin@maximefx.com'}
+              onConnectFirebaseAdmin={onConnectFirebaseAdmin}
+              onNotify={onNotify}
+            />
+            <SystemStatusPage embedded />
+          </div>
+        )}
 
         {/* Admin-Only System Diagnostics */}
         {tab === 'diagnostics' && (
@@ -1655,6 +1798,129 @@ export function AdminConsole({
           </div>
         </div>
       </div>
+
+      {paletteOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Admin quick-jump command palette"
+          className="fixed inset-0 z-[80] flex items-start justify-center pt-[12vh] px-4 bg-black/70 backdrop-blur-xs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPaletteOpen(false);
+          }}
+        >
+          <div className="w-full max-w-lg bg-[#111620] border border-white/[0.14] rounded-lg overflow-hidden shadow-2xl">
+            <div className="px-3.5 py-3 border-b border-white/[0.08] bg-[#0B0E14] flex items-center gap-2.5">
+              <Search className="w-4 h-4 text-[#14B87A] shrink-0" />
+              <input
+                type="text"
+                autoFocus
+                value={paletteQuery}
+                onChange={(e) => {
+                  setPaletteQuery(e.target.value);
+                  setPaletteIndex(0);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setPaletteIndex((prev) =>
+                      filteredPaletteItems.length
+                        ? (prev + 1) % filteredPaletteItems.length
+                        : 0,
+                    );
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setPaletteIndex((prev) =>
+                      filteredPaletteItems.length
+                        ? (prev - 1 + filteredPaletteItems.length) % filteredPaletteItems.length
+                        : 0,
+                    );
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    const picked = filteredPaletteItems[paletteIndex];
+                    if (picked) {
+                      setTab(picked.id);
+                      setPaletteOpen(false);
+                    }
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setPaletteOpen(false);
+                  }
+                }}
+                placeholder="Jump to Admin section (e.g. Orders, Referrals, Diagnostics)..."
+                className="flex-1 bg-transparent text-xs text-[#F3F5F8] placeholder:text-[#6E788A] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setPaletteOpen(false)}
+                aria-label="Close command palette"
+                className="p-1 text-[#8E98A8] hover:text-white rounded cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="max-h-72 overflow-y-auto p-1.5 space-y-0.5">
+              {filteredPaletteItems.length === 0 ? (
+                <p className="py-6 text-center text-xs text-[#8E98A8]">
+                  No matching Admin sections.
+                </p>
+              ) : (
+                filteredPaletteItems.map((item, idx) => {
+                  const Icon = item.icon;
+                  const active = idx === paletteIndex;
+                  const isCurrent = tab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onMouseEnter={() => setPaletteIndex(idx)}
+                      onClick={() => {
+                        setTab(item.id);
+                        setPaletteOpen(false);
+                      }}
+                      className={`w-full px-3 py-2 rounded-md flex items-center justify-between gap-2 text-left text-xs transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[#161C28] text-[#F3F5F8] border border-[#14B87A]/40'
+                          : 'text-[#A5AEBD] border border-transparent hover:bg-white/[0.03]'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-2.5 min-w-0">
+                        <Icon
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            active || isCurrent ? 'text-[#14B87A]' : 'text-[#6E788A]'
+                          }`}
+                        />
+                        <span className="font-medium truncate">{item.label}</span>
+                        {isCurrent && (
+                          <span className="text-[9px] font-mono uppercase px-1 py-0.5 rounded bg-[#14B87A]/15 text-[#14B87A]">
+                            Active
+                          </span>
+                        )}
+                      </span>
+                      <span className="inline-flex items-center gap-2 shrink-0">
+                        {item.badge !== undefined && (
+                          <span className="font-mono tabular-nums text-[10px] px-1.5 py-0.5 rounded bg-[#D99B26]/20 text-[#E8C068]">
+                            {item.badge}
+                          </span>
+                        )}
+                        <span className="text-[10px] font-mono text-[#6E788A]">
+                          {item.groupLabel}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="px-3.5 py-2 border-t border-white/[0.08] bg-[#0B0E14] flex items-center justify-between text-[10px] font-mono text-[#6E788A]">
+              <span>↑↓ Navigate · Enter Open · Esc Close</span>
+              <span>{filteredPaletteItems.length} sections</span>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

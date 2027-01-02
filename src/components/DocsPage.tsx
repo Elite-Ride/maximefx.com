@@ -1,14 +1,19 @@
+import { useMemo, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
+  Check,
+  Copy,
   CreditCard,
   Download,
   Gift,
   KeyRound,
   Layers,
+  Search,
   ShieldCheck,
   Terminal,
 } from 'lucide-react';
+import { copyTextSafe } from '../lib/safeUtils';
 import type { AppView } from '../types';
 
 interface DocsPageProps {
@@ -16,7 +21,16 @@ interface DocsPageProps {
   onNavigate: (view: AppView) => void;
 }
 
-const SECTIONS = [
+interface DocSection {
+  id: string;
+  icon: typeof Download;
+  title: string;
+  summary: string;
+  steps: string[];
+  snippet?: { label: string; code: string };
+}
+
+const SECTIONS: DocSection[] = [
   {
     id: 'desktop-install',
     icon: Download,
@@ -28,6 +42,10 @@ const SECTIONS = [
       'Click Download Package to generate your signed .zip archive bundled with your offline license manifest.',
       'Extract the archive and run the installer. On macOS, approve the binary under System Settings → Privacy & Security if prompted.',
     ],
+    snippet: {
+      label: 'macOS quarantine clear (if prompted)',
+      code: 'xattr -dr com.apple.quarantine /Applications/MaximeFX.app',
+    },
   },
   {
     id: 'license-hwid',
@@ -40,6 +58,10 @@ const SECTIONS = [
       'Need to move to a new computer? Use self-service HWID Reset once every 24 hours. Urgent resets can be submitted directly to the admin approval queue.',
       'Monthly and starter trial licenses display automated renewal reminders 7 days before expiry in your dashboard and notification bell.',
     ],
+    snippet: {
+      label: 'Sample license key format',
+      code: 'MFX-XXXX-XXXX-XXXX',
+    },
   },
   {
     id: 'mt4-indicators',
@@ -52,6 +74,10 @@ const SECTIONS = [
       'In MetaTrader 4, open File → Open Data Folder → MQL4 → Indicators and extract the .ex4/.mq4 files there.',
       'Restart MetaTrader 4 (or right-click Navigator → Refresh) and drag your indicator onto any active chart.',
     ],
+    snippet: {
+      label: 'MT4 Indicators folder path',
+      code: 'MQL4\\Indicators\\MaximeFX\\',
+    },
   },
   {
     id: 'payments',
@@ -76,6 +102,10 @@ const SECTIONS = [
       'Each completed order records a tracked conversion crediting 20% of the net order total to your account.',
       'Track pending, credited, and paid commissions directly in your Referrals tab.',
     ],
+    snippet: {
+      label: 'Referral URL pattern',
+      code: 'https://maximefx.com/?ref=YOURCODE',
+    },
   },
   {
     id: 'pwa-alerts',
@@ -91,6 +121,20 @@ const SECTIONS = [
 ];
 
 export function DocsPage({ onBack, onNavigate }: DocsPageProps) {
+  const [query, setQuery] = useState('');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const filteredSections = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return SECTIONS;
+    return SECTIONS.filter(
+      (s) =>
+        s.title.toLowerCase().includes(q) ||
+        s.summary.toLowerCase().includes(q) ||
+        s.steps.some((st) => st.toLowerCase().includes(q)) ||
+        (s.snippet?.code.toLowerCase().includes(q) ?? false),
+    );
+  }, [query]);
   return (
     <div className="max-w-5xl mx-auto px-6 py-12 space-y-10">
       <div className="space-y-4 border-b border-white/[0.08] pb-8">
@@ -126,9 +170,26 @@ export function DocsPage({ onBack, onNavigate }: DocsPageProps) {
           </div>
         </div>
 
+        <div className="flex flex-col sm:flex-row sm:items-center gap-3 pt-2">
+          <div className="relative flex-1 max-w-md">
+            <Search className="w-3.5 h-3.5 text-[#8E98A8] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search guides, MT4 paths, licenses, payments..."
+              aria-label="Search documentation"
+              className="w-full pl-9 pr-3 py-2 text-xs bg-[#111620] border border-white/[0.1] rounded-md text-[#F3F5F8] placeholder:text-[#5B6475] focus:outline-none focus:border-[#14B87A]/60"
+            />
+          </div>
+          <span className="text-[11px] font-mono text-[#8E98A8] tabular-nums">
+            Showing {filteredSections.length} of {SECTIONS.length} guides
+          </span>
+        </div>
+
         {/* Quick Jump Index */}
-        <nav aria-label="Documentation sections" className="flex flex-wrap gap-2 pt-2">
-          {SECTIONS.map((s) => (
+        <nav aria-label="Documentation sections" className="flex flex-wrap gap-2 pt-1">
+          {filteredSections.map((s) => (
             <a
               key={s.id}
               href={`#${s.id}`}
@@ -140,35 +201,81 @@ export function DocsPage({ onBack, onNavigate }: DocsPageProps) {
         </nav>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        {SECTIONS.map((section) => {
-          const Icon = section.icon;
-          return (
-            <section
-              key={section.id}
-              id={section.id}
-              className="p-6 rounded-lg bg-[#111620] border border-white/[0.08] space-y-4 scroll-mt-24"
-            >
-              <div className="flex items-start gap-3">
-                <div className="p-2 rounded bg-[#14B87A]/10 border border-[#14B87A]/25 text-[#14B87A] shrink-0">
-                  <Icon className="w-4 h-4" />
+      {filteredSections.length === 0 ? (
+        <div className="p-8 rounded-lg bg-[#111620] border border-white/[0.08] text-center text-xs text-[#8E98A8]">
+          No documentation sections matched &ldquo;{query}&rdquo;. Try another keyword.
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          {filteredSections.map((section) => {
+            const Icon = section.icon;
+            return (
+              <section
+                key={section.id}
+                id={section.id}
+                className="p-6 rounded-lg bg-[#111620] border border-white/[0.08] space-y-4 scroll-mt-24 flex flex-col justify-between"
+              >
+                <div className="space-y-4">
+                  <div className="flex items-start gap-3">
+                    <div className="p-2 rounded bg-[#14B87A]/10 border border-[#14B87A]/25 text-[#14B87A] shrink-0">
+                      <Icon className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h2 className="text-base font-semibold text-[#F3F5F8]">{section.title}</h2>
+                      <p className="text-xs text-[#8E98A8] mt-0.5">{section.summary}</p>
+                    </div>
+                  </div>
+                  <ol className="space-y-2.5 list-decimal list-inside text-xs text-[#C6CDD9] leading-relaxed">
+                    {section.steps.map((step, i) => (
+                      <li key={i} className="pl-0.5">
+                        {step}
+                      </li>
+                    ))}
+                  </ol>
                 </div>
-                <div>
-                  <h2 className="text-base font-semibold text-[#F3F5F8]">{section.title}</h2>
-                  <p className="text-xs text-[#8E98A8] mt-0.5">{section.summary}</p>
-                </div>
-              </div>
-              <ol className="space-y-2.5 list-decimal list-inside text-xs text-[#C6CDD9] leading-relaxed">
-                {section.steps.map((step, i) => (
-                  <li key={i} className="pl-0.5">
-                    {step}
-                  </li>
-                ))}
-              </ol>
-            </section>
-          );
-        })}
-      </div>
+
+                {section.snippet && (
+                  <div className="pt-3 border-t border-white/[0.06] space-y-1.5">
+                    <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E98A8]">
+                      {section.snippet.label}
+                    </div>
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded border border-white/[0.08] bg-[#0B0E14]">
+                      <code className="text-[11px] font-mono text-[#14B87A] truncate">
+                        {section.snippet.code}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!section.snippet) return;
+                          void copyTextSafe(section.snippet.code).then((ok) => {
+                            if (ok) {
+                              setCopiedId(section.id);
+                              window.setTimeout(() => setCopiedId((prev) => (prev === section.id ? null : prev)), 1600);
+                            }
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-white/[0.12] bg-[#161C28] text-[10px] font-mono text-[#D6DCE6] hover:border-[#14B87A]/50 hover:text-[#14B87A] shrink-0 cursor-pointer"
+                      >
+                        {copiedId === section.id ? (
+                          <>
+                            <Check className="w-3 h-3 text-[#14B87A]" />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            Copy
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </section>
+            );
+          })}
+        </div>
+      )}
 
       <div className="p-5 rounded-lg bg-[#111620] border border-[#14B87A]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="flex items-start gap-3">

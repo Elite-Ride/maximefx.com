@@ -46,7 +46,11 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
   };
 
   private handleReset = () => {
-    if (/reading 'useState'|reading 'useEffect'|reading 'useContext'|reading 'useRef'/.test(this.state.message)) {
+    if (
+      /reading 'useState'|reading 'useEffect'|reading 'useContext'|reading 'useRef'|Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk/i.test(
+        this.state.message,
+      )
+    ) {
       void this.clearStaleCachesAndReload();
       return;
     }

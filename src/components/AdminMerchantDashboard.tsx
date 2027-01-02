@@ -236,8 +236,12 @@ export function AdminMerchantDashboard({
         })}
       </section>
 
-      {/* Revenue Charts */}
-      <AdminRevenueAnalytics firestoreOrders={workspace?.orders || []} bankOrders={bankOrders} />
+      {/* Revenue Charts & Cohort Analytics */}
+      <AdminRevenueAnalytics
+        firestoreOrders={workspace?.orders || []}
+        bankOrders={bankOrders}
+        licenses={workspace?.licenses || []}
+      />
 
       {/* Quick Admin Merchant Shortcuts */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">

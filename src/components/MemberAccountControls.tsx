@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { deleteUser, type User } from 'firebase/auth';
-import { AlertTriangle, Download, Loader2, ShieldAlert, Trash2 } from 'lucide-react';
+import { AlertTriangle, Building2, Check, Download, Loader2, ShieldAlert, Trash2 } from 'lucide-react';
 import {
   deleteMemberWorkspaceData,
   loadMemberSupportTickets,
   loadMemberTradingPresets,
+  updateMemberBillingProfile,
 } from '../lib/firestoreStore';
 import type {
   DownloadHistoryRecord,
@@ -23,6 +24,7 @@ interface MemberAccountControlsProps {
   downloadHistory: DownloadHistoryRecord[];
   onSignOut: () => Promise<void>;
   onNotice: (kind: 'ok' | 'err', text: string) => void;
+  onProfileUpdated?: () => Promise<void>;
 }
 
 export function MemberAccountControls({
@@ -34,12 +36,44 @@ export function MemberAccountControls({
   downloadHistory,
   onSignOut,
   onNotice,
+  onProfileUpdated,
 }: MemberAccountControlsProps) {
   const [exporting, setExporting] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmText, setConfirmText] = useState('');
   const [deleting, setDeleting] = useState(false);
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
+  const [billingCompany, setBillingCompany] = useState(profile?.billingCompany || '');
+  const [billingTaxId, setBillingTaxId] = useState(profile?.billingTaxId || '');
+  const [billingAddress, setBillingAddress] = useState(profile?.billingAddress || '');
+  const [savingBilling, setSavingBilling] = useState(false);
+  const [billingSaved, setBillingSaved] = useState(false);
+
+  useEffect(() => {
+    setBillingCompany(profile?.billingCompany || '');
+    setBillingTaxId(profile?.billingTaxId || '');
+    setBillingAddress(profile?.billingAddress || '');
+  }, [profile?.billingCompany, profile?.billingTaxId, profile?.billingAddress]);
+
+  const handleSaveBilling = async () => {
+    setSavingBilling(true);
+    setBillingSaved(false);
+    try {
+      await updateMemberBillingProfile(user.uid, {
+        billingCompany,
+        billingTaxId,
+        billingAddress,
+      });
+      await onProfileUpdated?.();
+      setBillingSaved(true);
+      onNotice('ok', 'Saved billing & VAT details for future PDF receipts.');
+      window.setTimeout(() => setBillingSaved(false), 2000);
+    } catch (err) {
+      onNotice('err', err instanceof Error ? err.message : 'Unable to save billing details.');
+    } finally {
+      setSavingBilling(false);
+    }
+  };
 
   const handleExportMyData = async () => {
     setExporting(true);
@@ -129,6 +163,69 @@ export function MemberAccountControls({
 
   return (
     <section className="p-5 bg-[#111620] border border-white/[0.08] rounded-lg space-y-5">
+      {/* Company & VAT / Tax ID Billing Profile */}
+      <div className="pb-5 border-b border-white/[0.06] space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-[#F3F5F8] flex items-center gap-2">
+              <Building2 className="w-4 h-4 text-[#14B87A]" />
+              Company &amp; VAT Invoice Details
+            </h3>
+            <p className="text-xs text-[#8E98A8] mt-0.5">
+              Optional details included automatically on your printable PDF receipts and invoice summaries.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={savingBilling}
+            onClick={() => void handleSaveBilling()}
+            className="self-start sm:self-auto px-3.5 py-1.5 text-xs font-semibold text-[#06140E] bg-[#14B87A] hover:bg-[#10A36C] rounded-md inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+          >
+            {savingBilling ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : billingSaved ? (
+              <Check className="w-3.5 h-3.5" />
+            ) : null}
+            {billingSaved ? 'Saved' : 'Save Billing Details'}
+          </button>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <label className="space-y-1">
+            <span className="text-[#8E98A8]">Company / Entity Name</span>
+            <input
+              type="text"
+              value={billingCompany}
+              onChange={(e) => setBillingCompany(e.target.value)}
+              maxLength={120}
+              placeholder="e.g. Apex Quantitative LLC"
+              className="w-full px-3 py-2 bg-[#0B0E14] border border-white/[0.12] rounded-md text-[#F3F5F8] placeholder:text-slate-500"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[#8E98A8]">VAT / GST / Tax ID</span>
+            <input
+              type="text"
+              value={billingTaxId}
+              onChange={(e) => setBillingTaxId(e.target.value)}
+              maxLength={64}
+              placeholder="e.g. EU123456789 or EIN 12-3456789"
+              className="w-full px-3 py-2 font-mono bg-[#0B0E14] border border-white/[0.12] rounded-md text-[#F3F5F8] placeholder:text-slate-500"
+            />
+          </label>
+          <label className="space-y-1 sm:col-span-2">
+            <span className="text-[#8E98A8]">Billing Address</span>
+            <input
+              type="text"
+              value={billingAddress}
+              onChange={(e) => setBillingAddress(e.target.value)}
+              maxLength={240}
+              placeholder="Street address, city, postal code, country"
+              className="w-full px-3 py-2 bg-[#0B0E14] border border-white/[0.12] rounded-md text-[#F3F5F8] placeholder:text-slate-500"
+            />
+          </label>
+        </div>
+      </div>
+
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h3 className="text-sm font-semibold text-[#F3F5F8]">Privacy, Data Export &amp; Account Controls</h3>

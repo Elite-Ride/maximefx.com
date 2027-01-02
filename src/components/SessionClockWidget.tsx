@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Calendar, Clock, Globe2 } from 'lucide-react';
+import { Bell, BellOff, Calendar, Clock, Globe2 } from 'lucide-react';
 
 interface TradingSession {
   id: string;
@@ -60,8 +60,92 @@ function formatTimeInTz(date: Date, timeZone: string): string {
   }
 }
 
+function formatDurationMs(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+interface OverlapCountdown {
+  label: string;
+  active: boolean;
+  remainingMs: number;
+  soon: boolean;
+}
+
+function getOverlapCountdown(now: Date): OverlapCountdown {
+  const candidates: Array<{ name: string; startHour: number; endHour: number }> = [
+    { name: 'Tokyo / London Overlap', startHour: 8, endHour: 9 },
+    { name: 'London / New York Overlap', startHour: 13, endHour: 17 },
+  ];
+
+  const nowMs = now.getTime();
+  // Check currently active weekday overlap first
+  const day = now.getUTCDay();
+  if (day >= 1 && day <= 5) {
+    for (const w of candidates) {
+      const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), w.startHour, 0, 0);
+      const end = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), w.endHour, 0, 0);
+      if (nowMs >= start && nowMs < end) {
+        return {
+          label: w.name,
+          active: true,
+          remainingMs: end - nowMs,
+          soon: false,
+        };
+      }
+    }
+  }
+
+  // Otherwise find nearest upcoming weekday overlap within next 5 days
+  let best: { name: string; startMs: number } | null = null;
+  for (let offset = 0; offset <= 4; offset += 1) {
+    const probe = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + offset, 12, 0, 0));
+    const pDay = probe.getUTCDay();
+    if (pDay === 0 || pDay === 6) continue;
+    for (const w of candidates) {
+      const startMs = Date.UTC(
+        probe.getUTCFullYear(),
+        probe.getUTCMonth(),
+        probe.getUTCDate(),
+        w.startHour,
+        0,
+        0,
+      );
+      if (startMs > nowMs && (!best || startMs < best.startMs)) {
+        best = { name: w.name, startMs };
+      }
+    }
+  }
+
+  if (!best) {
+    return {
+      label: 'London / New York Overlap',
+      active: false,
+      remainingMs: 0,
+      soon: false,
+    };
+  }
+  const remainingMs = best.startMs - nowMs;
+  return {
+    label: best.name,
+    active: false,
+    remainingMs,
+    soon: remainingMs <= 15 * 60 * 1000,
+  };
+}
+
 export function SessionClockWidget() {
   const [now, setNow] = useState<Date>(() => new Date());
+  const [overlapAlertOn, setOverlapAlertOn] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('maximefx_overlap_alert_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
 
   useEffect(() => {
     const id = window.setInterval(() => setNow(new Date()), 1000);
@@ -86,6 +170,19 @@ export function SessionClockWidget() {
     activeNames.includes('London') && activeNames.includes('New York');
   const isTokyoLondonOverlap =
     activeNames.includes('Tokyo') && activeNames.includes('London');
+  const overlapCountdown = useMemo(() => getOverlapCountdown(now), [now]);
+
+  const toggleOverlapAlert = () => {
+    setOverlapAlertOn((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('maximefx_overlap_alert_v1', next ? '1' : '0');
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
 
   return (
     <section className="bg-[#111620] border border-white/[0.08] rounded-lg p-5 space-y-5">
@@ -105,17 +202,62 @@ export function SessionClockWidget() {
         </div>
       </div>
 
-      {/* Overlap Banner */}
-      {(isLondonNyOverlap || isTokyoLondonOverlap) && (
-        <div className="px-3.5 py-2.5 rounded-md border border-[#14B87A]/35 bg-[#14B87A]/10 text-xs text-[#F3F5F8] flex items-center justify-between gap-2">
-          <span className="font-medium text-[#14B87A]">
-            {isLondonNyOverlap
-              ? 'Peak Liquidity Overlap: London & New York Active'
-              : 'Session Overlap: Tokyo & London Active'}
+      {/* Overlap Countdown & Alert Bar */}
+      <div
+        className={`px-3.5 py-2.5 rounded-md border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+          overlapCountdown.active
+            ? 'border-[#14B87A]/40 bg-[#14B87A]/10 text-[#F3F5F8]'
+            : overlapCountdown.soon && overlapAlertOn
+              ? 'border-[#D99B26]/50 bg-[#D99B26]/12 text-[#F3F5F8]'
+              : 'border-white/[0.08] bg-[#0B0E14] text-[#D6DCE6]'
+        }`}
+      >
+        <div className="flex items-center gap-2 flex-wrap min-w-0">
+          <span
+            className={`font-semibold ${
+              overlapCountdown.active
+                ? 'text-[#14B87A]'
+                : overlapCountdown.soon && overlapAlertOn
+                  ? 'text-[#D99B26]'
+                  : 'text-[#F3F5F8]'
+            }`}
+          >
+            {overlapCountdown.active
+              ? `Live Now: ${overlapCountdown.label}`
+              : overlapCountdown.soon
+                ? `Opening Soon: ${overlapCountdown.label}`
+                : `Next Overlap: ${overlapCountdown.label}`}
           </span>
-          <span className="font-mono text-[11px] text-[#A5AEBD]">Tightest major spreads</span>
+          <span className="font-mono tabular-nums text-[11px] text-[#A5AEBD]">
+            {overlapCountdown.active ? 'Ends in ' : 'Opens in '}
+            {formatDurationMs(overlapCountdown.remainingMs)}
+          </span>
+          {(isLondonNyOverlap || isTokyoLondonOverlap) && (
+            <span className="font-mono text-[10px] text-[#14B87A]">· Tightest spreads</span>
+          )}
         </div>
-      )}
+        <button
+          type="button"
+          onClick={toggleOverlapAlert}
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-[10px] font-mono transition-colors cursor-pointer shrink-0 self-start sm:self-auto ${
+            overlapAlertOn
+              ? 'border-[#D99B26]/50 bg-[#D99B26]/15 text-[#D99B26]'
+              : 'border-white/[0.12] bg-[#111620] text-[#8E98A8] hover:text-[#F3F5F8]'
+          }`}
+        >
+          {overlapAlertOn ? (
+            <>
+              <Bell className="w-3 h-3" />
+              Alert On (15m)
+            </>
+          ) : (
+            <>
+              <BellOff className="w-3 h-3" />
+              Alert Off
+            </>
+          )}
+        </button>
+      </div>
 
       {/* 4 Session Clocks */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">

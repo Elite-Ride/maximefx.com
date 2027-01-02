@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Check, Minus, ShieldCheck } from 'lucide-react';
 import { SOFTWARE_CATALOG, type SoftwareProduct } from '../shared/catalog';
 import { useCurrency } from '../lib/currency';
@@ -16,12 +17,19 @@ export function PlanComparisonSection({
   onSelectLifetime,
 }: PlanComparisonSectionProps) {
   const { formatCents } = useCurrency();
-  const sampleProduct = products[0] || SOFTWARE_CATALOG[0];
+  const [selectedProductId, setSelectedProductId] = useState<string>(
+    (products[0] || SOFTWARE_CATALOG[0]).id,
+  );
+  const [horizonMonths, setHorizonMonths] = useState<number>(12);
+  const sampleProduct =
+    products.find((p) => p.id === selectedProductId) || products[0] || SOFTWARE_CATALOG[0];
   const minMonthly = Math.min(...products.map((p) => p.monthlyPriceCents));
   const minLifetime = Math.min(...products.map((p) => p.lifetimePriceCents));
   const breakEvenMonths = sampleProduct
     ? Math.ceil(sampleProduct.lifetimePriceCents / sampleProduct.monthlyPriceCents)
     : 5;
+  const cumulativeMonthlyCents = sampleProduct.monthlyPriceCents * horizonMonths;
+  const savingsCents = cumulativeMonthlyCents - sampleProduct.lifetimePriceCents;
 
   const rows: {
     label: string;
@@ -146,6 +154,85 @@ export function PlanComparisonSection({
             >
               Choose Lifetime
             </button>
+          </div>
+        </div>
+
+        {/* Interactive Break-Even Slider */}
+        <div className="border border-white/10 bg-[#111620] p-4 sm:p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <p className="text-[11px] font-mono uppercase tracking-wider text-[#14B87A]">
+                Break-Even Calculator
+              </p>
+              <p className="text-xs text-[#8E98A8] mt-0.5">
+                Compare cumulative monthly renewals against one-time Lifetime ownership for{' '}
+                <span className="text-[#F3F5F8] font-medium">{sampleProduct.name}</span>.
+              </p>
+            </div>
+            <select
+              aria-label="Select product for break-even calculation"
+              value={sampleProduct.id}
+              onChange={(e) => setSelectedProductId(e.target.value)}
+              className="px-3 py-1.5 text-xs bg-[#0B0E14] border border-white/[0.12] rounded text-[#F3F5F8] self-start sm:self-auto"
+            >
+              {products.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
+            <div className="md:col-span-6 space-y-1.5">
+              <div className="flex items-center justify-between text-xs font-mono">
+                <span className="text-[#8E98A8]">Planned Usage Horizon</span>
+                <span className="text-[#F3F5F8] tabular-nums">
+                  {horizonMonths} month{horizonMonths === 1 ? '' : 's'}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={1}
+                max={36}
+                value={horizonMonths}
+                onChange={(e) => setHorizonMonths(Number(e.target.value))}
+                aria-label="Planned usage horizon in months"
+                className="w-full accent-[#14B87A] cursor-pointer"
+              />
+              <div className="flex justify-between font-mono text-[10px] text-[#6E788A]">
+                <span>1 mo</span>
+                <span>Break-even: ~{breakEvenMonths} mo</span>
+                <span>36 mo</span>
+              </div>
+            </div>
+
+            <div className="md:col-span-6 grid grid-cols-3 gap-2 text-xs">
+              <div className="p-2.5 bg-[#0B0E14] border border-white/[0.08]">
+                <p className="text-[10px] text-[#8E98A8] font-mono uppercase">Monthly Total</p>
+                <p className="font-mono text-sm font-semibold text-[#F3F5F8] tabular-nums mt-0.5">
+                  {formatCents(cumulativeMonthlyCents)}
+                </p>
+              </div>
+              <div className="p-2.5 bg-[#0B0E14] border border-[#14B87A]/35">
+                <p className="text-[10px] text-[#14B87A] font-mono uppercase">Lifetime Once</p>
+                <p className="font-mono text-sm font-semibold text-[#F3F5F8] tabular-nums mt-0.5">
+                  {formatCents(sampleProduct.lifetimePriceCents)}
+                </p>
+              </div>
+              <div className="p-2.5 bg-[#0B0E14] border border-white/[0.08]">
+                <p className="text-[10px] text-[#8E98A8] font-mono uppercase">
+                  {savingsCents >= 0 ? 'You Save' : 'Monthly Less'}
+                </p>
+                <p
+                  className={`font-mono text-sm font-semibold tabular-nums mt-0.5 ${
+                    savingsCents >= 0 ? 'text-[#14B87A]' : 'text-[#D99B26]'
+                  }`}
+                >
+                  {formatCents(Math.abs(savingsCents))}
+                </p>
+              </div>
+            </div>
           </div>
         </div>
 

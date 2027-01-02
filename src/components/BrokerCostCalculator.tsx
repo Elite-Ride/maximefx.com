@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
-import { Calculator } from 'lucide-react';
+import { Calculator, Download } from 'lucide-react';
+import { downloadCsv } from '../lib/csvExport';
 
 interface PairSpec {
   symbol: string;
@@ -17,6 +18,13 @@ const PAIR_SPECS: PairSpec[] = [
   { symbol: 'USD/CAD', pipValueStdLotUsd: 7.25, defaultSpreadPips: 1.1, defaultSwapLongUsd: 3.1, defaultSwapShortUsd: -6.7 },
   { symbol: 'XAU/USD', pipValueStdLotUsd: 10, defaultSpreadPips: 1.8, defaultSwapLongUsd: -18.5, defaultSwapShortUsd: 6.4 },
 ];
+
+const BROKER_PRESETS = [
+  { id: 'ecn', label: 'ECN Raw', spreadPips: 0.2, commissionPerLot: 7.0 },
+  { id: 'standard', label: 'Standard', spreadPips: 1.4, commissionPerLot: 0.0 },
+  { id: 'zero', label: 'Zero Spread', spreadPips: 0.0, commissionPerLot: 11.0 },
+  { id: 'prop', label: 'Prop Firm', spreadPips: 0.5, commissionPerLot: 5.0 },
+] as const;
 
 export function BrokerCostCalculator() {
   const [symbol, setSymbol] = useState('EUR/USD');
@@ -62,24 +70,103 @@ export function BrokerCostCalculator() {
             Estimate total round-turn execution cost, overnight swap carry, and breakeven pips before entering.
           </p>
         </div>
-        <div className="inline-flex p-0.5 bg-[#0B0E14] border border-white/[0.1] rounded self-start sm:self-auto">
-          {(['long', 'short'] as const).map((s) => (
+        <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
+          <div className="inline-flex p-0.5 bg-[#0B0E14] border border-white/[0.1] rounded">
+            {(['long', 'short'] as const).map((s) => (
+              <button
+                key={s}
+                type="button"
+                onClick={() => setSide(s)}
+                className={`px-3 py-1 text-xs capitalize rounded transition-colors cursor-pointer ${
+                  side === s
+                    ? s === 'long'
+                      ? 'bg-[#14B87A] text-[#06140E] font-semibold'
+                      : 'bg-[#E05260] text-white font-semibold'
+                    : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+                }`}
+              >
+                {s}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const effectiveNights = tripleSwap && nightsHeld > 0 ? nightsHeld + 2 : nightsHeld;
+              const rows = BROKER_PRESETS.map((preset) => {
+                const spreadCost = preset.spreadPips * results.pipValue;
+                const commCost = preset.commissionPerLot * lots;
+                const swapTotal = results.nightlySwap * effectiveNights;
+                const netDrag = spreadCost + commCost - swapTotal;
+                const be = results.pipValue > 0 ? netDrag / results.pipValue : 0;
+                return [
+                  preset.label,
+                  symbol,
+                  side.toUpperCase(),
+                  lots.toFixed(2),
+                  preset.spreadPips.toFixed(2),
+                  preset.commissionPerLot.toFixed(2),
+                  effectiveNights,
+                  spreadCost.toFixed(2),
+                  commCost.toFixed(2),
+                  swapTotal.toFixed(2),
+                  netDrag.toFixed(2),
+                  be.toFixed(2),
+                ];
+              });
+              rows.push([
+                'Custom (Active)',
+                symbol,
+                side.toUpperCase(),
+                lots.toFixed(2),
+                spreadPips.toFixed(2),
+                commissionPerLot.toFixed(2),
+                effectiveNights,
+                results.spreadCost.toFixed(2),
+                results.commissionCost.toFixed(2),
+                results.swapTotal.toFixed(2),
+                results.netDrag.toFixed(2),
+                results.breakevenPips.toFixed(2),
+              ]);
+              downloadCsv(
+                `maximefx-broker-costs-${symbol.replace('/', '').toLowerCase()}.csv`,
+                ['Model', 'Pair', 'Side', 'Lots', 'Spread (pips)', 'Comm ($/lot)', 'Eff. Nights', 'Spread ($)', 'Comm ($)', 'Swap ($)', 'Net Drag ($)', 'Breakeven (pips)'],
+                rows,
+              );
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-mono text-[#D6DCE6] bg-[#0B0E14] border border-white/[0.12] rounded hover:border-[#14B87A] hover:text-[#14B87A] cursor-pointer"
+          >
+            <Download className="w-3 h-3 text-[#14B87A]" />
+            Export CSV
+          </button>
+        </div>
+      </div>
+
+      <div className="flex items-center gap-1.5 flex-wrap">
+        <span className="text-[10px] font-mono uppercase tracking-wider text-[#6E788A] mr-1">
+          Broker Presets:
+        </span>
+        {BROKER_PRESETS.map((preset) => {
+          const active =
+            spreadPips === preset.spreadPips && commissionPerLot === preset.commissionPerLot;
+          return (
             <button
-              key={s}
+              key={preset.id}
               type="button"
-              onClick={() => setSide(s)}
-              className={`px-3 py-1 text-xs capitalize rounded transition-colors ${
-                side === s
-                  ? s === 'long'
-                    ? 'bg-[#14B87A] text-[#06140E] font-semibold'
-                    : 'bg-[#E05260] text-white font-semibold'
-                  : 'text-[#8E98A8] hover:text-[#F3F5F8]'
+              onClick={() => {
+                setSpreadPips(preset.spreadPips);
+                setCommissionPerLot(preset.commissionPerLot);
+              }}
+              className={`px-2.5 py-1 text-[10px] font-mono rounded border transition-colors cursor-pointer ${
+                active
+                  ? 'border-[#14B87A]/60 bg-[#14B87A]/15 text-[#14B87A]'
+                  : 'border-white/[0.1] bg-[#0B0E14] text-[#A5AEBD] hover:border-[#14B87A]/40 hover:text-[#F3F5F8]'
               }`}
             >
-              {s}
+              {preset.label} ({preset.spreadPips}p / ${preset.commissionPerLot})
             </button>
-          ))}
-        </div>
+          );
+        })}
       </div>
 
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
@@ -204,6 +291,43 @@ export function BrokerCostCalculator() {
             {results.breakevenPips.toFixed(2)} pips
           </p>
         </div>
+      </div>
+
+      {/* Side-by-side Broker Account Model Comparison */}
+      <div className="pt-3 border-t border-white/[0.06] overflow-x-auto">
+        <p className="text-[10px] font-mono uppercase tracking-wider text-[#8E98A8] mb-2">
+          Preset Comparison ({symbol} · {lots.toFixed(2)} lot{lots === 1 ? '' : 's'} · {side.toUpperCase()})
+        </p>
+        <table className="w-full text-left text-[11px] font-mono tabular-nums border-collapse">
+          <thead className="text-[10px] uppercase text-[#6E788A] border-b border-white/[0.06]">
+            <tr>
+              <th className="py-1.5 pr-3 font-normal">Model</th>
+              <th className="py-1.5 px-3 text-right font-normal">Spread</th>
+              <th className="py-1.5 px-3 text-right font-normal">Comm RT</th>
+              <th className="py-1.5 px-3 text-right font-normal">Exec Cost</th>
+              <th className="py-1.5 pl-3 text-right font-normal">Breakeven</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-white/[0.04]">
+            {BROKER_PRESETS.map((preset) => {
+              const execCost = preset.spreadPips * results.pipValue + preset.commissionPerLot * lots;
+              const effectiveNights = tripleSwap && nightsHeld > 0 ? nightsHeld + 2 : nightsHeld;
+              const swapTotal = results.nightlySwap * effectiveNights;
+              const be = results.pipValue > 0 ? (execCost - swapTotal) / results.pipValue : 0;
+              const isSelected =
+                spreadPips === preset.spreadPips && commissionPerLot === preset.commissionPerLot;
+              return (
+                <tr key={preset.id} className={isSelected ? 'bg-[#14B87A]/[0.06]' : 'hover:bg-white/[0.02]'}>
+                  <td className="py-1.5 pr-3 text-[#F3F5F8]">{preset.label}</td>
+                  <td className="py-1.5 px-3 text-right text-[#A5AEBD]">{preset.spreadPips.toFixed(1)}p</td>
+                  <td className="py-1.5 px-3 text-right text-[#A5AEBD]">${preset.commissionPerLot.toFixed(2)}</td>
+                  <td className="py-1.5 px-3 text-right text-[#E05260]">-${execCost.toFixed(2)}</td>
+                  <td className="py-1.5 pl-3 text-right text-[#D6DCE6]">{be.toFixed(2)}p</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
       </div>
     </section>
   );

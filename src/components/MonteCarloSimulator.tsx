@@ -8,7 +8,16 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Activity, AlertTriangle, RefreshCw } from 'lucide-react';
+import { Activity, AlertTriangle, Check, Copy, Download, RefreshCw } from 'lucide-react';
+import { copyTextSafe } from '../lib/safeUtils';
+import { downloadCsv } from '../lib/csvExport';
+
+const MONTE_CARLO_PRESETS = [
+  { id: 'prop', label: 'Prop Firm Safe', capital: '100000', win: '52', rr: '1.6', risk: '0.5', trades: '120', ruin: '10' },
+  { id: 'trend', label: 'Swing Trend', capital: '25000', win: '42', rr: '2.5', risk: '1.0', trades: '100', ruin: '20' },
+  { id: 'scalp', label: 'Active Scalper', capital: '10000', win: '58', rr: '1.2', risk: '1.0', trades: '200', ruin: '15' },
+  { id: 'aggr', label: 'Aggressive', capital: '10000', win: '48', rr: '1.8', risk: '2.5', trades: '100', ruin: '30' },
+] as const;
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -29,6 +38,7 @@ export function MonteCarloSimulator() {
   const [tradeCount, setTradeCount] = useState('100');
   const [ruinDdPct, setRuinDdPct] = useState('25');
   const [seed, setSeed] = useState(42);
+  const [copiedSummary, setCopiedSummary] = useState(false);
 
   const sim = useMemo(() => {
     const capital = Math.max(100, Number(startCapital) || 10000);
@@ -108,6 +118,31 @@ export function MonteCarloSimulator() {
     };
   }, [startCapital, winRatePct, rewardRisk, riskPerTradePct, tradeCount, ruinDdPct, seed]);
 
+  const handleCopySummary = () => {
+    const text = [
+      'MaximeFX Monte Carlo Risk-of-Ruin Report (200 paths)',
+      `Start: $${sim.capital.toLocaleString('en-US')} | Win Rate: ${winRatePct}% | R:R ${rewardRisk} | Risk/Trade: ${riskPerTradePct}% | Trades: ${tradeCount} | Ruin DD: ${ruinDdPct}%`,
+      `Risk of Ruin: ${sim.ruinPct.toFixed(1)}%`,
+      `Median Final Equity: $${Math.round(sim.medianEnd).toLocaleString('en-US')} (P10: $${Math.round(sim.p10End).toLocaleString('en-US')} / P90: $${Math.round(sim.p90End).toLocaleString('en-US')})`,
+      `95th-Pct Max Drawdown: -${sim.p95Dd.toFixed(1)}%`,
+      `Expectancy / Trade: ${sim.expectancyR >= 0 ? '+' : ''}${sim.expectancyR.toFixed(2)}R`,
+    ].join('\n');
+    void copyTextSafe(text).then((ok) => {
+      if (ok) {
+        setCopiedSummary(true);
+        window.setTimeout(() => setCopiedSummary(false), 1800);
+      }
+    });
+  };
+
+  const handleExportCsv = () => {
+    downloadCsv(
+      `maximefx-monte-carlo-${new Date().toISOString().slice(0, 10)}.csv`,
+      ['Trade Checkpoint', 'P10 Equity (USD)', 'Median P50 Equity (USD)', 'P90 Equity (USD)'],
+      sim.chartData.map((pt) => [pt.trade, pt.p10, pt.p50, pt.p90]),
+    );
+  };
+
   return (
     <section className="p-5 bg-[#111620] border border-white/[0.08] rounded-lg space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
@@ -120,14 +155,59 @@ export function MonteCarloSimulator() {
             200 randomized equity paths showing 10th, 50th (median), and 90th percentile outcomes and drawdown tail risk.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setSeed((s) => s + 17)}
-          className="px-3 py-1.5 text-xs font-medium text-[#F3F5F8] bg-[#0B0E14] border border-white/[0.12] rounded-md hover:border-[#14B87A] inline-flex items-center gap-1.5 self-start sm:self-auto"
-        >
-          <RefreshCw className="w-3.5 h-3.5 text-[#14B87A]" />
-          Reshuffle Paths
-        </button>
+        <div className="flex items-center gap-2 flex-wrap self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={handleCopySummary}
+            className="px-3 py-1.5 text-xs font-medium text-[#D6DCE6] bg-[#0B0E14] border border-white/[0.12] rounded-md hover:border-[#14B87A] inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            {copiedSummary ? (
+              <Check className="w-3.5 h-3.5 text-[#14B87A]" />
+            ) : (
+              <Copy className="w-3.5 h-3.5 text-[#8E98A8]" />
+            )}
+            {copiedSummary ? 'Copied' : 'Copy Summary'}
+          </button>
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            className="px-3 py-1.5 text-xs font-medium text-[#D6DCE6] bg-[#0B0E14] border border-white/[0.12] rounded-md hover:border-[#14B87A] inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5 text-[#14B87A]" />
+            Export CSV
+          </button>
+          <button
+            type="button"
+            onClick={() => setSeed((s) => s + 17)}
+            className="px-3 py-1.5 text-xs font-medium text-[#F3F5F8] bg-[#0B0E14] border border-white/[0.12] rounded-md hover:border-[#14B87A] inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-[#14B87A]" />
+            Reshuffle
+          </button>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="font-mono text-[10px] uppercase tracking-wider text-[#6E788A] mr-1">
+          Presets:
+        </span>
+        {MONTE_CARLO_PRESETS.map((preset) => (
+          <button
+            key={preset.id}
+            type="button"
+            onClick={() => {
+              setStartCapital(preset.capital);
+              setWinRatePct(preset.win);
+              setRewardRisk(preset.rr);
+              setRiskPerTradePct(preset.risk);
+              setTradeCount(preset.trades);
+              setRuinDdPct(preset.ruin);
+            }}
+            className="px-2.5 py-1 text-[11px] font-medium text-[#A5AEBD] bg-[#0B0E14] border border-white/[0.08] rounded hover:border-[#14B87A]/50 hover:text-[#F3F5F8] cursor-pointer"
+          >
+            {preset.label}
+          </button>
+        ))}
       </div>
 
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">

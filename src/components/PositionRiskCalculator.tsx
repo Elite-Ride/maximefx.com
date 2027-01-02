@@ -187,7 +187,12 @@ export function PositionRiskCalculator({
 
   useEffect(() => {
     if (!activeUser || !activeUser.emailVerified) {
-      setSavedPresets([]);
+      try {
+        const raw = window.localStorage.getItem('maximefx_local_sizing_presets_v1');
+        setSavedPresets(raw ? (JSON.parse(raw) as TradingPresetRecord[]) : []);
+      } catch {
+        setSavedPresets([]);
+      }
       return;
     }
     let active = true;
@@ -1375,10 +1380,44 @@ export function PositionRiskCalculator({
               Saved Presets &amp; Backtest Snapshots
             </h4>
             <p className="text-[11px] text-[#8E98A8] mt-0.5">
-              Save your sizing inputs or drawdown simulation runs to Firestore for cross-device access.
+              Save sizing inputs or drawdown runs ({activeUser && activeUser.emailVerified ? 'synced across devices' : 'saved locally on this browser'}).
             </p>
           </div>
           {presetMsg && <span className="text-[11px] text-[#14B87A]">{presetMsg}</span>}
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <span className="text-[10px] font-mono uppercase tracking-wider text-[#6E788A] mr-1">
+            Quick Risk:
+          </span>
+          {(
+            [
+              { label: 'Funded 0.25%', pct: '0.25' },
+              { label: 'Conservative 0.5%', pct: '0.5' },
+              { label: 'Standard 1.0%', pct: '1' },
+              { label: 'Swing 1.5%', pct: '1.5' },
+              { label: 'Aggressive 2.0%', pct: '2' },
+            ] as const
+          ).map((chip) => {
+            const active = Number(riskPctInput) === Number(chip.pct);
+            return (
+              <button
+                key={chip.pct}
+                type="button"
+                onClick={() => {
+                  setRiskPctInput(chip.pct);
+                  setPresetMsg(`Applied ${chip.label} sizing.`);
+                }}
+                className={`px-2 py-1 text-[10px] font-mono rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                  active
+                    ? 'border-[#14B87A]/60 bg-[#14B87A]/15 text-[#14B87A]'
+                    : 'border-white/[0.1] bg-[#0B0E14] text-[#A5AEBD] hover:border-[#14B87A]/40 hover:text-[#F3F5F8]'
+                }`}
+              >
+                {chip.label}
+              </button>
+            );
+          })}
         </div>
 
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
@@ -1404,19 +1443,46 @@ export function PositionRiskCalculator({
             disabled={presetBusy || !calc.valid}
             onClick={async () => {
               setPresetMsg(null);
-              if (!activeUser || !activeUser.emailVerified) {
-                if (onRequireSignIn) await onRequireSignIn();
-                else setPresetMsg('Sign in with a verified email to save presets.');
-                return;
-              }
               if (!calc.valid) return;
               const name = presetName.trim() || `${activeDef.displaySymbol} ${direction.toUpperCase()} (${calc.riskPct}%)`;
+              const summary =
+                presetKind === 'backtest' && simulation
+                  ? `${simTrades} trades @ ${simWinRate}% win · Net ${simulation.netReturnPct >= 0 ? '+' : ''}${simulation.netReturnPct.toFixed(1)}% · Max DD -${simulation.maxDrawdownPct.toFixed(1)}%`
+                  : `1:${calc.rrRatio.toFixed(2)} R:R · Risk ${formatMoney(calc.actualRisk)} (${calc.riskPct}%)`;
+
+              if (!activeUser || !activeUser.emailVerified) {
+                const localRecord: TradingPresetRecord = {
+                  id: `local-${Date.now()}`,
+                  ownerId: 'local',
+                  name,
+                  kind: presetKind,
+                  symbol: activeDef.symbol,
+                  mode,
+                  direction,
+                  balance: calc.balance,
+                  riskPct: calc.riskPct,
+                  entry: calc.entry,
+                  stop: calc.stop,
+                  target: calc.target,
+                  leverage: mode === 'forex' ? leverage : undefined,
+                  commission: mode === 'stocks' ? Math.max(0, Number(commissionInput) || 0) : undefined,
+                  summary,
+                };
+                setSavedPresets((prev) => {
+                  const next = [localRecord, ...prev].slice(0, 12);
+                  try {
+                    window.localStorage.setItem('maximefx_local_sizing_presets_v1', JSON.stringify(next));
+                  } catch {
+                    // Ignore quota errors
+                  }
+                  return next;
+                });
+                setPresetName('');
+                setPresetMsg(`Saved "${localRecord.name}" locally.`);
+                return;
+              }
               setPresetBusy(true);
               try {
-                const summary =
-                  presetKind === 'backtest' && simulation
-                    ? `${simTrades} trades @ ${simWinRate}% win · Net ${simulation.netReturnPct >= 0 ? '+' : ''}${simulation.netReturnPct.toFixed(1)}% · Max DD -${simulation.maxDrawdownPct.toFixed(1)}%`
-                    : `1:${calc.rrRatio.toFixed(2)} R:R · Risk ${formatMoney(calc.actualRisk)} (${calc.riskPct}%)`;
                 const created = await saveMemberTradingPreset({
                   ownerId: activeUser.uid,
                   name,
@@ -1493,6 +1559,19 @@ export function PositionRiskCalculator({
                   type="button"
                   aria-label={`Delete preset ${preset.name}`}
                   onClick={async () => {
+                    if (preset.id.startsWith('local-')) {
+                      setSavedPresets((prev) => {
+                        const next = prev.filter((p) => p.id !== preset.id);
+                        try {
+                          window.localStorage.setItem('maximefx_local_sizing_presets_v1', JSON.stringify(next));
+                        } catch {
+                          // Ignore storage errors
+                        }
+                        return next;
+                      });
+                      setPresetMsg(`Deleted "${preset.name}".`);
+                      return;
+                    }
                     try {
                       await deleteMemberTradingPreset(preset.id);
                       setSavedPresets((prev) => prev.filter((p) => p.id !== preset.id));

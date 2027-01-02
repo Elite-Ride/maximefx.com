@@ -79,6 +79,25 @@ export function AdminSecretsChecklist({ overview }: AdminSecretsChecklistProps) 
       portalUrl: 'https://dashboard.stripe.com/apikeys',
     },
     {
+      id: 'paypal',
+      title: `PayPal Orders v2 & Webhooks (${(r.paypalEnv || 'sandbox').toUpperCase()})`,
+      status:
+        r.paypalConfigured && r.paypalWebhookConfigured
+          ? 'ready'
+          : r.paypalConfigured
+            ? 'warn'
+            : 'missing',
+      vars: ['PAYPAL_CLIENT_ID', 'PAYPAL_CLIENT_SECRET', 'PAYPAL_ENV', 'PAYPAL_WEBHOOK_ID'],
+      guidance:
+        r.paypalConfigured && r.paypalWebhookConfigured
+          ? 'PayPal checkout order capture and verified webhook events are active.'
+          : r.paypalConfigured
+            ? 'PayPal checkout is active. Add PAYPAL_WEBHOOK_ID to verify async PAYMENT.CAPTURE.COMPLETED webhooks.'
+            : 'Create a REST app in PayPal Developer Dashboard and add PAYPAL_CLIENT_ID, PAYPAL_CLIENT_SECRET, and PAYPAL_ENV (sandbox or production).',
+      portalLabel: 'PayPal Developers',
+      portalUrl: 'https://developer.paypal.com/dashboard/applications',
+    },
+    {
       id: 'whop',
       title: 'Whop API & Webhook Fulfillment',
       status:
@@ -98,11 +117,13 @@ export function AdminSecretsChecklist({ overview }: AdminSecretsChecklistProps) 
     {
       id: 'gpay',
       title: `Google Pay (${(r.googlePayEnv || 'TEST').toUpperCase()})`,
-      status: r.googlePayConfigured ? 'ready' : 'warn',
+      status: r.googlePayMisconfigured ? 'missing' : r.googlePayConfigured ? 'ready' : 'warn',
       vars: ['GOOGLE_PAY_MERCHANT_ID', 'GOOGLE_PAY_MERCHANT_NAME', 'GOOGLE_PAY_ENV'],
-      guidance: r.googlePayConfigured
-        ? 'Google Pay merchant credentials are configured for live/production tokenization.'
-        : 'Running in TEST/sandbox mode. Add a valid Google Pay Merchant ID and pair with Stripe for live capture.',
+      guidance: r.googlePayMisconfigured
+        ? 'Misconfigured token-like value detected and suppressed from client responses. Replace with a valid Google Pay Merchant ID and display name, or clear those secrets for TEST mode.'
+        : r.googlePayConfigured
+          ? 'Google Pay merchant credentials are configured for live/production tokenization.'
+          : 'Running in TEST/sandbox mode. Add a valid Google Pay Merchant ID and pair with Stripe for live capture.',
       portalLabel: 'Google Pay Console',
       portalUrl: 'https://pay.google.com/business/console',
     },
@@ -116,6 +137,17 @@ export function AdminSecretsChecklist({ overview }: AdminSecretsChecklistProps) 
         : 'Set ADMIN_PASSCODE in server environment secrets so admin login survives stateless restarts.',
       portalLabel: 'AI Studio Secrets',
       portalUrl: 'https://aistudio.google.com/',
+    },
+    {
+      id: 'email',
+      title: 'Transactional License Key Email (Resend)',
+      status: r.emailConfigured ? 'ready' : 'warn',
+      vars: ['RESEND_API_KEY', 'EMAIL_FROM'],
+      guidance: r.emailConfigured
+        ? 'Automated HTML license key confirmation emails are active on completed Stripe purchases.'
+        : 'Optional: set RESEND_API_KEY (re_...) and EMAIL_FROM in server secrets to automatically email license keys after Stripe checkout.',
+      portalLabel: 'Resend Dashboard',
+      portalUrl: 'https://resend.com/api-keys',
     },
     {
       id: 'recovery',
@@ -144,6 +176,20 @@ export function AdminSecretsChecklist({ overview }: AdminSecretsChecklistProps) 
           {readyCount}/{rows.length} Ready
         </span>
       </div>
+
+      {r.configWarnings && r.configWarnings.length > 0 && (
+        <div className="p-3.5 rounded border border-[#E05260]/40 bg-[#E05260]/10 space-y-1.5">
+          <div className="flex items-center gap-2 text-xs font-semibold text-[#E05260]">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            Misconfigured Environment Values Detected (Suppressed)
+          </div>
+          {r.configWarnings.map((w) => (
+            <p key={w.key} className="text-[11px] text-[#F3D1D5] leading-relaxed pl-6">
+              <span className="font-mono font-semibold text-white">{w.key}</span>: {w.message}
+            </p>
+          ))}
+        </div>
+      )}
 
       <div className="divide-y divide-white/[0.06]">
         {rows.map((item) => {

@@ -1,4 +1,6 @@
-import { ArrowLeft, Lock, Mail, Printer, ShieldCheck } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { ArrowLeft, Check, Link2, Lock, Mail, Printer, ShieldCheck } from 'lucide-react';
+import { copyTextSafe } from '../lib/safeUtils';
 
 interface PrivacyPolicyPageProps {
   onBackToStore: () => void;
@@ -30,8 +32,30 @@ export function PrivacyPolicyPage({
   onOpenSupport,
   onNavigateLegal,
 }: PrivacyPolicyPageProps) {
+  const [copiedPage, setCopiedPage] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const hash = window.location.hash.replace(/^#/, '');
+    if (!hash) return;
+    window.setTimeout(() => {
+      document.getElementById(hash)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 120);
+  }, []);
+
   const scrollToSection = (id: string) => {
     document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  const handleCopyPolicyLink = () => {
+    const url =
+      typeof window !== 'undefined' ? `${window.location.origin}${window.location.pathname}` : '';
+    void copyTextSafe(url).then((ok) => {
+      if (ok) {
+        setCopiedPage(true);
+        window.setTimeout(() => setCopiedPage(false), 1600);
+      }
+    });
   };
 
   return (
@@ -48,14 +72,28 @@ export function PrivacyPolicyPage({
               <ArrowLeft className="w-3.5 h-3.5" />
               Back to Storefront
             </button>
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="print:hidden inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-[#D6DCE6] bg-[#161C28] border border-white/[0.1] rounded-md hover:bg-[#1F2738] transition-colors"
-            >
-              <Printer className="w-3.5 h-3.5 text-[#8E98A8]" />
-              Print Policy
-            </button>
+            <div className="print:hidden flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleCopyPolicyLink}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#D6DCE6] bg-[#161C28] border border-white/[0.1] rounded-md hover:border-[#14B87A]/50 transition-colors cursor-pointer"
+              >
+                {copiedPage ? (
+                  <Check className="w-3.5 h-3.5 text-[#14B87A]" />
+                ) : (
+                  <Link2 className="w-3.5 h-3.5 text-[#8E98A8]" />
+                )}
+                {copiedPage ? 'Link Copied' : 'Copy Link'}
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-[#D6DCE6] bg-[#161C28] border border-white/[0.1] rounded-md hover:bg-[#1F2738] transition-colors cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5 text-[#8E98A8]" />
+                Print Policy
+              </button>
+            </div>
           </div>
 
           {onNavigateLegal && (
@@ -131,6 +169,21 @@ export function PrivacyPolicyPage({
 
         {/* Policy Body */}
         <article className="space-y-8 min-w-0">
+          {/* Mobile / Tablet Jump-to-Section Strip */}
+          <div className="lg:hidden print:hidden flex flex-wrap gap-1.5">
+            {SECTIONS.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => scrollToSection(s.id)}
+                className="px-2.5 py-1 text-[11px] bg-[#111620] border border-white/[0.08] rounded text-[#A5AEBD] hover:text-[#F3F5F8] hover:border-[#14B87A]/40 cursor-pointer"
+              >
+                <span className="font-mono text-[#14B87A] mr-1">{s.number}</span>
+                {s.title}
+              </button>
+            ))}
+          </div>
+
           <section
             id="overview"
             className="scroll-mt-24 bg-[#111620] border border-white/[0.08] rounded-lg p-6 md:p-7 space-y-3"

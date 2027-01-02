@@ -1,5 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ChevronDown, ChevronUp, HelpCircle, History, MessageSquarePlus } from 'lucide-react';
+import { loadChangelogEntries } from '../lib/firestoreStore';
+import type { ChangelogEntryRecord } from '../types';
 
 interface FaqAndChangelogSectionProps {
   onOpenSupport: () => void;
@@ -32,7 +34,7 @@ const FAQ_ITEMS = [
   },
 ];
 
-const CHANGELOG_ITEMS = [
+export const CHANGELOG_ITEMS = [
   {
     version: 'v3.4.0',
     date: 'Dec 2026',
@@ -71,6 +73,25 @@ const CHANGELOG_ITEMS = [
 export function FaqAndChangelogSection({ onOpenSupport }: FaqAndChangelogSectionProps) {
   const [activeTab, setActiveTab] = useState<'faq' | 'changelog'>('faq');
   const [openIdx, setOpenIdx] = useState<number>(0);
+  const [remoteEntries, setRemoteEntries] = useState<ChangelogEntryRecord[] | null>(null);
+
+  useEffect(() => {
+    if (activeTab !== 'changelog' || remoteEntries !== null) return;
+    let cancelled = false;
+    void loadChangelogEntries()
+      .then((rows) => {
+        if (!cancelled) setRemoteEntries(rows);
+      })
+      .catch(() => {
+        if (!cancelled) setRemoteEntries([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, remoteEntries]);
+
+  const displayedChangelog =
+    remoteEntries && remoteEntries.length > 0 ? remoteEntries : CHANGELOG_ITEMS;
 
   return (
     <section
@@ -160,9 +181,9 @@ export function FaqAndChangelogSection({ onOpenSupport }: FaqAndChangelogSection
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {CHANGELOG_ITEMS.map((release) => (
+            {displayedChangelog.map((release) => (
               <article
-                key={release.version}
+                key={release.version + '-' + release.title}
                 className="border border-white/[0.08] bg-[#111620] p-5 flex flex-col gap-3"
               >
                 <div className="flex items-center justify-between gap-2">

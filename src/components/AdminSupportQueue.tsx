@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  Copy,
   LifeBuoy,
   Loader2,
   RefreshCw,
@@ -12,6 +14,7 @@ import {
   formatFirestoreDate,
   replyAdminSupportTicket,
 } from '../lib/firestoreStore';
+import { copyTextSafe } from '../lib/safeUtils';
 import type { SupportTicketRecord, SupportTicketStatus } from '../types';
 
 interface AdminSupportQueueProps {
@@ -29,6 +32,34 @@ const STATUS_STYLE: Record<SupportTicketStatus, string> = {
   resolved: 'text-[#8E98A8] border-white/[0.12] bg-white/[0.04]',
 };
 
+const CANNED_MACROS: Array<{ id: string; label: string; body: string }> = [
+  {
+    id: 'webrequest',
+    label: 'WebRequest Setup',
+    body: 'Please open MT4/MT5 -> Tools -> Options -> Expert Advisors, enable "Allow WebRequest for listed URL", add your MaximeFX portal URL, and enable AutoTrading/Algo Trading. You can also launch the interactive Setup Wizard directly from your License Keys tab.',
+  },
+  {
+    id: 'hwid',
+    label: 'HWID Reset Approved',
+    body: 'Your early hardware ID reset has been approved. Please go to Member Dashboard -> License Keys and click Apply Approved Reset to unbind your old workstation and activate on your new machine.',
+  },
+  {
+    id: 'offline_lic',
+    label: 'Offline .lic Export',
+    body: 'If your broker VPS blocks WebRequest, click the ".lic" button on your license card to download a signed offline certificate file and copy it into MQL4/Files/ or MQL5/Files/.',
+  },
+  {
+    id: 'vat_receipt',
+    label: 'VAT Invoice',
+    body: 'You can add your company name, VAT/Tax ID, and billing address under Billing & Receipts -> Company & VAT Invoice Details, then click Print or Save PDF Archive to regenerate your formatted invoice.',
+  },
+  {
+    id: 'resolved',
+    label: 'Closing Follow-up',
+    body: 'Glad we could help get this sorted! We are marking this resolved for now — reply or open a new ticket anytime if you need anything else.',
+  },
+];
+
 export function AdminSupportQueue({
   tickets,
   isFirebaseAdmin,
@@ -40,6 +71,7 @@ export function AdminSupportQueue({
   const [filter, setFilter] = useState<'all' | SupportTicketStatus>('all');
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [copiedSummaryId, setCopiedSummaryId] = useState<string | null>(null);
 
   const filtered = useMemo(() => {
     if (filter === 'all') return tickets;
@@ -185,15 +217,49 @@ export function AdminSupportQueue({
                     </p>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={busyId === `del-${tkt.id}`}
-                    onClick={() => void handleDelete(tkt)}
-                    aria-label={`Delete ticket ${tkt.id}`}
-                    className="p-1.5 text-[#8E98A8] hover:text-[#E05260] self-start cursor-pointer disabled:opacity-50"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="flex items-center gap-1.5 self-start shrink-0">
+                    <button
+                      type="button"
+                      title="Copy formatted email summary for this ticket"
+                      onClick={() => {
+                        const body = [
+                          `Subject: [MaximeFX Support ${tkt.id}] Re: ${tkt.subject}`,
+                          `To: ${tkt.ownerEmail}`,
+                          `Category: ${tkt.category} | Priority: ${tkt.priority} | Status: ${tkt.status}`,
+                          `---`,
+                          `Member message:`,
+                          tkt.message,
+                          ...(draft.trim() || tkt.adminReply
+                            ? [`---`, `Reply:`, draft.trim() || tkt.adminReply || '']
+                            : []),
+                        ].join('\n');
+                        void copyTextSafe(body).then((ok) => {
+                          if (ok) {
+                            setCopiedSummaryId(tkt.id);
+                            window.setTimeout(() => setCopiedSummaryId(null), 1600);
+                            onNotify(`Copied email summary for ${tkt.id}.`);
+                          }
+                        });
+                      }}
+                      className="px-2 py-1 text-[10px] font-mono text-[#A5AEBD] bg-[#0B0E14] border border-white/[0.1] rounded hover:border-[#14B87A]/50 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedSummaryId === tkt.id ? (
+                        <Check className="w-3 h-3 text-[#14B87A]" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      {copiedSummaryId === tkt.id ? 'Copied' : 'Copy Email'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === `del-${tkt.id}`}
+                      onClick={() => void handleDelete(tkt)}
+                      aria-label={`Delete ticket ${tkt.id}`}
+                      className="p-1.5 text-[#8E98A8] hover:text-[#E05260] cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
 
                 <p className="text-xs text-[#D6DCE6] bg-[#0B0E14] border border-white/[0.06] p-3 leading-relaxed whitespace-pre-wrap">
@@ -209,6 +275,30 @@ export function AdminSupportQueue({
                     <p className="whitespace-pre-wrap leading-relaxed">{tkt.adminReply}</p>
                   </div>
                 )}
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono text-[9px] uppercase tracking-wider text-[#6E788A] mr-1">
+                    Macros:
+                  </span>
+                  {CANNED_MACROS.map((macro) => (
+                    <button
+                      key={macro.id}
+                      type="button"
+                      onClick={() =>
+                        setDrafts((prev) => {
+                          const existing = (prev[tkt.id] || '').trim();
+                          return {
+                            ...prev,
+                            [tkt.id]: existing ? `${existing}\n\n${macro.body}` : macro.body,
+                          };
+                        })
+                      }
+                      className="px-2 py-0.5 text-[10px] font-medium text-[#A5AEBD] bg-[#0B0E14] border border-white/[0.08] rounded hover:border-[#14B87A]/50 hover:text-[#14B87A] transition-colors cursor-pointer"
+                    >
+                      + {macro.label}
+                    </button>
+                  ))}
+                </div>
 
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2">
                   <textarea
